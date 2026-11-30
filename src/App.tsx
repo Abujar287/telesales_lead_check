@@ -41,12 +41,14 @@ interface FilteredCohortRow extends CohortCallRow {
 interface MainCohortRow {
   rowIndex: number;
   msisdn: string;
+  clmMapping: string;
   isHeader: boolean;
 }
 
 interface MainCohortEnrichedRow {
   rowIndex: number;
   msisdn: string;
+  clmMapping: string;
   isHeader: boolean;
   aa: string;
   ab: string;
@@ -745,24 +747,49 @@ export default function App() {
     if (!ref) return [];
     const range = XLSX.utils.decode_range(ref);
     const rows: MainCohortRow[] = [];
-    let checkedHeader = false;
 
+    let clmColIdx = -1;
+    let headerRowIdx = -1;
+    const headerScanEnd = Math.min(range.e.r, range.s.r + 5);
+    for (let r = range.s.r; r <= headerScanEnd; r++) {
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        const cellText = extractExactCellText(worksheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined);
+        if (!cellText) continue;
+        const norm = cellText.toLowerCase().replace(/[\s_-]+/g, '');
+        if (norm === 'clmmapping' || (norm.includes('clm') && norm.includes('mapping'))) {
+          clmColIdx = c;
+          headerRowIdx = r;
+          break;
+        }
+      }
+      if (clmColIdx >= 0) break;
+    }
+
+    let checkedHeader = false;
     for (let r = range.s.r; r <= range.e.r; r++) {
       const addr = XLSX.utils.encode_cell({ r, c: 0 });
       const text = extractExactCellText(worksheet[addr] as XLSX.CellObject | undefined);
       if (!text) continue;
 
       let isHeader = false;
-      if (!checkedHeader) {
+      if (headerRowIdx >= 0) {
+        isHeader = r === headerRowIdx;
+      } else if (!checkedHeader) {
         checkedHeader = true;
         if (!/^\+?\d{6,}$/.test(text)) {
           isHeader = true;
         }
       }
 
+      const clmMapping =
+        clmColIdx >= 0
+          ? extractExactCellText(worksheet[XLSX.utils.encode_cell({ r, c: clmColIdx })] as XLSX.CellObject | undefined)
+          : '';
+
       rows.push({
         rowIndex: r,
         msisdn: text,
+        clmMapping,
         isHeader,
       });
     }
@@ -1227,6 +1254,38 @@ export default function App() {
     };
   }, [submittedCohortSegments]);
 
+  const getClmDndScope = (clmMapping: string): { acq: boolean; ret: boolean; ordered: boolean } => {
+    const norm = clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!norm) {
+      return { acq: true, ret: true, ordered: true };
+    }
+    if (norm === '0 served cold') {
+      return { acq: true, ret: false, ordered: false };
+    }
+    if (
+      norm === 'internal_cold_lead' ||
+      norm === 'external_cold_lead' ||
+      norm === 'plus_80_sec_lead' ||
+      norm === '>30k order amount fahim bhai' ||
+      norm === 'info_call_lead' ||
+      norm === 'ib_call_lead' ||
+      norm === 'reg_this_month'
+    ) {
+      return { acq: true, ret: false, ordered: true };
+    }
+    if (
+      norm === 'cleaning_lead' ||
+      norm === 'appliance_lead' ||
+      norm === 'glow_by_sheba_lead' ||
+      norm === 'ac_lead' ||
+      norm === 'shifting_renovation_vehicle_healthcare' ||
+      norm === 'other_sbu_lead'
+    ) {
+      return { acq: false, ret: true, ordered: false };
+    }
+    return { acq: true, ret: true, ordered: true };
+  };
+
   const mainCohortEnrichedRows = useMemo((): MainCohortEnrichedRow[] => {
     if (!mainCohortFile?.mainCohortRows || mainCohortFile.mainCohortRows.length === 0) {
       return [];
@@ -1269,6 +1328,7 @@ export default function App() {
         out[i] = {
           rowIndex: row.rowIndex,
           msisdn: row.msisdn,
+          clmMapping: row.clmMapping,
           isHeader: true,
           aa: allDndLabel,
           ab: acqLabel,
@@ -1279,20 +1339,24 @@ export default function App() {
       }
 
       const key = row.msisdn.trim();
-      let matched = lookupCache.get(key);
+      const clmNorm = row.clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
+      const cacheKey = `${key}|${clmNorm}`;
+      let matched = lookupCache.get(cacheKey);
       if (!matched) {
+        const scope = getClmDndScope(clmNorm);
         matched = {
           aa: allDndSet.has(key) ? allDndLabel : '',
-          ab: acqSet.has(key) ? acqLabel : '',
-          ac: retSet.has(key) ? retLabel : '',
-          ad: orderedSet.has(key) ? orderedLabel : '',
+          ab: scope.acq && acqSet.has(key) ? acqLabel : '',
+          ac: scope.ret && retSet.has(key) ? retLabel : '',
+          ad: scope.ordered && orderedSet.has(key) ? orderedLabel : '',
         };
-        lookupCache.set(key, matched);
+        lookupCache.set(cacheKey, matched);
       }
 
       out[i] = {
         rowIndex: row.rowIndex,
         msisdn: row.msisdn,
+        clmMapping: row.clmMapping,
         isHeader: false,
         aa: matched.aa,
         ab: matched.ab,
@@ -1322,7 +1386,8 @@ export default function App() {
         col2: r.status,
         col3: `Priority ${r.priority}`,
         col4: '',
-        col5: ''
+        col5: '',
+        col6: ''
       }));
     }
     if (activePreviewTab === 'mainCohort') {
@@ -1332,7 +1397,8 @@ export default function App() {
         col2: r.aa,
         col3: r.ab,
         col4: r.ac,
-        col5: r.ad
+        col5: r.ad,
+        col6: r.clmMapping
       }));
     }
     return visibleCohortRows.map((r, idx) => ({
@@ -1341,7 +1407,8 @@ export default function App() {
       col2: r.msisdn,
       col3: r.status,
       col4: r.matchedSegment,
-      col5: r.sheetSource
+      col5: r.sheetSource,
+      col6: ''
     }));
   }, [activePreviewTab, visibleMainRows, mainCohortDataRows, visibleCohortRows]);
 
@@ -1448,14 +1515,14 @@ export default function App() {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
-  const formatCellXml = (colLetter: string, rowNum: number, rawVal: string | undefined): string => {
+  const formatCellXml = (colLetter: string, rowNum: number, rawVal: string | undefined, intStyleId = 1): string => {
     if (!rawVal) return '';
     const trimmed = rawVal.trim();
     if (!trimmed) return '';
-    if (/^\d{1,15}$/.test(trimmed)) {
+    if (/^(0|[1-9]\d{0,14})$/.test(trimmed)) {
       const num = Number(trimmed);
       if (Number.isSafeInteger(num)) {
-        return `<c r="${colLetter}${rowNum}" s="1"><v>${num}</v></c>`;
+        return `<c r="${colLetter}${rowNum}" s="${intStyleId}"><v>${num}</v></c>`;
       }
     }
     return `<c r="${colLetter}${rowNum}" t="inlineStr"><is><t>${escapeXmlText(trimmed)}</t></is></c>`;
@@ -1474,7 +1541,7 @@ export default function App() {
       const aoa: any[][] = [headers];
       const toNumOrStr = (val: string): number | string => {
         const trimmed = val.trim();
-        if (/^\d{1,15}$/.test(trimmed)) {
+        if (/^(0|[1-9]\d{0,14})$/.test(trimmed)) {
           const num = Number(trimmed);
           if (Number.isSafeInteger(num)) return num;
         }
@@ -1498,7 +1565,7 @@ export default function App() {
       }
       ws['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'TS_Cohort_Summary');
+      XLSX.utils.book_append_sheet(wb, ws, 'Dnd');
       return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true }));
     }
 
@@ -1506,6 +1573,7 @@ export default function App() {
     const xmlParts: string[] = [
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D${totalRowCount}"/>` +
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
         '<cols><col min="1" max="1" width="18" customWidth="1"/><col min="2" max="2" width="24" customWidth="1"/><col min="3" max="3" width="24" customWidth="1"/><col min="4" max="4" width="18" customWidth="1"/></cols>' +
         '<sheetData>' +
         `<row r="1"><c r="A1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[0])}</t></is></c><c r="B1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[1])}</t></is></c><c r="C1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[2])}</t></is></c><c r="D1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[3])}</t></is></c></row>`,
@@ -1514,10 +1582,10 @@ export default function App() {
     let chunk = '';
     for (let i = 0; i < maxRows; i++) {
       const r = i + 2;
-      const cA = formatCellXml('A', r, dndRows[i]?.msisdn);
-      const cB = formatCellXml('B', r, acqRows[i]?.msisdn);
-      const cC = formatCellXml('C', r, retRows[i]?.msisdn);
-      const cD = formatCellXml('D', r, orderedRows[i]?.msisdn);
+      const cA = formatCellXml('A', r, dndRows[i]?.msisdn, 1);
+      const cB = formatCellXml('B', r, acqRows[i]?.msisdn, 1);
+      const cC = formatCellXml('C', r, retRows[i]?.msisdn, 1);
+      const cD = formatCellXml('D', r, orderedRows[i]?.msisdn, 1);
       chunk += `<row r="${r}">${cA}${cB}${cC}${cD}</row>`;
       if ((i & 4095) === 4095) {
         xmlParts.push(chunk);
@@ -1569,7 +1637,7 @@ export default function App() {
         enc.encode(
           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-            '<sheets><sheet name="TS_Cohort_Summary" sheetId="1" r:id="rId1"/></sheets>' +
+            '<sheets><sheet name="Dnd" sheetId="1" r:id="rId1"/></sheets>' +
             '</workbook>'
         ),
       ],
@@ -1578,14 +1646,14 @@ export default function App() {
         enc.encode(
           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
             '<styleSheet xmlns="http://schemas.openxmlformats.org/package/2006/main">' +
-            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>' +
-            '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>' +
-            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+            '<fonts count="2"><font><sz val="10.5"/><name val="Calibri"/></font><font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>' +
+            '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF351C75"/><bgColor indexed="64"/></patternFill></fill></fills>' +
+            '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border></borders>' +
             '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
             '<cellXfs count="3">' +
             '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
             '<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' +
-            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>' +
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
             '</cellXfs>' +
             '</styleSheet>'
         ),
@@ -1669,6 +1737,274 @@ export default function App() {
     return out;
   };
 
+  const colLettersToIndex = (letters: string): number => {
+    let idx = 0;
+    for (let i = 0; i < letters.length; i++) {
+      idx = idx * 26 + (letters.charCodeAt(i) - 64);
+    }
+    return idx - 1;
+  };
+
+  const indexToColLetters = (index: number): string => {
+    let n = index + 1;
+    let out = '';
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      out = String.fromCharCode(65 + rem) + out;
+      n = Math.floor((n - 1) / 26);
+    }
+    return out;
+  };
+
+  const isSbuSummarySheetName = (sheetName: string): boolean => {
+    const lower = sheetName.trim().toLowerCase();
+    if (lower === 'main_cohort' || lower === 'dnd') return false;
+    return lower.includes('sbu') || lower.includes('summary');
+  };
+
+  const inflateRawNative = async (compressed: Uint8Array): Promise<Uint8Array> => {
+    if (compressed.byteLength === 0) return new Uint8Array(0);
+    const ds = new DecompressionStream('deflate-raw');
+    const readPromise = new Response(ds.readable).arrayBuffer();
+    const writer = ds.writable.getWriter();
+    const CHUNK_SIZE = 524288;
+    for (let off = 0; off < compressed.byteLength; off += CHUNK_SIZE) {
+      const slice = compressed.subarray(off, Math.min(off + CHUNK_SIZE, compressed.byteLength));
+      const copy = new Uint8Array(slice.byteLength);
+      copy.set(slice);
+      await writer.write(copy);
+    }
+    await writer.close();
+    return new Uint8Array(await readPromise);
+  };
+
+  interface ZipEntryData {
+    versionMade: number;
+    versionNeed: number;
+    modTime: number;
+    modDate: number;
+    intAttr: number;
+    extAttr: number;
+    name: string;
+    nameBytes: Uint8Array;
+    rawData: Uint8Array;
+  }
+
+  const readZipEntries = async (buffer: ArrayBuffer): Promise<ZipEntryData[] | null> => {
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length < 30 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+      return null;
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const minEocd = Math.max(0, bytes.length - 65557);
+    let eocd = -1;
+    for (let i = bytes.length - 22; i >= minEocd; i--) {
+      if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+        if (i + 22 + view.getUint16(i + 20, true) === bytes.length) {
+          eocd = i;
+          break;
+        }
+      }
+    }
+    if (eocd < 0) return null;
+
+    let totalEntries = view.getUint16(eocd + 10, true);
+    let cdCursor = view.getUint32(eocd + 16, true);
+    if ((totalEntries === 0xffff || cdCursor === 0xffffffff) && eocd >= 20) {
+      if (view.getUint32(eocd - 20, true) === 0x07064b50) {
+        const zip64EocdOffset = Number(view.getBigUint64(eocd - 12, true));
+        if (zip64EocdOffset + 56 <= bytes.length && view.getUint32(zip64EocdOffset, true) === 0x06064b50) {
+          totalEntries = Number(view.getBigUint64(zip64EocdOffset + 32, true));
+          cdCursor = Number(view.getBigUint64(zip64EocdOffset + 48, true));
+        }
+      }
+    }
+
+    const dec = new TextDecoder();
+    const out: ZipEntryData[] = [];
+
+    for (let i = 0; i < totalEntries && cdCursor + 46 <= bytes.length; i++) {
+      if (view.getUint32(cdCursor, true) !== 0x02014b50) break;
+      const versionMade = view.getUint16(cdCursor + 4, true);
+      const versionNeed = view.getUint16(cdCursor + 6, true);
+      const method = view.getUint16(cdCursor + 10, true);
+      const modTime = view.getUint16(cdCursor + 12, true);
+      const modDate = view.getUint16(cdCursor + 14, true);
+      let csz = view.getUint32(cdCursor + 20, true);
+      let usz = view.getUint32(cdCursor + 24, true);
+      const nameLen = view.getUint16(cdCursor + 28, true);
+      const extraLen = view.getUint16(cdCursor + 30, true);
+      const commentLen = view.getUint16(cdCursor + 32, true);
+      const intAttr = view.getUint16(cdCursor + 36, true);
+      const extAttr = view.getUint32(cdCursor + 38, true);
+      let localOff = view.getUint32(cdCursor + 42, true);
+
+      if ((csz === 0xffffffff || usz === 0xffffffff || localOff === 0xffffffff) && extraLen > 0) {
+        let exPos = cdCursor + 46 + nameLen;
+        const exEnd = Math.min(bytes.length, exPos + extraLen);
+        while (exPos + 4 <= exEnd) {
+          const headerId = view.getUint16(exPos, true);
+          const dataSize = view.getUint16(exPos + 2, true);
+          if (headerId === 0x0001 && exPos + 4 + dataSize <= exEnd) {
+            let zPos = exPos + 4;
+            if (usz === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+              usz = Number(view.getBigUint64(zPos, true));
+              zPos += 8;
+            }
+            if (csz === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+              csz = Number(view.getBigUint64(zPos, true));
+              zPos += 8;
+            }
+            if (localOff === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+              localOff = Number(view.getBigUint64(zPos, true));
+            }
+            break;
+          }
+          exPos += 4 + dataSize;
+        }
+      }
+
+      if (localOff + 30 > bytes.length || view.getUint32(localOff, true) !== 0x04034b50) {
+        return null;
+      }
+
+      const nameBytes = bytes.slice(cdCursor + 46, cdCursor + 46 + nameLen);
+      const name = dec.decode(nameBytes);
+      const lfhNameLen = view.getUint16(localOff + 26, true);
+      const lfhExtraLen = view.getUint16(localOff + 28, true);
+      const dataStart = localOff + 30 + lfhNameLen + lfhExtraLen;
+      if (dataStart + csz > bytes.length) return null;
+
+      const compressedSlice = bytes.subarray(dataStart, dataStart + csz);
+      let rawData: Uint8Array;
+      if (method === 0) {
+        rawData = bytes.slice(dataStart, dataStart + csz);
+      } else if (method === 8) {
+        rawData = await inflateRawNative(compressedSlice);
+      } else {
+        return null;
+      }
+
+      out.push({
+        versionMade,
+        versionNeed,
+        modTime,
+        modDate,
+        intAttr,
+        extAttr,
+        name,
+        nameBytes,
+        rawData,
+      });
+
+      cdCursor += 46 + nameLen + extraLen + commentLen;
+    }
+
+    return out;
+  };
+
+  const buildZipBytes = async (rawEntries: ZipEntryData[]): Promise<Uint8Array> => {
+    const entries: Array<{
+      versionMade: number;
+      versionNeed: number;
+      modTime: number;
+      modDate: number;
+      crc32: number;
+      usz: number;
+      csz: number;
+      method: number;
+      intAttr: number;
+      extAttr: number;
+      nameBytes: Uint8Array;
+      comp: Uint8Array;
+      localOff: number;
+    }> = [];
+
+    for (let i = 0; i < rawEntries.length; i++) {
+      const re = rawEntries[i];
+      const usz = re.rawData.length;
+      const crc32 = computeCrc32(re.rawData);
+      let comp = re.rawData;
+      let method = 0;
+      if (usz > 64) {
+        const deflated = await deflateRawNative(re.rawData);
+        if (deflated.length < usz) {
+          comp = deflated;
+          method = 8;
+        }
+      }
+      entries.push({
+        versionMade: re.versionMade || 20,
+        versionNeed: re.versionNeed || 20,
+        modTime: re.modTime || 0,
+        modDate: re.modDate || 0,
+        crc32,
+        usz,
+        csz: comp.length,
+        method,
+        intAttr: re.intAttr || 0,
+        extAttr: re.extAttr || 0,
+        nameBytes: re.nameBytes,
+        comp,
+        localOff: 0,
+      });
+    }
+
+    let totalLen = 22;
+    for (const e of entries) totalLen += 30 + e.nameBytes.length + e.csz + 46 + e.nameBytes.length;
+
+    const out = new Uint8Array(totalLen);
+    const outView = new DataView(out.buffer);
+    let pos = 0;
+    for (const e of entries) {
+      e.localOff = pos;
+      outView.setUint32(pos, 0x04034b50, true);
+      outView.setUint16(pos + 4, e.versionNeed, true);
+      outView.setUint16(pos + 6, 0, true);
+      outView.setUint16(pos + 8, e.method, true);
+      outView.setUint16(pos + 10, e.modTime, true);
+      outView.setUint16(pos + 12, e.modDate, true);
+      outView.setUint32(pos + 14, e.crc32, true);
+      outView.setUint32(pos + 18, e.csz, true);
+      outView.setUint32(pos + 22, e.usz, true);
+      outView.setUint16(pos + 26, e.nameBytes.length, true);
+      pos += 30;
+      out.set(e.nameBytes, pos);
+      pos += e.nameBytes.length;
+      out.set(e.comp, pos);
+      pos += e.csz;
+    }
+
+    const cdStart = pos;
+    for (const e of entries) {
+      outView.setUint32(pos, 0x02014b50, true);
+      outView.setUint16(pos + 4, e.versionMade, true);
+      outView.setUint16(pos + 6, e.versionNeed, true);
+      outView.setUint16(pos + 8, 0, true);
+      outView.setUint16(pos + 10, e.method, true);
+      outView.setUint16(pos + 12, e.modTime, true);
+      outView.setUint16(pos + 14, e.modDate, true);
+      outView.setUint32(pos + 16, e.crc32, true);
+      outView.setUint32(pos + 20, e.csz, true);
+      outView.setUint32(pos + 24, e.usz, true);
+      outView.setUint16(pos + 28, e.nameBytes.length, true);
+      outView.setUint16(pos + 36, e.intAttr, true);
+      outView.setUint32(pos + 38, e.extAttr, true);
+      outView.setUint32(pos + 42, e.localOff, true);
+      pos += 46;
+      out.set(e.nameBytes, pos);
+      pos += e.nameBytes.length;
+    }
+
+    outView.setUint32(pos, 0x06054b50, true);
+    outView.setUint16(pos + 8, entries.length, true);
+    outView.setUint16(pos + 10, entries.length, true);
+    outView.setUint32(pos + 12, pos - cdStart, true);
+    outView.setUint32(pos + 16, cdStart, true);
+    return out;
+  };
+
   const resolveSheetXmlPath = (workbookXml: string, relsXml: string, targetSheetName: string): string | null => {
     try {
       const parser = new DOMParser();
@@ -1691,7 +2027,7 @@ export default function App() {
       for (let i = 0; i < rels.length; i++) {
         const rel = rels[i];
         if (rel.getAttribute('Id') === targetRid) {
-          const target = (rel.getAttribute('Target') || '').replace(/^\/+/, '');
+          const target = (rel.getAttribute('Target') || '').replace(/^\/+/, '').replace(/^\.\.\//, '');
           if (!target) return null;
           return target.startsWith('xl/') ? target : `xl/${target}`;
         }
@@ -1720,7 +2056,6 @@ export default function App() {
       const siEnd = sharedStringsXml.indexOf('</si>', siOpenEnd + 1);
       if (siEnd < 0) break;
       const inner = sharedStringsXml.slice(siOpenEnd + 1, siEnd);
-      // Extract text inside <t ...>...</t> elements
       let hasText = false;
       let tCursor = 0;
       while (true) {
@@ -1747,6 +2082,105 @@ export default function App() {
       pos = siEnd + 5;
     }
     return emptySet;
+  };
+
+  const countSstEntries = (sharedStringsXml: string): number => {
+    let pos = 0;
+    let count = 0;
+    while (true) {
+      const siStart = sharedStringsXml.indexOf('<si', pos);
+      if (siStart < 0) break;
+      const nextCh = sharedStringsXml[siStart + 3];
+      if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
+        pos = siStart + 3;
+        continue;
+      }
+      const siOpenEnd = sharedStringsXml.indexOf('>', siStart);
+      if (siOpenEnd < 0) break;
+      count++;
+      if (sharedStringsXml[siOpenEnd - 1] === '/') {
+        pos = siOpenEnd + 1;
+      } else {
+        const siEnd = sharedStringsXml.indexOf('</si>', siOpenEnd + 1);
+        pos = siEnd >= 0 ? siEnd + 5 : siOpenEnd + 1;
+      }
+    }
+    return count;
+  };
+
+  const appendSharedStringsXml = (
+    existingXml: string | null,
+    stringsToAdd: string[]
+  ): { xml: string; indices: number[]; emptySstSet: Set<string>; createdNew: boolean } => {
+    const addedSiXml = stringsToAdd.map(s => `<si><t>${escapeXmlText(s)}</t></si>`).join('');
+    if (!existingXml) {
+      const indices = stringsToAdd.map((_, idx) => idx);
+      const xml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${stringsToAdd.length}" uniqueCount="${stringsToAdd.length}">` +
+        addedSiXml +
+        '</sst>';
+      return { xml, indices, emptySstSet: new Set<string>(), createdNew: true };
+    }
+
+    const emptySstSet = parseEmptySstIndices(existingXml);
+    const baseCount = countSstEntries(existingXml);
+    const indices = stringsToAdd.map((_, idx) => baseCount + idx);
+
+    const openIdx = existingXml.indexOf('<sst');
+    if (openIdx < 0) {
+      return { xml: existingXml, indices, emptySstSet, createdNew: false };
+    }
+    const openEnd = existingXml.indexOf('>', openIdx);
+    if (openEnd < 0) {
+      return { xml: existingXml, indices, emptySstSet, createdNew: false };
+    }
+
+    let openTag = existingXml.slice(openIdx, openEnd + 1);
+    const isSelfClosing = openTag.endsWith('/>');
+    const newUniqueCount = baseCount + stringsToAdd.length;
+    const countMatch = /\bcount="(\d+)"/.exec(openTag);
+    const nextTotalCount = countMatch ? Number(countMatch[1]) + stringsToAdd.length : newUniqueCount;
+
+    if (countMatch) {
+      openTag = openTag.replace(/\bcount="\d+"/, `count="${nextTotalCount}"`);
+    } else if (isSelfClosing) {
+      openTag = openTag.slice(0, -2) + ` count="${nextTotalCount}"/>`;
+    } else {
+      openTag = openTag.slice(0, -1) + ` count="${nextTotalCount}">`;
+    }
+
+    if (/\buniqueCount="\d+"/.test(openTag)) {
+      openTag = openTag.replace(/\buniqueCount="\d+"/, `uniqueCount="${newUniqueCount}"`);
+    } else if (openTag.endsWith('/>')) {
+      openTag = openTag.slice(0, -2) + ` uniqueCount="${newUniqueCount}"/>`;
+    } else {
+      openTag = openTag.slice(0, -1) + ` uniqueCount="${newUniqueCount}">`;
+    }
+
+    let updatedXml: string;
+    if (isSelfClosing) {
+      updatedXml =
+        existingXml.slice(0, openIdx) +
+        openTag.slice(0, -2) + '>' +
+        addedSiXml +
+        '</sst>' +
+        existingXml.slice(openEnd + 1);
+    } else {
+      const closeIdx = existingXml.indexOf('</sst>', openEnd + 1);
+      if (closeIdx < 0) {
+        updatedXml = existingXml;
+      } else {
+        updatedXml =
+          existingXml.slice(0, openIdx) +
+          openTag +
+          existingXml.slice(openEnd + 1, closeIdx) +
+          addedSiXml +
+          existingXml.slice(closeIdx);
+      }
+    }
+
+    return { xml: updatedXml, indices, emptySstSet, createdNew: false };
   };
 
   const insertIntoXmlCollection = (xml: string, tagName: string, addedItemsXml: string, newCount: number): string => {
@@ -1811,172 +2245,776 @@ export default function App() {
     return false;
   };
 
-  const applyMainCohortOoxmlFormatting = (
-    stylesXml: string,
-    sheetXml: string,
-    emptySstSet: Set<string>
-  ): { stylesXml: string; sheetXml: string } => {
-    const parser = new DOMParser();
-    const stylesDoc = parser.parseFromString(stylesXml, 'application/xml');
+  interface StylesManager {
+    hasExistingCustomPalette: boolean;
+    headerXfId: number;
+    intDataXfId: number;
+    lookupCellXfId: number;
+    summaryDataXfId: number;
+    summaryNumXfId: number;
+    summaryTotalXfId: number;
+    highlightLookupXfId: number;
+    getHighlightXf: (origXfId: number, forceIntFmt: boolean) => number;
+    finalize: () => string;
+  }
 
+  const createStylesManager = (rawStylesXml: string | null): StylesManager => {
+    const baseStylesXml =
+      rawStylesXml ||
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<fonts count="1"><font><sz val="10.5"/><name val="Calibri"/></font></fonts>' +
+        '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+        '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>' +
+        '</styleSheet>';
+
+    const parser = new DOMParser();
+    const stylesDoc = parser.parseFromString(baseStylesXml, 'application/xml');
     const fontsEl = stylesDoc.getElementsByTagName('fonts')[0];
     const fillsEl = stylesDoc.getElementsByTagName('fills')[0];
     const bordersEl = stylesDoc.getElementsByTagName('borders')[0];
     const cellXfsEl = stylesDoc.getElementsByTagName('cellXfs')[0];
+
     if (!fontsEl || !fillsEl || !bordersEl || !cellXfsEl) {
-      return { stylesXml, sheetXml };
+      return {
+        hasExistingCustomPalette: false,
+        headerXfId: 0,
+        intDataXfId: 0,
+        lookupCellXfId: 0,
+        summaryDataXfId: 0,
+        summaryNumXfId: 0,
+        summaryTotalXfId: 0,
+        highlightLookupXfId: 0,
+        getHighlightXf: () => 0,
+        finalize: () => baseStylesXml,
+      };
     }
 
     const baseFontCount = fontsEl.getElementsByTagName('font').length;
     const baseFillCount = fillsEl.getElementsByTagName('fill').length;
     const baseBorderCount = bordersEl.getElementsByTagName('border').length;
-    const existingXfs = cellXfsEl.getElementsByTagName('xf');
-    const origNumFmtIds: string[] = [];
-    for (let i = 0; i < existingXfs.length; i++) {
-      origNumFmtIds.push(existingXfs[i].getAttribute('numFmtId') || '0');
+
+    const origXfMeta: Array<{ numFmtId: number; fontId: number; alignmentXml: string }> = [];
+    const xfChildren = Array.from(cellXfsEl.children).filter(
+      el => el.localName === 'xf' || el.tagName === 'xf'
+    );
+    for (let i = 0; i < xfChildren.length; i++) {
+      const xfEl = xfChildren[i];
+      const numFmtId = Number(xfEl.getAttribute('numFmtId') || '0') || 0;
+      const fontId = Number(xfEl.getAttribute('fontId') || '0') || 0;
+      let alignmentXml = '';
+      const alignEl = Array.from(xfEl.children).find(
+        c => c.localName === 'alignment' || c.tagName === 'alignment'
+      );
+      if (alignEl) {
+        const attrs: string[] = [];
+        for (let a = 0; a < alignEl.attributes.length; a++) {
+          const attr = alignEl.attributes[a];
+          attrs.push(`${attr.name}="${escapeXmlText(attr.value)}"`);
+        }
+        alignmentXml = attrs.length > 0 ? `<alignment ${attrs.join(' ')}/>` : '<alignment/>';
+      }
+      origXfMeta.push({ numFmtId, fontId, alignmentXml });
     }
+
+    const baseXfCount = origXfMeta.length;
+    const hasExistingCustomPalette = baseFillCount > 2 || baseBorderCount > 1 || baseFontCount > 1;
 
     const dataFontId = baseFontCount;
     const headerFontId = baseFontCount + 1;
+    const totalFontId = baseFontCount + 2;
     const headerFillId = baseFillCount;
+    const totalFillId = baseFillCount + 1;
+    const highlightFillId = baseFillCount + 2;
     const thinBorderId = baseBorderCount;
 
     const appendedFonts =
       '<font><sz val="10.5"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>' +
-      '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>';
+      '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>' +
+      '<font><b/><sz val="10.5"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>';
     const appendedFills =
-      '<fill><patternFill patternType="solid"><fgColor rgb="FF351C75"/><bgColor indexed="64"/></patternFill></fill>';
+      '<fill><patternFill patternType="solid"><fgColor rgb="FF351C75"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFEDE9FE"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/><bgColor indexed="64"/></patternFill></fill>';
     const appendedBorders =
       '<border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border>';
 
-    let nextXfId = existingXfs.length;
-    const defaultColXfId = nextXfId++;
-    const appendedXfs: string[] = [
-      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="0" xfId="0" applyFont="1"/>`,
-    ];
-    const xfCache = new Map<string, number>();
+    const headerXfId = baseXfCount;
+    const intDataXfId = baseXfCount + 1;
+    const lookupCellXfId = baseXfCount + 2;
+    const summaryDataXfId = baseXfCount + 3;
+    const summaryNumXfId = baseXfCount + 4;
+    const summaryTotalXfId = baseXfCount + 5;
+    const highlightLookupXfId = baseXfCount + 6;
 
-    const getOrCreateXf = (kind: 'header' | 'colA' | 'data', origStyleIdx: number): number => {
-      const numFmtId = origNumFmtIds[origStyleIdx] || '0';
-      const cacheKey = `${kind}|${numFmtId}`;
-      const existing = xfCache.get(cacheKey);
+    const appendedStaticXfs =
+      `<xf numFmtId="0" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>` +
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyBorder="1"/>` +
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
+      `<xf numFmtId="3" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>` +
+      `<xf numFmtId="0" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="${highlightFillId}" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>`;
+
+    const dynamicHighlightXfs: string[] = [];
+    const highlightXfCache = new Map<string, number>();
+    highlightXfCache.set(`0|${dataFontId}|`, highlightLookupXfId);
+
+    const getHighlightXf = (origXfId: number, forceIntFmt: boolean): number => {
+      const meta = origXfMeta[origXfId] || { numFmtId: 0, fontId: dataFontId, alignmentXml: '' };
+      const numFmtId = forceIntFmt && meta.numFmtId === 0 ? 1 : meta.numFmtId;
+      const fontId = origXfId > 0 && meta.fontId < baseFontCount ? meta.fontId : dataFontId;
+      const cacheKey = `${numFmtId}|${fontId}|${meta.alignmentXml}`;
+      const existing = highlightXfCache.get(cacheKey);
       if (existing !== undefined) return existing;
 
-      const id = nextXfId++;
-      if (kind === 'header') {
-        appendedXfs.push(
-          `<xf numFmtId="${numFmtId}" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`
-        );
-      } else if (kind === 'colA') {
-        appendedXfs.push(
-          `<xf numFmtId="${numFmtId}" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`
-        );
-      } else {
-        appendedXfs.push(
-          `<xf numFmtId="${numFmtId}" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1"/>`
-        );
-      }
-      xfCache.set(cacheKey, id);
-      return id;
+      const newXfId = baseXfCount + 7 + dynamicHighlightXfs.length;
+      const numFmtAttr = numFmtId !== 0 ? ' applyNumberFormat="1"' : '';
+      const alignAttr = meta.alignmentXml ? ' applyAlignment="1"' : '';
+      const xfXml = meta.alignmentXml
+        ? `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}" xfId="0"${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"${alignAttr}>${meta.alignmentXml}</xf>`
+        : `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}" xfId="0"${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"/>`;
+
+      dynamicHighlightXfs.push(xfXml);
+      highlightXfCache.set(cacheKey, newXfId);
+      return newXfId;
     };
 
+    const finalize = (): string => {
+      let nextStylesXml = baseStylesXml;
+      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fonts', appendedFonts, baseFontCount + 3);
+      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fills', appendedFills, baseFillCount + 3);
+      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'borders', appendedBorders, baseBorderCount + 1);
+      nextStylesXml = insertIntoXmlCollection(
+        nextStylesXml,
+        'cellXfs',
+        appendedStaticXfs + dynamicHighlightXfs.join(''),
+        baseXfCount + 7 + dynamicHighlightXfs.length
+      );
+      return nextStylesXml;
+    };
+
+    return {
+      hasExistingCustomPalette,
+      headerXfId,
+      intDataXfId,
+      lookupCellXfId,
+      summaryDataXfId,
+      summaryNumXfId,
+      summaryTotalXfId,
+      highlightLookupXfId,
+      getHighlightXf,
+      finalize,
+    };
+  };
+
+  const setCellStyleAttr = (openTag: string, styleIdx: number): string => {
+    if (/\bs="\d+"/.test(openTag)) {
+      return openTag.replace(/\bs="\d+"/, `s="${styleIdx}"`);
+    }
+    return openTag.endsWith('/>')
+      ? openTag.slice(0, -2) + ` s="${styleIdx}"/>`
+      : openTag.slice(0, -1) + ` s="${styleIdx}">`;
+  };
+
+  const stripFormulaCachedValues = (sheetXml: string): string => {
     const sdStart = sheetXml.indexOf('<sheetData');
-    if (sdStart < 0) {
-      return { stylesXml, sheetXml };
-    }
+    if (sdStart < 0) return sheetXml;
     const sdOpenEnd = sheetXml.indexOf('>', sdStart);
-    if (sdOpenEnd < 0) {
-      return { stylesXml, sheetXml };
+    if (sdOpenEnd < 0 || sheetXml[sdOpenEnd - 1] === '/') return sheetXml;
+    const sdEnd = sheetXml.indexOf('</sheetData>', sdOpenEnd + 1);
+    if (sdEnd < 0) return sheetXml;
+
+    const outParts: string[] = [sheetXml.slice(0, sdOpenEnd + 1)];
+    let cursor = sdOpenEnd + 1;
+    let chunk = '';
+
+    while (cursor < sdEnd) {
+      const fPos = sheetXml.indexOf('<f', cursor);
+      if (fPos < 0 || fPos >= sdEnd) {
+        chunk += sheetXml.slice(cursor, sdEnd);
+        break;
+      }
+      const nextCh = sheetXml[fPos + 2];
+      if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
+        chunk += sheetXml.slice(cursor, fPos + 2);
+        cursor = fPos + 2;
+        continue;
+      }
+      const cClose = sheetXml.indexOf('</c>', fPos);
+      if (cClose < 0 || cClose >= sdEnd) {
+        chunk += sheetXml.slice(cursor, sdEnd);
+        break;
+      }
+      chunk += sheetXml.slice(cursor, fPos);
+      const tail = sheetXml.slice(fPos, cClose).replace(/<v>[\s\S]*?<\/v>/g, '').replace(/<v\/>/g, '');
+      chunk += tail + '</c>';
+      cursor = cClose + 4;
+
+      if (chunk.length >= 65536) {
+        outParts.push(chunk);
+        chunk = '';
+      }
+    }
+    if (chunk) outParts.push(chunk);
+    outParts.push(sheetXml.slice(sdEnd));
+    return outParts.join('');
+  };
+
+  const processSbuSummarySheetXml = (
+    rawSheetXml: string,
+    emptySstSet: Set<string>,
+    stylesInfo: StylesManager
+  ): string => {
+    const sheetXml = stripFormulaCachedValues(rawSheetXml);
+    const sdStart = sheetXml.indexOf('<sheetData');
+    if (sdStart < 0) return sheetXml;
+    const sdOpenEnd = sheetXml.indexOf('>', sdStart);
+    if (sdOpenEnd < 0 || sheetXml[sdOpenEnd - 1] === '/') return sheetXml;
+    const sdEnd = sheetXml.indexOf('</sheetData>', sdOpenEnd + 1);
+    if (sdEnd < 0) return sheetXml;
+
+    let styledCellsCount = 0;
+    let scanPos = sdOpenEnd + 1;
+    while (scanPos < sdEnd && styledCellsCount < 4) {
+      const cPos = sheetXml.indexOf('<c', scanPos);
+      if (cPos < 0 || cPos >= sdEnd) break;
+      const nextCh = sheetXml[cPos + 2];
+      if (nextCh !== ' ' && nextCh !== '>' && nextCh !== '/') {
+        scanPos = cPos + 2;
+        continue;
+      }
+      const tagEnd = sheetXml.indexOf('>', cPos);
+      if (tagEnd < 0 || tagEnd >= sdEnd) break;
+      const openTag = sheetXml.slice(cPos, tagEnd + 1);
+      const sMatch = /\bs="(\d+)"/.exec(openTag);
+      if (sMatch && Number(sMatch[1]) > 0) {
+        styledCellsCount++;
+      }
+      scanPos = tagEnd + 1;
     }
 
-    const isEmptySheetData = sheetXml[sdOpenEnd - 1] === '/';
-    const sdEnd = isEmptySheetData ? sdOpenEnd + 1 : sheetXml.indexOf('</sheetData>', sdOpenEnd + 1);
-    if (sdEnd < 0) {
-      return { stylesXml, sheetXml };
+    if (stylesInfo.hasExistingCustomPalette && styledCellsCount >= 2) {
+      return sheetXml;
     }
 
+    const body = sheetXml.slice(sdOpenEnd + 1, sdEnd);
     let prefix = sheetXml.slice(0, sdOpenEnd + 1);
     const suffix = sheetXml.slice(sdEnd);
 
-    const freezeSheetViewsXml =
+    let firstPopulatedRow = -1;
+    const colMaxWidth = new Map<number, number>();
+    const outRows: string[] = [];
+
+    let rCursor = 0;
+    let seqRowNum = 0;
+    while (rCursor < body.length) {
+      const rStart = body.indexOf('<row', rCursor);
+      if (rStart < 0) break;
+      const nextCh = body[rStart + 4];
+      if (nextCh !== ' ' && nextCh !== '>' && nextCh !== '/') {
+        rCursor = rStart + 4;
+        continue;
+      }
+      const rOpenEnd = body.indexOf('>', rStart);
+      if (rOpenEnd < 0) break;
+      const rOpenTag = body.slice(rStart, rOpenEnd + 1);
+      const rMatch = /\br="(\d+)"/.exec(rOpenTag);
+      const rowNum = rMatch ? Number(rMatch[1]) : seqRowNum + 1;
+      seqRowNum = rowNum;
+
+      if (body[rOpenEnd - 1] === '/') {
+        rCursor = rOpenEnd + 1;
+        continue;
+      }
+      const rClose = body.indexOf('</row>', rOpenEnd + 1);
+      if (rClose < 0) break;
+      const rInner = body.slice(rOpenEnd + 1, rClose);
+      rCursor = rClose + 6;
+
+      interface ParsedCell {
+        openTag: string;
+        inner: string;
+        colIdx: number;
+        textGuess: string;
+        isNum: boolean;
+      }
+
+      const cells: ParsedCell[] = [];
+      let cCursor = 0;
+      while (cCursor < rInner.length) {
+        const cStart = rInner.indexOf('<c', cCursor);
+        if (cStart < 0) break;
+        const cNext = rInner[cStart + 2];
+        if (cNext !== ' ' && cNext !== '>' && cNext !== '/') {
+          cCursor = cStart + 2;
+          continue;
+        }
+        const cTagEnd = rInner.indexOf('>', cStart);
+        if (cTagEnd < 0) break;
+
+        let openTag: string;
+        let inner = '';
+        if (rInner[cTagEnd - 1] === '/') {
+          openTag = rInner.slice(cStart, cTagEnd + 1);
+          cCursor = cTagEnd + 1;
+        } else {
+          const cClose = rInner.indexOf('</c>', cTagEnd + 1);
+          if (cClose < 0) break;
+          openTag = rInner.slice(cStart, cTagEnd + 1);
+          inner = rInner.slice(cTagEnd + 1, cClose);
+          cCursor = cClose + 4;
+        }
+
+        if (!hasWorksheetCellData(openTag, inner, emptySstSet)) continue;
+        const refMatch = /\br="([A-Z]+)\d+"/.exec(openTag);
+        const colIdx = refMatch ? colLettersToIndex(refMatch[1]) : cells.length;
+        const isNum = !openTag.includes('t="s"') && !openTag.includes('t="str"') && !openTag.includes('t="inlineStr"') && !openTag.includes('t="b"');
+
+        let textGuess = '';
+        const tMatch = /<t[^>]*>([\s\S]*?)<\/t>/.exec(inner);
+        const vMatch = /<v>([\s\S]*?)<\/v>/.exec(inner);
+        if (tMatch) textGuess = tMatch[1];
+        else if (vMatch && isNum) textGuess = vMatch[1];
+
+        const prevW = colMaxWidth.get(colIdx) ?? 12;
+        const estW = Math.min(34, Math.max(prevW, (textGuess.length || 12) + 4));
+        colMaxWidth.set(colIdx, estW);
+
+        cells.push({ openTag, inner, colIdx, textGuess, isNum });
+      }
+
+      if (cells.length === 0) continue;
+      if (firstPopulatedRow < 0) firstPopulatedRow = rowNum;
+      const isHeaderRow = rowNum === firstPopulatedRow;
+      const isTotalRow = !isHeaderRow && cells.some(c => c.textGuess.toLowerCase().includes('total'));
+
+      let rowXml = rOpenTag;
+      for (const cell of cells) {
+        const targetXf = isHeaderRow
+          ? stylesInfo.headerXfId
+          : isTotalRow
+            ? stylesInfo.summaryTotalXfId
+            : cell.isNum
+              ? stylesInfo.summaryNumXfId
+              : stylesInfo.summaryDataXfId;
+        const styledTag = setCellStyleAttr(cell.openTag, targetXf);
+        rowXml += cell.openTag.endsWith('/>') ? styledTag : styledTag + cell.inner + '</c>';
+      }
+      rowXml += '</row>';
+      outRows.push(rowXml);
+    }
+
+    if (outRows.length === 0) return sheetXml;
+
+    if (!/<sheetViews[\s>]/.test(prefix)) {
+      const sdIdx = prefix.indexOf('<sheetData');
+      const freezeXml =
+        `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${Math.max(1, firstPopulatedRow)}" topLeftCell="A${Math.max(2, firstPopulatedRow + 1)}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`;
+      prefix = prefix.slice(0, sdIdx) + freezeXml + prefix.slice(sdIdx);
+    }
+
+    if (!/<cols[\s>]/.test(prefix) && colMaxWidth.size > 0) {
+      const colsXml = Array.from(colMaxWidth.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([cIdx, w]) => `<col min="${cIdx + 1}" max="${cIdx + 1}" width="${w}" customWidth="1"/>`)
+        .join('');
+      const sdIdx = prefix.indexOf('<sheetData');
+      prefix = prefix.slice(0, sdIdx) + `<cols>${colsXml}</cols>` + prefix.slice(sdIdx);
+    }
+
+    return prefix + outRows.join('') + suffix;
+  };
+
+  const computeSbuYearSummaryData = (enrichedRows: MainCohortEnrichedRow[]) => {
+    let totalLeads = 0;
+    let allDndCount = 0;
+    let acqDndCount = 0;
+    let retDndCount = 0;
+    let orderedCount = 0;
+    let highlightedCount = 0;
+
+    const byClm = new Map<
+      string,
+      { label: string; total: number; allDnd: number; acq: number; ret: number; ordered: number; highlighted: number }
+    >();
+
+    for (let i = 0; i < enrichedRows.length; i++) {
+      const r = enrichedRows[i];
+      if (r.isHeader) continue;
+      totalLeads++;
+      const hasAllDnd = Boolean(r.aa);
+      const hasAcq = Boolean(r.ab);
+      const hasRet = Boolean(r.ac);
+      const hasOrd = Boolean(r.ad);
+      const hasAny = hasAllDnd || hasAcq || hasRet || hasOrd;
+
+      if (hasAllDnd) allDndCount++;
+      if (hasAcq) acqDndCount++;
+      if (hasRet) retDndCount++;
+      if (hasOrd) orderedCount++;
+      if (hasAny) highlightedCount++;
+
+      const clmLabel = r.clmMapping.trim() || '(Blank)';
+      const key = clmLabel.toLowerCase();
+      let bucket = byClm.get(key);
+      if (!bucket) {
+        bucket = { label: clmLabel, total: 0, allDnd: 0, acq: 0, ret: 0, ordered: 0, highlighted: 0 };
+        byClm.set(key, bucket);
+      }
+      bucket.total++;
+      if (hasAllDnd) bucket.allDnd++;
+      if (hasAcq) bucket.acq++;
+      if (hasRet) bucket.ret++;
+      if (hasOrd) bucket.ordered++;
+      if (hasAny) bucket.highlighted++;
+    }
+
+    const clmRows = Array.from(byClm.values()).sort((a, b) => b.total - a.total || a.label.localeCompare(b.label));
+    return {
+      totalLeads,
+      allDndCount,
+      acqDndCount,
+      retDndCount,
+      orderedCount,
+      highlightedCount,
+      dialableCount: totalLeads - highlightedCount,
+      clmRows,
+    };
+  };
+
+  const buildSbuYearSummarySheetXml = (
+    enrichedRows: MainCohortEnrichedRow[],
+    stylesInfo: StylesManager
+  ): Uint8Array => {
+    const summary = computeSbuYearSummaryData(enrichedRows);
+    const enc = new TextEncoder();
+    const inlineStr = (col: string, r: number, val: string, xf: number) =>
+      `<c r="${col}${r}" t="inlineStr" s="${xf}"><is><t>${escapeXmlText(val)}</t></is></c>`;
+    const numCell = (col: string, r: number, val: number, xf: number) =>
+      `<c r="${col}${r}" s="${xf}"><v>${val}</v></c>`;
+
+    const rowsXml: string[] = [];
+    rowsXml.push(
+      `<row r="1">${inlineStr('A', 1, 'SBU Year Summary', stylesInfo.headerXfId)}${inlineStr('B', 1, 'Count', stylesInfo.headerXfId)}</row>`
+    );
+
+    const overview: Array<[string, number]> = [
+      ['Total Leads', summary.totalLeads],
+      ['All DND', summary.allDndCount],
+      ['Acquisition DND', summary.acqDndCount],
+      ['Retention DND', summary.retDndCount],
+      ['Ordered Customer', summary.orderedCount],
+      ['Highlighted Rows (Any DND)', summary.highlightedCount],
+    ];
+    for (let i = 0; i < overview.length; i++) {
+      const r = i + 2;
+      rowsXml.push(
+        `<row r="${r}">${inlineStr('A', r, overview[i][0], stylesInfo.summaryDataXfId)}${numCell('B', r, overview[i][1], stylesInfo.summaryNumXfId)}</row>`
+      );
+    }
+    rowsXml.push(
+      `<row r="8">${inlineStr('A', 8, 'Net Dialable Leads', stylesInfo.summaryTotalXfId)}${numCell('B', 8, summary.dialableCount, stylesInfo.summaryTotalXfId)}</row>`
+    );
+
+    const hdrRow = 10;
+    const clmHeaders = [
+      'CLM_Mapping',
+      'Total Leads',
+      'All DND',
+      'Acquisition DND',
+      'Retention DND',
+      'Ordered Customer',
+      'Highlighted (Any DND)',
+      'Net Dialable',
+    ];
+    rowsXml.push(
+      `<row r="${hdrRow}">${clmHeaders
+        .map((h, idx) => inlineStr(indexToColLetters(idx), hdrRow, h, stylesInfo.headerXfId))
+        .join('')}</row>`
+    );
+
+    let cursorRow = hdrRow + 1;
+    for (const item of summary.clmRows) {
+      const dialable = item.total - item.highlighted;
+      rowsXml.push(
+        `<row r="${cursorRow}">` +
+          inlineStr('A', cursorRow, item.label, stylesInfo.summaryDataXfId) +
+          numCell('B', cursorRow, item.total, stylesInfo.summaryNumXfId) +
+          numCell('C', cursorRow, item.allDnd, stylesInfo.summaryNumXfId) +
+          numCell('D', cursorRow, item.acq, stylesInfo.summaryNumXfId) +
+          numCell('E', cursorRow, item.ret, stylesInfo.summaryNumXfId) +
+          numCell('F', cursorRow, item.ordered, stylesInfo.summaryNumXfId) +
+          numCell('G', cursorRow, item.highlighted, stylesInfo.summaryNumXfId) +
+          numCell('H', cursorRow, dialable, stylesInfo.summaryNumXfId) +
+          '</row>'
+      );
+      cursorRow++;
+    }
+
+    rowsXml.push(
+      `<row r="${cursorRow}">` +
+        inlineStr('A', cursorRow, 'Total', stylesInfo.summaryTotalXfId) +
+        numCell('B', cursorRow, summary.totalLeads, stylesInfo.summaryTotalXfId) +
+        numCell('C', cursorRow, summary.allDndCount, stylesInfo.summaryTotalXfId) +
+        numCell('D', cursorRow, summary.acqDndCount, stylesInfo.summaryTotalXfId) +
+        numCell('E', cursorRow, summary.retDndCount, stylesInfo.summaryTotalXfId) +
+        numCell('F', cursorRow, summary.orderedCount, stylesInfo.summaryTotalXfId) +
+        numCell('G', cursorRow, summary.highlightedCount, stylesInfo.summaryTotalXfId) +
+        numCell('H', cursorRow, summary.dialableCount, stylesInfo.summaryTotalXfId) +
+        '</row>'
+    );
+
+    const xml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:H${cursorRow}"/>` +
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      '<cols>' +
+      '<col min="1" max="1" width="36" customWidth="1"/>' +
+      '<col min="2" max="2" width="15" customWidth="1"/>' +
+      '<col min="3" max="3" width="14" customWidth="1"/>' +
+      '<col min="4" max="4" width="18" customWidth="1"/>' +
+      '<col min="5" max="5" width="18" customWidth="1"/>' +
+      '<col min="6" max="6" width="18" customWidth="1"/>' +
+      '<col min="7" max="7" width="22" customWidth="1"/>' +
+      '<col min="8" max="8" width="15" customWidth="1"/>' +
+      '</cols>' +
+      `<sheetData>${rowsXml.join('')}</sheetData></worksheet>`;
+    return enc.encode(xml);
+  };
+
+  const patchMainCohortSheetXml = (
+    rawSheetXml: string,
+    enrichedRows: MainCohortEnrichedRow[],
+    sstIndices: [number, number, number, number],
+    emptySstSet: Set<string>,
+    stylesInfo: StylesManager
+  ): string => {
+    const sdStart = rawSheetXml.indexOf('<sheetData');
+    if (sdStart < 0) return rawSheetXml;
+    const sdOpenEnd = rawSheetXml.indexOf('>', sdStart);
+    if (sdOpenEnd < 0) return rawSheetXml;
+
+    const isEmptySheetData = rawSheetXml[sdOpenEnd - 1] === '/';
+    const sdEnd = isEmptySheetData ? sdOpenEnd + 1 : rawSheetXml.indexOf('</sheetData>', sdOpenEnd + 1);
+    if (sdEnd < 0) return rawSheetXml;
+
+    const enrichedByRowNum = new Map<number, MainCohortEnrichedRow>();
+    let maxRowNum = 1;
+    for (let i = 0; i < enrichedRows.length; i++) {
+      const r = enrichedRows[i];
+      const rn = r.rowIndex + 1;
+      enrichedByRowNum.set(rn, r);
+      if (rn > maxRowNum) maxRowNum = rn;
+    }
+
+    let prefix = rawSheetXml.slice(0, sdOpenEnd + 1);
+    if (isEmptySheetData) {
+      prefix = prefix.slice(0, -2) + '>';
+    }
+    const suffix = rawSheetXml.slice(sdEnd);
+
+    const dimMatch = /<dimension\s+ref="([^"]+)"\s*\/>/.exec(prefix);
+    if (dimMatch) {
+      const parts = dimMatch[1].split(':');
+      const endRef = parts[1] || parts[0] || 'A1';
+      const endRefMatch = /^([A-Z]+)(\d+)$/.exec(endRef);
+      const origEndCol = endRefMatch ? colLettersToIndex(endRefMatch[1]) : 0;
+      const origEndRow = endRefMatch ? Number(endRefMatch[2]) : 1;
+      const finalEndCol = indexToColLetters(Math.max(origEndCol, 29));
+      const finalEndRow = Math.max(origEndRow, maxRowNum);
+      prefix = prefix.replace(dimMatch[0], `<dimension ref="A1:${finalEndCol}${finalEndRow}"/>`);
+    }
+
+    const freezeXml =
       '<sheetViews><sheetView workbookViewId="0">' +
       '<pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>' +
       '<selection pane="bottomRight" activeCell="B2" sqref="B2"/>' +
       '</sheetView></sheetViews>';
-    const formatAndColsXml =
-      '<sheetFormatPr defaultColWidth="18" defaultRowHeight="15"/>' +
-      `<cols><col min="1" max="16384" width="18" customWidth="1" style="${defaultColXfId}"/></cols>`;
+    if (/<sheetViews\/>|<sheetViews>[\s\S]*?<\/sheetViews>/.test(prefix)) {
+      prefix = prefix.replace(/<sheetViews\/>|<sheetViews>[\s\S]*?<\/sheetViews>/, freezeXml);
+    } else {
+      const insertAt = prefix.indexOf('<sheetFormatPr');
+      const idx = insertAt >= 0 ? insertAt : prefix.indexOf('<cols') >= 0 ? prefix.indexOf('<cols') : prefix.indexOf('<sheetData');
+      prefix = prefix.slice(0, idx) + freezeXml + prefix.slice(idx);
+    }
 
-    // Strip existing sheetViews, sheetFormatPr, and cols so ECMA-376 element order is exact
-    prefix = prefix
-      .replace(/<sheetViews\/>|<sheetViews>[\s\S]*?<\/sheetViews>/, '')
-      .replace(/<sheetFormatPr\/>|<sheetFormatPr[^>]*>[\s\S]*?<\/sheetFormatPr>|<sheetFormatPr[^>]*\/>/, '')
-      .replace(/<cols\/>|<cols>[\s\S]*?<\/cols>/, '');
-
-    const sdPrefixIdx = prefix.indexOf('<sheetData');
-    prefix =
-      prefix.slice(0, sdPrefixIdx) +
-      freezeSheetViewsXml +
-      formatAndColsXml +
-      prefix.slice(sdPrefixIdx);
+    const aaAdColsXml =
+      '<col min="27" max="27" width="16" customWidth="1"/>' +
+      '<col min="28" max="28" width="24" customWidth="1"/>' +
+      '<col min="29" max="29" width="24" customWidth="1"/>' +
+      '<col min="30" max="30" width="20" customWidth="1"/>';
+    if (/<cols>[\s\S]*?<\/cols>/.test(prefix)) {
+      prefix = prefix.replace(/<cols>([\s\S]*?)<\/cols>/, (_, innerCols: string) => {
+        const cleaned = innerCols.replace(/<col[^>]*\bmin="(2[7-9]|30)"[^>]*\/>/g, '');
+        return `<cols>${cleaned}${aaAdColsXml}</cols>`;
+      });
+    } else {
+      const sdIdx = prefix.indexOf('<sheetData');
+      prefix = prefix.slice(0, sdIdx) + `<cols><col min="1" max="1" width="18" customWidth="1"/>${aaAdColsXml}</cols>` + prefix.slice(sdIdx);
+    }
 
     const outParts: string[] = [prefix];
+    const [sstAA, sstAB, sstAC, sstAD] = sstIndices;
+    const headerAaAdXml =
+      `<c r="AA1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAA}</v></c>` +
+      `<c r="AB1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAB}</v></c>` +
+      `<c r="AC1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAC}</v></c>` +
+      `<c r="AD1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAD}</v></c>`;
+
+    let wroteRow1 = false;
+    let headerMaxColBeforeAA = 0;
 
     if (!isEmptySheetData) {
       let cursor = sdOpenEnd + 1;
       let chunk = '';
+      let seqRowNum = 0;
 
       while (cursor < sdEnd) {
-        const cPos = sheetXml.indexOf('<c ', cursor);
-        if (cPos < 0 || cPos >= sdEnd) {
-          chunk += sheetXml.slice(cursor, sdEnd);
-          break;
+        const rStart = rawSheetXml.indexOf('<row', cursor);
+        if (rStart < 0 || rStart >= sdEnd) break;
+        const nextCh = rawSheetXml[rStart + 4];
+        if (nextCh !== ' ' && nextCh !== '>' && nextCh !== '/') {
+          cursor = rStart + 4;
+          continue;
         }
-        chunk += sheetXml.slice(cursor, cPos);
+        const rOpenEnd = rawSheetXml.indexOf('>', rStart);
+        if (rOpenEnd < 0 || rOpenEnd >= sdEnd) break;
+        const rOpenTag = rawSheetXml.slice(rStart, rOpenEnd + 1);
+        const rMatch = /\br="(\d+)"/.exec(rOpenTag);
+        const rowNum = rMatch ? Number(rMatch[1]) : seqRowNum + 1;
+        seqRowNum = rowNum;
 
-        const tagEnd = sheetXml.indexOf('>', cPos);
-        if (tagEnd < 0 || tagEnd >= sdEnd) {
-          chunk += sheetXml.slice(cPos, sdEnd);
-          break;
+        if (rawSheetXml[rOpenEnd - 1] === '/') {
+          cursor = rOpenEnd + 1;
+          continue;
         }
+        const rClose = rawSheetXml.indexOf('</row>', rOpenEnd + 1);
+        if (rClose < 0 || rClose >= sdEnd) break;
 
-        if (sheetXml[tagEnd - 1] === '/') {
-          chunk += sheetXml.slice(cPos, tagEnd + 1);
-          cursor = tagEnd + 1;
-        } else {
-          const closePos = sheetXml.indexOf('</c>', tagEnd + 1);
-          if (closePos < 0 || closePos >= sdEnd) {
-            chunk += sheetXml.slice(cPos, sdEnd);
-            break;
+        const rInner = rawSheetXml.slice(rOpenEnd + 1, rClose);
+        cursor = rClose + 6;
+
+        const enriched = rowNum === 1 ? undefined : enrichedByRowNum.get(rowNum);
+        const isRowHeader = rowNum === 1 || Boolean(enriched?.isHeader);
+        const hasDnd = Boolean(
+          !isRowHeader &&
+          enriched &&
+          (enriched.aa || enriched.ab || enriched.ac || enriched.ad)
+        );
+
+        let beforeAA = '';
+        let afterAD = '';
+        const highlightedColsBeforeAA = hasDnd ? new Map<number, string>() : null;
+        let rowMaxColBeforeAA = headerMaxColBeforeAA;
+        let cCursor = 0;
+        let seqColIdx = 0;
+
+        while (cCursor < rInner.length) {
+          const cStart = rInner.indexOf('<c', cCursor);
+          if (cStart < 0) break;
+          const cNext = rInner[cStart + 2];
+          if (cNext !== ' ' && cNext !== '>' && cNext !== '/') {
+            cCursor = cStart + 2;
+            continue;
+          }
+          const cTagEnd = rInner.indexOf('>', cStart);
+          if (cTagEnd < 0) break;
+
+          let openTag: string;
+          let inner = '';
+          if (rInner[cTagEnd - 1] === '/') {
+            openTag = rInner.slice(cStart, cTagEnd + 1);
+            cCursor = cTagEnd + 1;
+          } else {
+            const cClose = rInner.indexOf('</c>', cTagEnd + 1);
+            if (cClose < 0) break;
+            openTag = rInner.slice(cStart, cTagEnd + 1);
+            inner = rInner.slice(cTagEnd + 1, cClose);
+            cCursor = cClose + 4;
           }
 
-          const openTag = sheetXml.slice(cPos, tagEnd + 1);
-          const inner = sheetXml.slice(tagEnd + 1, closePos);
+          if (!hasWorksheetCellData(openTag, inner, emptySstSet)) continue;
 
-          if (!hasWorksheetCellData(openTag, inner, emptySstSet)) {
-            chunk += sheetXml.slice(cPos, closePos + 4);
-            cursor = closePos + 4;
-          } else {
-            const refMatch = /\br="([A-Z]+)(\d+)"/.exec(openTag);
-            if (!refMatch) {
-              chunk += sheetXml.slice(cPos, closePos + 4);
-              cursor = closePos + 4;
-            } else {
-              const colLetters = refMatch[1];
-              const rowNum = Number(refMatch[2]);
-              const sMatch = /\bs="(\d+)"/.exec(openTag);
-              const origStyleIdx = sMatch ? Number(sMatch[1]) : 0;
-              const kind = rowNum === 1 ? 'header' : colLetters === 'A' ? 'colA' : 'data';
-              const newStyleIdx = getOrCreateXf(kind, origStyleIdx);
+          const refMatch = /\br="([A-Z]+)\d+"/.exec(openTag);
+          const colIdx = refMatch ? colLettersToIndex(refMatch[1]) : seqColIdx;
+          seqColIdx = colIdx + 1;
 
-              const newOpenTag = sMatch
-                ? openTag.replace(/\bs="\d+"/, `s="${newStyleIdx}"`)
-                : openTag.slice(0, -1) + ` s="${newStyleIdx}">`;
+          if (colIdx >= 26 && colIdx <= 29) continue;
 
-              chunk += newOpenTag + inner + '</c>';
-              cursor = closePos + 4;
+          if (isRowHeader && colIdx < 26 && colIdx > headerMaxColBeforeAA) {
+            headerMaxColBeforeAA = colIdx;
+          }
+
+          let finalOpenTag = openTag;
+          const isNumeric =
+            !finalOpenTag.includes('t="s"') &&
+            !finalOpenTag.includes('t="str"') &&
+            !finalOpenTag.includes('t="inlineStr"') &&
+            !finalOpenTag.includes('t="b"');
+
+          if (rowNum === 1) {
+            finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.headerXfId);
+          } else if (hasDnd) {
+            const sMatch = /\bs="(\d+)"/.exec(finalOpenTag);
+            const origS = sMatch ? Number(sMatch[1]) : 0;
+            const hlXf = stylesInfo.getHighlightXf(origS, colIdx === 0 && isNumeric);
+            finalOpenTag = setCellStyleAttr(finalOpenTag, hlXf);
+          } else if (colIdx === 0 && isNumeric) {
+            const sMatch = /\bs="(\d+)"/.exec(finalOpenTag);
+            if (!sMatch || sMatch[1] === '0') {
+              finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.intDataXfId);
             }
           }
+
+          const cellXml = finalOpenTag + inner + '</c>';
+          if (colIdx < 26) {
+            if (highlightedColsBeforeAA) {
+              highlightedColsBeforeAA.set(colIdx, cellXml);
+              if (colIdx > rowMaxColBeforeAA) rowMaxColBeforeAA = colIdx;
+            } else {
+              beforeAA += cellXml;
+            }
+          } else {
+            afterAD += cellXml;
+          }
+        }
+
+        if (highlightedColsBeforeAA) {
+          const fillEndCol = Math.max(headerMaxColBeforeAA, rowMaxColBeforeAA);
+          const parts: string[] = [];
+          for (let c = 0; c <= fillEndCol; c++) {
+            const existingCell = highlightedColsBeforeAA.get(c);
+            if (existingCell) {
+              parts.push(existingCell);
+            } else {
+              parts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${stylesInfo.highlightLookupXfId}"/>`);
+            }
+          }
+          beforeAA = parts.join('');
+        }
+
+        let aaAdXml = '';
+        if (rowNum === 1) {
+          wroteRow1 = true;
+          aaAdXml = headerAaAdXml;
+        } else if (enriched) {
+          if (enriched.isHeader) {
+            aaAdXml = headerAaAdXml;
+          } else if (hasDnd) {
+            const hlXf = stylesInfo.highlightLookupXfId;
+            aaAdXml =
+              (enriched.aa ? `<c r="AA${rowNum}" t="s" s="${hlXf}"><v>${sstAA}</v></c>` : `<c r="AA${rowNum}" s="${hlXf}"/>`) +
+              (enriched.ab ? `<c r="AB${rowNum}" t="s" s="${hlXf}"><v>${sstAB}</v></c>` : `<c r="AB${rowNum}" s="${hlXf}"/>`) +
+              (enriched.ac ? `<c r="AC${rowNum}" t="s" s="${hlXf}"><v>${sstAC}</v></c>` : `<c r="AC${rowNum}" s="${hlXf}"/>`) +
+              (enriched.ad ? `<c r="AD${rowNum}" t="s" s="${hlXf}"><v>${sstAD}</v></c>` : `<c r="AD${rowNum}" s="${hlXf}"/>`);
+          }
+        }
+
+        if (beforeAA || aaAdXml || afterAD) {
+          chunk += `<row r="${rowNum}">${beforeAA}${aaAdXml}${afterAD}</row>`;
         }
 
         if (chunk.length >= 65536) {
@@ -1988,244 +3026,566 @@ export default function App() {
       if (chunk) outParts.push(chunk);
     }
 
-    outParts.push(suffix);
+    if (!wroteRow1) {
+      outParts.splice(1, 0, `<row r="1">${headerAaAdXml}</row>`);
+    }
 
-    let nextStylesXml = stylesXml;
-    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fonts', appendedFonts, baseFontCount + 2);
-    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fills', appendedFills, baseFillCount + 1);
-    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'borders', appendedBorders, baseBorderCount + 1);
-    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'cellXfs', appendedXfs.join(''), nextXfId);
+    outParts.push(isEmptySheetData ? '</sheetData>' + suffix : suffix);
+    return outParts.join('');
+  };
 
-    return {
-      stylesXml: nextStylesXml,
-      sheetXml: outParts.join(''),
+  const buildDndSheetXml = async (
+    headers: [string, string, string, string],
+    dndRows: ProcessedRecord[],
+    acqRows: FilteredCohortRow[],
+    retRows: FilteredCohortRow[],
+    orderedRows: ProcessedRecord[],
+    headerXfId: number,
+    intDataXfId: number
+  ): Promise<Uint8Array> => {
+    const maxRows = Math.max(dndRows.length, acqRows.length, retRows.length, orderedRows.length);
+    const totalRowCount = maxRows + 1;
+    const xmlParts: string[] = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D${totalRowCount}"/>` +
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+        '<cols><col min="1" max="1" width="18" customWidth="1"/><col min="2" max="2" width="24" customWidth="1"/><col min="3" max="3" width="24" customWidth="1"/><col min="4" max="4" width="18" customWidth="1"/></cols>' +
+        '<sheetData>' +
+        `<row r="1"><c r="A1" t="inlineStr" s="${headerXfId}"><is><t>${escapeXmlText(headers[0])}</t></is></c><c r="B1" t="inlineStr" s="${headerXfId}"><is><t>${escapeXmlText(headers[1])}</t></is></c><c r="C1" t="inlineStr" s="${headerXfId}"><is><t>${escapeXmlText(headers[2])}</t></is></c><c r="D1" t="inlineStr" s="${headerXfId}"><is><t>${escapeXmlText(headers[3])}</t></is></c></row>`,
+    ];
+
+    let chunk = '';
+    for (let i = 0; i < maxRows; i++) {
+      const r = i + 2;
+      const cA = formatCellXml('A', r, dndRows[i]?.msisdn, intDataXfId);
+      const cB = formatCellXml('B', r, acqRows[i]?.msisdn, intDataXfId);
+      const cC = formatCellXml('C', r, retRows[i]?.msisdn, intDataXfId);
+      const cD = formatCellXml('D', r, orderedRows[i]?.msisdn, intDataXfId);
+      if (cA || cB || cC || cD) {
+        chunk += `<row r="${r}">${cA}${cB}${cC}${cD}</row>`;
+      }
+      if ((i & 4095) === 4095) {
+        xmlParts.push(chunk);
+        chunk = '';
+      }
+    }
+    if (chunk) xmlParts.push(chunk);
+    xmlParts.push('</sheetData></worksheet>');
+
+    const blob = new Blob(xmlParts);
+    return new Uint8Array(await blob.arrayBuffer());
+  };
+
+  const buildDndTabData = () => {
+    const acqDialDays = submittedCohortSegments.find(s => s.id === 'seg1')?.days ?? 0;
+    const acqAnsDays = submittedCohortSegments.find(s => s.id === 'seg2')?.days ?? 0;
+    const retDialDays = submittedCohortSegments.find(s => s.id === 'seg3')?.days ?? 0;
+    const retAnsDays = submittedCohortSegments.find(s => s.id === 'seg4')?.days ?? 0;
+
+    const dndRows: ProcessedRecord[] = [];
+    const orderedRows: ProcessedRecord[] = [];
+    for (let i = 0; i < visibleMainRows.length; i++) {
+      const r = visibleMainRows[i];
+      if (r.status.trim().toLowerCase() === 'ordered customer') {
+        orderedRows.push(r);
+      } else {
+        dndRows.push(r);
+      }
+    }
+
+    const acqRows: FilteredCohortRow[] = [];
+    const retRows: FilteredCohortRow[] = [];
+    for (let i = 0; i < filteredCohortRows.length; i++) {
+      const r = filteredCohortRows[i];
+      if (r.matchedSegment.startsWith('Acquisition')) {
+        acqRows.push(r);
+      } else if (r.matchedSegment.startsWith('Retention')) {
+        retRows.push(r);
+      }
+    }
+
+    const headers: [string, string, string, string] = [
+      'All DND',
+      `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
+      `Retention [${retDialDays}D & ${retAnsDays}D]`,
+      'Ordered Customer',
+    ];
+
+    return { headers, dndRows, acqRows, retRows, orderedRows };
+  };
+
+  const patchMainCohortZipDirectly = async (
+    buffer: ArrayBuffer,
+    mainCohortSheetName: string,
+    enrichedRows: MainCohortEnrichedRow[]
+  ): Promise<Uint8Array | null> => {
+    if (typeof DecompressionStream === 'undefined' || typeof CompressionStream === 'undefined') {
+      return null;
+    }
+
+    const zipEntries = await readZipEntries(buffer);
+    if (!zipEntries) return null;
+
+    const dec = new TextDecoder();
+    const enc = new TextEncoder();
+
+    const byName = new Map<string, ZipEntryData>();
+    const filteredEntries: ZipEntryData[] = [];
+    const removedPartPaths: string[] = [];
+
+    for (const entry of zipEntries) {
+      const lower = entry.name.toLowerCase();
+      if (
+        lower === 'xl/calcchain.xml' ||
+        lower.startsWith('xl/printersettings/') ||
+        lower.startsWith('docprops/thumbnail.')
+      ) {
+        removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
+        continue;
+      }
+      byName.set(entry.name, entry);
+      filteredEntries.push(entry);
+    }
+
+    const workbookEntry = byName.get('xl/workbook.xml');
+    const relsEntry = byName.get('xl/_rels/workbook.xml.rels');
+    const contentTypesEntry = byName.get('[Content_Types].xml');
+    if (!workbookEntry || !relsEntry || !contentTypesEntry) return null;
+
+    let workbookXml = dec.decode(workbookEntry.rawData);
+    let relsXml = dec.decode(relsEntry.rawData);
+    let contentTypesXml = dec.decode(contentTypesEntry.rawData);
+
+    const parser = new DOMParser();
+    const wbDoc = parser.parseFromString(workbookXml, 'application/xml');
+    const sheetEls = wbDoc.getElementsByTagName('sheet');
+
+    interface OrigSheetMeta {
+      origIdx: number;
+      name: string;
+      sheetId: string;
+      rid: string;
+      path: string | null;
+    }
+
+    const origSheets: OrigSheetMeta[] = [];
+    let maxSheetId = 0;
+
+    for (let i = 0; i < sheetEls.length; i++) {
+      const s = sheetEls[i];
+      const sName = s.getAttribute('name') || '';
+      const sheetId = s.getAttribute('sheetId') || String(i + 1);
+      const rid =
+        s.getAttribute('r:id') ||
+        s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+        '';
+      const numId = Number(sheetId) || 0;
+      if (numId > maxSheetId) maxSheetId = numId;
+      origSheets.push({
+        origIdx: i,
+        name: sName,
+        sheetId,
+        rid,
+        path: resolveSheetXmlPath(workbookXml, relsXml, sName),
+      });
+    }
+
+    const mainOrig =
+      origSheets.find(s => s.name === mainCohortSheetName) ||
+      origSheets.find(s => s.name.trim().toLowerCase() === 'main_cohort') ||
+      null;
+    if (!mainOrig || !mainOrig.path || !byName.has(mainOrig.path)) return null;
+
+    const sbuCandidates = origSheets.filter(
+      s => s.rid !== mainOrig.rid && s.name.trim().toLowerCase() !== 'dnd' && isSbuSummarySheetName(s.name)
+    );
+    const sbuOrig =
+      sbuCandidates.find(s => s.name.trim().toLowerCase() === 'sbu year summary') ||
+      sbuCandidates.find(s => s.name.trim().toLowerCase() === 'sbu wise summary') ||
+      sbuCandidates[0] ||
+      null;
+
+    const dndOrig =
+      origSheets.find(s => s.rid !== mainOrig.rid && s.rid !== sbuOrig?.rid && s.name.trim().toLowerCase() === 'dnd') ||
+      null;
+
+    const dndData = buildDndTabData();
+    const stylesEntry = byName.get('xl/styles.xml');
+    const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
+
+    const sstEntry = byName.get('xl/sharedStrings.xml');
+    const sstResult = appendSharedStringsXml(
+      sstEntry ? dec.decode(sstEntry.rawData) : null,
+      dndData.headers
+    );
+    if (sstEntry) {
+      sstEntry.rawData = enc.encode(sstResult.xml);
+    } else {
+      const newSstEntry: ZipEntryData = {
+        versionMade: 20,
+        versionNeed: 20,
+        modTime: 0,
+        modDate: 0,
+        intAttr: 0,
+        extAttr: 0,
+        name: 'xl/sharedStrings.xml',
+        nameBytes: enc.encode('xl/sharedStrings.xml'),
+        rawData: enc.encode(sstResult.xml),
+      };
+      byName.set('xl/sharedStrings.xml', newSstEntry);
+      filteredEntries.push(newSstEntry);
+    }
+
+    const sstTuple: [number, number, number, number] = [
+      sstResult.indices[0],
+      sstResult.indices[1],
+      sstResult.indices[2],
+      sstResult.indices[3],
+    ];
+
+    const allocateNewSheetSlot = () => {
+      let sheetNum = 1;
+      while (byName.has(`xl/worksheets/sheet${sheetNum}.xml`)) sheetNum++;
+      const path = `xl/worksheets/sheet${sheetNum}.xml`;
+
+      let ridNum = 1;
+      while (new RegExp(`\\bId="rId${ridNum}"`).test(relsXml)) ridNum++;
+      const rid = `rId${ridNum}`;
+      maxSheetId += 1;
+      const sheetId = String(maxSheetId);
+      return { sheetNum, path, rid, sheetId };
     };
+
+    // 1. Patch main_cohort XML
+    const mainCohortEntry = byName.get(mainOrig.path)!;
+    const cleanKeptSheetPr = (xml: string) =>
+      xml.replace(/<pageSetup\b([^>]*)\br:id="[^"]*"([^>]*)\/?>/g, '<pageSetup$1$2/>');
+    mainCohortEntry.rawData = enc.encode(
+      cleanKeptSheetPr(
+        patchMainCohortSheetXml(
+          dec.decode(mainCohortEntry.rawData),
+          enrichedRows,
+          sstTuple,
+          sstResult.emptySstSet,
+          stylesManager
+        )
+      )
+    );
+
+    // 2. Preserve/format or create SBU Year Summary
+    let sbuSheetId: string;
+    let sbuRid: string;
+    let sbuPath: string;
+    const sbuOrigEntry = sbuOrig?.path ? byName.get(sbuOrig.path) : undefined;
+    if (sbuOrig && sbuOrig.path && sbuOrigEntry) {
+      sbuSheetId = sbuOrig.sheetId;
+      sbuRid = sbuOrig.rid;
+      sbuPath = sbuOrig.path;
+      sbuOrigEntry.rawData = enc.encode(
+        cleanKeptSheetPr(
+          processSbuSummarySheetXml(dec.decode(sbuOrigEntry.rawData), sstResult.emptySstSet, stylesManager)
+        )
+      );
+    } else {
+      const slot = allocateNewSheetSlot();
+      sbuSheetId = slot.sheetId;
+      sbuRid = slot.rid;
+      sbuPath = slot.path;
+      const sbuEntry: ZipEntryData = {
+        versionMade: 20,
+        versionNeed: 20,
+        modTime: 0,
+        modDate: 0,
+        intAttr: 0,
+        extAttr: 0,
+        name: sbuPath,
+        nameBytes: enc.encode(sbuPath),
+        rawData: buildSbuYearSummarySheetXml(enrichedRows, stylesManager),
+      };
+      byName.set(sbuPath, sbuEntry);
+      filteredEntries.push(sbuEntry);
+      relsXml = relsXml.replace(
+        '</Relationships>',
+        `<Relationship Id="${sbuRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/></Relationships>`
+      );
+      contentTypesXml = contentTypesXml.replace(
+        '</Types>',
+        `<Override PartName="/${sbuPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
+      );
+    }
+
+    // 3. Build or overwrite Dnd tab XML
+    const dndBytes = await buildDndSheetXml(
+      dndData.headers,
+      dndData.dndRows,
+      dndData.acqRows,
+      dndData.retRows,
+      dndData.orderedRows,
+      stylesManager.headerXfId,
+      stylesManager.intDataXfId
+    );
+    let dndSheetId: string;
+    let dndRid: string;
+    let dndPath: string;
+    const dndOrigEntry = dndOrig?.path ? byName.get(dndOrig.path) : undefined;
+    if (dndOrig && dndOrig.path && dndOrigEntry) {
+      dndSheetId = dndOrig.sheetId;
+      dndRid = dndOrig.rid;
+      dndPath = dndOrig.path;
+      dndOrigEntry.rawData = dndBytes;
+    } else {
+      const slot = allocateNewSheetSlot();
+      dndSheetId = slot.sheetId;
+      dndRid = slot.rid;
+      dndPath = slot.path;
+      const dndEntry: ZipEntryData = {
+        versionMade: 20,
+        versionNeed: 20,
+        modTime: 0,
+        modDate: 0,
+        intAttr: 0,
+        extAttr: 0,
+        name: dndPath,
+        nameBytes: enc.encode(dndPath),
+        rawData: dndBytes,
+      };
+      byName.set(dndPath, dndEntry);
+      filteredEntries.push(dndEntry);
+      relsXml = relsXml.replace(
+        '</Relationships>',
+        `<Relationship Id="${dndRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/></Relationships>`
+      );
+      contentTypesXml = contentTypesXml.replace(
+        '</Types>',
+        `<Override PartName="/${dndPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
+      );
+    }
+
+    // Finalize styles.xml AFTER all sheets (including highlight XFs) have been processed
+    const finalizedStylesXml = stylesManager.finalize();
+    if (stylesEntry) {
+      stylesEntry.rawData = enc.encode(finalizedStylesXml);
+    } else {
+      const newStyles: ZipEntryData = {
+        versionMade: 20,
+        versionNeed: 20,
+        modTime: 0,
+        modDate: 0,
+        intAttr: 0,
+        extAttr: 0,
+        name: 'xl/styles.xml',
+        nameBytes: enc.encode('xl/styles.xml'),
+        rawData: enc.encode(finalizedStylesXml),
+      };
+      byName.set('xl/styles.xml', newStyles);
+      filteredEntries.push(newStyles);
+    }
+
+    // Strip all other tabs outside [main_cohort, SBU Year Summary, Dnd]
+    const keptRids = new Set([mainOrig.rid, sbuRid, dndRid]);
+    const keptPathsLower = new Set([mainOrig.path.toLowerCase(), sbuPath.toLowerCase(), dndPath.toLowerCase()]);
+    const oldToNewIdx = new Map<number, number>();
+    oldToNewIdx.set(mainOrig.origIdx, 0);
+    if (sbuOrig) oldToNewIdx.set(sbuOrig.origIdx, 1);
+    if (dndOrig) oldToNewIdx.set(dndOrig.origIdx, 2);
+
+    const droppedNames: string[] = [];
+    const droppedZipPathsLower = new Set<string>();
+
+    for (const s of origSheets) {
+      if (keptRids.has(s.rid)) continue;
+      droppedNames.push(s.name);
+      if (s.rid) {
+        const escapedRid = s.rid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        relsXml = relsXml.replace(new RegExp(`<Relationship\\b[^>]*\\bId="${escapedRid}"[^>]*\\/>`, 'gi'), '');
+      }
+      if (s.path && !keptPathsLower.has(s.path.toLowerCase())) {
+        const pLower = s.path.toLowerCase();
+        droppedZipPathsLower.add(pLower);
+        removedPartPaths.push('/' + s.path.replace(/^\/+/, ''));
+        const sheetFileName = s.path.split('/').pop() || '';
+        if (sheetFileName) {
+          const sheetRelsPath = `xl/worksheets/_rels/${sheetFileName}.rels`;
+          droppedZipPathsLower.add(sheetRelsPath.toLowerCase());
+          removedPartPaths.push('/' + sheetRelsPath);
+        }
+      }
+    }
+
+    const finalEntries: ZipEntryData[] = [];
+    for (const entry of filteredEntries) {
+      const lower = entry.name.toLowerCase();
+      if (droppedZipPathsLower.has(lower)) continue;
+      if (lower.startsWith('xl/worksheets/_rels/') && lower.endsWith('.rels')) {
+        const cleanedRel = dec
+          .decode(entry.rawData)
+          .replace(/<Relationship\b[^>]*printerSettings[^>]*\/>/gi, '');
+        entry.rawData = enc.encode(cleanedRel);
+      }
+      finalEntries.push(entry);
+    }
+
+    // Enforce exact 3-tab <sheets> order: main_cohort, SBU Year Summary, Dnd
+    const exactSheetsXml =
+      '<sheets>' +
+      `<sheet name="main_cohort" sheetId="${mainOrig.sheetId}" r:id="${mainOrig.rid}"/>` +
+      `<sheet name="SBU Year Summary" sheetId="${sbuSheetId}" r:id="${sbuRid}"/>` +
+      `<sheet name="Dnd" sheetId="${dndSheetId}" r:id="${dndRid}"/>` +
+      '</sheets>';
+    workbookXml = workbookXml.replace(/<sheets>[\s\S]*?<\/sheets>/, exactSheetsXml);
+
+    // Reset activeTab="0" so workbook opens cleanly on main_cohort
+    workbookXml = workbookXml.replace(/<workbookView\b([^>]*)\/>/g, (_, attrs: string) => {
+      let next = attrs.replace(/\bactiveTab="\d+"/g, 'activeTab="0"').replace(/\bfirstSheet="\d+"/g, 'firstSheet="0"');
+      if (!/\bactiveTab="/.test(next)) next += ' activeTab="0"';
+      return `<workbookView${next}/>`;
+    });
+
+    // Clean or remap <definedNames> for removed/reordered sheets
+    workbookXml = workbookXml.replace(/<definedNames>([\s\S]*?)<\/definedNames>/g, (_, innerDns: string) => {
+      const keptDns: string[] = [];
+      const dnRegex = /<definedName\b([^>]*)>([\s\S]*?)<\/definedName>/g;
+      let m: RegExpExecArray | null;
+      while ((m = dnRegex.exec(innerDns)) !== null) {
+        let attrs = m[1];
+        const body = m[2];
+        const localMatch = /\blocalSheetId="(\d+)"/.exec(attrs);
+        if (localMatch) {
+          const oldIdx = Number(localMatch[1]);
+          const newIdx = oldToNewIdx.get(oldIdx);
+          if (newIdx === undefined) continue;
+          attrs = attrs.replace(/\blocalSheetId="\d+"/, `localSheetId="${newIdx}"`);
+        }
+        const refsDropped = droppedNames.some(dnName => {
+          if (!dnName) return false;
+          const esc = dnName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(?:'${esc}'|\\b${esc})!`, 'i').test(body);
+        });
+        if (refsDropped) continue;
+        keptDns.push(`<definedName${attrs}>${body}</definedName>`);
+      }
+      return keptDns.length > 0 ? `<definedNames>${keptDns.join('')}</definedNames>` : '';
+    });
+
+    // Register sharedStrings.xml if it was newly created
+    if (sstResult.createdNew) {
+      if (!relsXml.includes('relationships/sharedStrings')) {
+        let ridNum = 1;
+        while (new RegExp(`\\bId="rId${ridNum}"`).test(relsXml)) ridNum++;
+        relsXml = relsXml.replace(
+          '</Relationships>',
+          `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`
+        );
+      }
+      if (!contentTypesXml.includes('/xl/sharedStrings.xml')) {
+        contentTypesXml = contentTypesXml.replace(
+          '</Types>',
+          '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'
+        );
+      }
+    }
+
+    // Ensure fullCalcOnLoad="1" so SBU Year Summary formulas recalculate automatically on open
+    if (/<calcPr\b[^>]*\/>/.test(workbookXml)) {
+      workbookXml = workbookXml.replace(/<calcPr\b([^>]*)\/>/, (_, attrs: string) => {
+        if (/\bfullCalcOnLoad="/.test(attrs)) {
+          return `<calcPr${attrs.replace(/\bfullCalcOnLoad="[^"]*"/, 'fullCalcOnLoad="1"')}/>`;
+        }
+        return `<calcPr${attrs} fullCalcOnLoad="1"/>`;
+      });
+    } else if (workbookXml.includes('</workbook>')) {
+      workbookXml = workbookXml.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>');
+    }
+
+    // Clean removed part overrides from [Content_Types].xml
+    for (const partPath of removedPartPaths) {
+      const escapedPart = partPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      contentTypesXml = contentTypesXml.replace(
+        new RegExp(`<Override\\b[^>]*\\bPartName="${escapedPart}"[^>]*\\/>`, 'gi'),
+        ''
+      );
+    }
+
+    workbookEntry.rawData = enc.encode(workbookXml);
+    relsEntry.rawData = enc.encode(relsXml);
+    contentTypesEntry.rawData = enc.encode(contentTypesXml);
+
+    return await buildZipBytes(finalEntries);
   };
 
   const recompressWorkbookZip = async (
     wb: XLSX.WorkBook,
-    formatMainCohortSheetName?: string
+    formatMainCohortSheetName?: string,
+    enrichedMainCohortRows?: MainCohortEnrichedRow[],
+    aaAdHeaders?: [string, string, string, string]
   ): Promise<Uint8Array> => {
     if (typeof CompressionStream === 'undefined') {
       return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
     }
     try {
       const rawArr = XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: false, bookSST: true });
-      const src = new Uint8Array(rawArr);
-      const srcView = new DataView(src.buffer, src.byteOffset, src.byteLength);
-
-      const minEocd = Math.max(0, src.length - 65557);
-      let eocd = -1;
-      for (let i = src.length - 22; i >= minEocd; i--) {
-        if (src[i] === 0x50 && src[i + 1] === 0x4b && src[i + 2] === 0x05 && src[i + 3] === 0x06) {
-          if (i + 22 + srcView.getUint16(i + 20, true) === src.length) {
-            eocd = i;
-            break;
-          }
-        }
-      }
-      if (eocd < 0) {
-        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
-      }
-
-      const totalEntries = srcView.getUint16(eocd + 10, true);
-      let cdCursor = srcView.getUint32(eocd + 16, true);
-      if (totalEntries === 0xffff || cdCursor === 0xffffffff) {
+      const rawEntries = await readZipEntries(rawArr);
+      if (!rawEntries) {
         return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
       }
 
       const dec = new TextDecoder();
       const enc = new TextEncoder();
+      const byName = new Map<string, ZipEntryData>();
+      for (const entry of rawEntries) byName.set(entry.name, entry);
 
-      interface RawZipEntry {
-        versionMade: number;
-        versionNeed: number;
-        modTime: number;
-        modDate: number;
-        crc32: number;
-        usz: number;
-        intAttr: number;
-        extAttr: number;
-        name: string;
-        nameBytes: Uint8Array;
-        rawData: Uint8Array;
-      }
+      const workbookEntry = byName.get('xl/workbook.xml');
+      const relsEntry = byName.get('xl/_rels/workbook.xml.rels');
+      const stylesEntry = byName.get('xl/styles.xml');
+      const sstEntry = byName.get('xl/sharedStrings.xml');
 
-      const rawEntries: RawZipEntry[] = [];
-      const rawByName = new Map<string, RawZipEntry>();
+      if (workbookEntry && relsEntry) {
+        const workbookXml = dec.decode(workbookEntry.rawData);
+        const relsXml = dec.decode(relsEntry.rawData);
+        const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
 
-      for (let i = 0; i < totalEntries && cdCursor + 46 <= src.length; i++) {
-        if (srcView.getUint32(cdCursor, true) !== 0x02014b50) break;
-        const versionMade = srcView.getUint16(cdCursor + 4, true);
-        const versionNeed = srcView.getUint16(cdCursor + 6, true);
-        const modTime = srcView.getUint16(cdCursor + 12, true);
-        const modDate = srcView.getUint16(cdCursor + 14, true);
-        const crc32 = srcView.getUint32(cdCursor + 16, true);
-        const usz = srcView.getUint32(cdCursor + 24, true);
-        const nameLen = srcView.getUint16(cdCursor + 28, true);
-        const extraLen = srcView.getUint16(cdCursor + 30, true);
-        const commentLen = srcView.getUint16(cdCursor + 32, true);
-        const intAttr = srcView.getUint16(cdCursor + 36, true);
-        const extAttr = srcView.getUint32(cdCursor + 38, true);
-        const localOff = srcView.getUint32(cdCursor + 42, true);
-
-        const nameBytes = src.subarray(cdCursor + 46, cdCursor + 46 + nameLen);
-        const name = dec.decode(nameBytes);
-        const lfhNameLen = srcView.getUint16(localOff + 26, true);
-        const lfhExtraLen = srcView.getUint16(localOff + 28, true);
-        const dataStart = localOff + 30 + lfhNameLen + lfhExtraLen;
-        if (dataStart + usz > src.length) {
-          return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+        let sstResult: { xml: string; indices: number[]; emptySstSet: Set<string>; createdNew: boolean } | null = null;
+        if (enrichedMainCohortRows && aaAdHeaders) {
+          sstResult = appendSharedStringsXml(sstEntry ? dec.decode(sstEntry.rawData) : null, aaAdHeaders);
+          if (sstEntry) sstEntry.rawData = enc.encode(sstResult.xml);
         }
-        const rawData = src.subarray(dataStart, dataStart + usz);
+        const emptySstSet = sstResult
+          ? sstResult.emptySstSet
+          : sstEntry
+            ? parseEmptySstIndices(dec.decode(sstEntry.rawData))
+            : new Set<string>();
 
-        const entry: RawZipEntry = {
-          versionMade,
-          versionNeed,
-          modTime,
-          modDate,
-          crc32,
-          usz,
-          intAttr,
-          extAttr,
-          name,
-          nameBytes,
-          rawData,
-        };
-        rawEntries.push(entry);
-        rawByName.set(name, entry);
-        cdCursor += 46 + nameLen + extraLen + commentLen;
-      }
-
-      if (formatMainCohortSheetName) {
-        const workbookEntry = rawByName.get('xl/workbook.xml');
-        const relsEntry = rawByName.get('xl/_rels/workbook.xml.rels');
-        const stylesEntry = rawByName.get('xl/styles.xml');
-        const sstEntry = rawByName.get('xl/sharedStrings.xml');
-
-        if (workbookEntry && relsEntry && stylesEntry) {
-          const targetSheetPath = resolveSheetXmlPath(
-            dec.decode(workbookEntry.rawData),
-            dec.decode(relsEntry.rawData),
-            formatMainCohortSheetName
-          );
-          const targetSheetEntry = targetSheetPath ? rawByName.get(targetSheetPath) : undefined;
-          if (targetSheetEntry) {
-            const emptySstSet = sstEntry ? parseEmptySstIndices(dec.decode(sstEntry.rawData)) : new Set<string>();
-            const formatted = applyMainCohortOoxmlFormatting(
-              dec.decode(stylesEntry.rawData),
-              dec.decode(targetSheetEntry.rawData),
-              emptySstSet
+        for (const sName of wb.SheetNames) {
+          const sPath = resolveSheetXmlPath(workbookXml, relsXml, sName);
+          const sEntry = sPath ? byName.get(sPath) : undefined;
+          if (!sEntry) continue;
+          if (formatMainCohortSheetName && sName === formatMainCohortSheetName) {
+            if (enrichedMainCohortRows && sstResult) {
+              sEntry.rawData = enc.encode(
+                patchMainCohortSheetXml(
+                  dec.decode(sEntry.rawData),
+                  enrichedMainCohortRows,
+                  [sstResult.indices[0], sstResult.indices[1], sstResult.indices[2], sstResult.indices[3]],
+                  emptySstSet,
+                  stylesManager
+                )
+              );
+            } else {
+              sEntry.rawData = enc.encode(
+                processSbuSummarySheetXml(dec.decode(sEntry.rawData), emptySstSet, stylesManager)
+              );
+            }
+          } else if (isSbuSummarySheetName(sName) || sName.trim().toLowerCase() === 'dnd') {
+            sEntry.rawData = enc.encode(
+              processSbuSummarySheetXml(dec.decode(sEntry.rawData), emptySstSet, stylesManager)
             );
-            const nextStylesBytes = enc.encode(formatted.stylesXml);
-            stylesEntry.rawData = nextStylesBytes;
-            stylesEntry.usz = nextStylesBytes.length;
-            stylesEntry.crc32 = computeCrc32(nextStylesBytes);
-
-            const nextSheetBytes = enc.encode(formatted.sheetXml);
-            targetSheetEntry.rawData = nextSheetBytes;
-            targetSheetEntry.usz = nextSheetBytes.length;
-            targetSheetEntry.crc32 = computeCrc32(nextSheetBytes);
           }
         }
+
+        if (stylesEntry) stylesEntry.rawData = enc.encode(stylesManager.finalize());
       }
 
-      const entries: Array<{
-        versionMade: number;
-        versionNeed: number;
-        modTime: number;
-        modDate: number;
-        crc32: number;
-        usz: number;
-        csz: number;
-        method: number;
-        intAttr: number;
-        extAttr: number;
-        nameBytes: Uint8Array;
-        comp: Uint8Array;
-        localOff: number;
-      }> = [];
-
-      for (let i = 0; i < rawEntries.length; i++) {
-        const re = rawEntries[i];
-        let comp = re.rawData;
-        let method = 0;
-        if (re.usz > 64) {
-          const deflated = await deflateRawNative(re.rawData);
-          if (deflated.length < re.usz) {
-            comp = deflated;
-            method = 8;
-          }
-        }
-        entries.push({
-          versionMade: re.versionMade,
-          versionNeed: re.versionNeed,
-          modTime: re.modTime,
-          modDate: re.modDate,
-          crc32: re.crc32,
-          usz: re.usz,
-          csz: comp.length,
-          method,
-          intAttr: re.intAttr,
-          extAttr: re.extAttr,
-          nameBytes: re.nameBytes,
-          comp,
-          localOff: 0,
-        });
-      }
-
-      let totalLen = 22;
-      for (const e of entries) totalLen += 30 + e.nameBytes.length + e.csz + 46 + e.nameBytes.length;
-
-      const out = new Uint8Array(totalLen);
-      const outView = new DataView(out.buffer);
-      let pos = 0;
-      for (const e of entries) {
-        e.localOff = pos;
-        outView.setUint32(pos, 0x04034b50, true);
-        outView.setUint16(pos + 4, e.versionNeed || 20, true);
-        outView.setUint16(pos + 6, 0, true);
-        outView.setUint16(pos + 8, e.method, true);
-        outView.setUint16(pos + 10, e.modTime, true);
-        outView.setUint16(pos + 12, e.modDate, true);
-        outView.setUint32(pos + 14, e.crc32, true);
-        outView.setUint32(pos + 18, e.csz, true);
-        outView.setUint32(pos + 22, e.usz, true);
-        outView.setUint16(pos + 26, e.nameBytes.length, true);
-        pos += 30;
-        out.set(e.nameBytes, pos);
-        pos += e.nameBytes.length;
-        out.set(e.comp, pos);
-        pos += e.csz;
-      }
-
-      const cdStart = pos;
-      for (const e of entries) {
-        outView.setUint32(pos, 0x02014b50, true);
-        outView.setUint16(pos + 4, e.versionMade || 20, true);
-        outView.setUint16(pos + 6, e.versionNeed || 20, true);
-        outView.setUint16(pos + 8, 0, true);
-        outView.setUint16(pos + 10, e.method, true);
-        outView.setUint16(pos + 12, e.modTime, true);
-        outView.setUint16(pos + 14, e.modDate, true);
-        outView.setUint32(pos + 16, e.crc32, true);
-        outView.setUint32(pos + 20, e.csz, true);
-        outView.setUint32(pos + 24, e.usz, true);
-        outView.setUint16(pos + 28, e.nameBytes.length, true);
-        outView.setUint16(pos + 36, e.intAttr, true);
-        outView.setUint32(pos + 38, e.extAttr, true);
-        outView.setUint32(pos + 42, e.localOff, true);
-        pos += 46;
-        out.set(e.nameBytes, pos);
-        pos += e.nameBytes.length;
-      }
-
-      outView.setUint32(pos, 0x06054b50, true);
-      outView.setUint16(pos + 8, entries.length, true);
-      outView.setUint16(pos + 10, entries.length, true);
-      outView.setUint32(pos + 12, pos - cdStart, true);
-      outView.setUint32(pos + 16, cdStart, true);
-      return out;
+      return await buildZipBytes(rawEntries);
     } catch {
       return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
     }
@@ -2258,11 +3618,26 @@ export default function App() {
     }
 
     setIsLoading(true);
-    setLoadingProgress(`Enriching ${mainCohortFile.fileName} (AA–AD lookup & formatting)...`);
+    setLoadingProgress(`Enriching ${mainCohortFile.fileName} (main_cohort, SBU Year Summary & Dnd)...`);
     setTimeout(async () => {
       try {
-        const wb = readWorkbookSafely(mainCohortFile.mainCohortBuffer!, true);
         const sheetName = mainCohortFile.mainCohortSheetName!;
+        const exportFileName = mainCohortFile.fileName.toLowerCase().endsWith('.xlsx')
+          ? mainCohortFile.fileName
+          : `${mainCohortFile.fileName.replace(/\.[^/.]+$/, '')}.xlsx`;
+
+        const patchedBytes = await patchMainCohortZipDirectly(
+          mainCohortFile.mainCohortBuffer!,
+          sheetName,
+          mainCohortEnrichedRows
+        );
+        if (patchedBytes) {
+          triggerBlobDownload(patchedBytes, exportFileName);
+          return;
+        }
+
+        // Fallback for legacy .xls or browsers without CompressionStream/DecompressionStream
+        const wb = readWorkbookSafely(mainCohortFile.mainCohortBuffer!, true);
         const ws = wb.Sheets[sheetName];
         if (!ws) {
           throw new Error(`Sheet "${sheetName}" not found in workbook.`);
@@ -2284,10 +3659,10 @@ export default function App() {
           }
 
           const colValues: Array<[number, string]> = [
-            [26, row.aa], // AA
-            [27, row.ab], // AB
-            [28, row.ac], // AC
-            [29, row.ad], // AD
+            [26, row.aa],
+            [27, row.ab],
+            [28, row.ac],
+            [29, row.ad],
           ];
 
           for (let k = 0; k < colValues.length; k++) {
@@ -2308,11 +3683,78 @@ export default function App() {
         const colCount = currentRange.e.c + 1;
         ws['!cols'] = Array.from({ length: colCount }, () => ({ wch: 18 }));
 
+        const existingSbuName =
+          wb.SheetNames.find(n => n.trim().toLowerCase() === 'sbu year summary') ||
+          wb.SheetNames.find(n => n.trim().toLowerCase() === 'sbu wise summary') ||
+          wb.SheetNames.find(n => n !== sheetName && isSbuSummarySheetName(n));
+
+        let sbuWs = existingSbuName ? wb.Sheets[existingSbuName] : undefined;
+        if (!sbuWs) {
+          const s = computeSbuYearSummaryData(mainCohortEnrichedRows);
+          const sbuAoa: any[][] = [
+            ['SBU Year Summary', 'Count'],
+            ['Total Leads', s.totalLeads],
+            ['All DND', s.allDndCount],
+            ['Acquisition DND', s.acqDndCount],
+            ['Retention DND', s.retDndCount],
+            ['Ordered Customer', s.orderedCount],
+            ['Highlighted Rows (Any DND)', s.highlightedCount],
+            ['Net Dialable Leads', s.dialableCount],
+            [],
+            ['CLM_Mapping', 'Total Leads', 'All DND', 'Acquisition DND', 'Retention DND', 'Ordered Customer', 'Highlighted (Any DND)', 'Net Dialable'],
+            ...s.clmRows.map(item => [
+              item.label,
+              item.total,
+              item.allDnd,
+              item.acq,
+              item.ret,
+              item.ordered,
+              item.highlighted,
+              item.total - item.highlighted,
+            ]),
+            ['Total', s.totalLeads, s.allDndCount, s.acqDndCount, s.retDndCount, s.orderedCount, s.highlightedCount, s.dialableCount],
+          ];
+          sbuWs = XLSX.utils.aoa_to_sheet(sbuAoa);
+          sbuWs['!cols'] = [{ wch: 36 }, { wch: 15 }, { wch: 14 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 22 }, { wch: 15 }];
+        }
+
+        const dndData = buildDndTabData();
+        const maxDndRows = Math.max(
+          dndData.dndRows.length,
+          dndData.acqRows.length,
+          dndData.retRows.length,
+          dndData.orderedRows.length
+        );
+        const toNumOrStr = (val: string): number | string => {
+          const trimmed = val.trim();
+          if (/^(0|[1-9]\d{0,14})$/.test(trimmed)) {
+            const num = Number(trimmed);
+            if (Number.isSafeInteger(num)) return num;
+          }
+          return trimmed;
+        };
+        const dndAoa: any[][] = [dndData.headers];
+        for (let i = 0; i < maxDndRows; i++) {
+          dndAoa.push([
+            dndData.dndRows[i] ? toNumOrStr(dndData.dndRows[i].msisdn) : undefined,
+            dndData.acqRows[i] ? toNumOrStr(dndData.acqRows[i].msisdn) : undefined,
+            dndData.retRows[i] ? toNumOrStr(dndData.retRows[i].msisdn) : undefined,
+            dndData.orderedRows[i] ? toNumOrStr(dndData.orderedRows[i].msisdn) : undefined,
+          ]);
+        }
+        const dndWs = XLSX.utils.aoa_to_sheet(dndAoa);
+        dndWs['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
+
+        // Enforce exact 3 tabs: main_cohort, SBU Year Summary, Dnd
+        wb.SheetNames = ['main_cohort', 'SBU Year Summary', 'Dnd'];
+        wb.Sheets = {
+          main_cohort: ws,
+          'SBU Year Summary': sbuWs,
+          Dnd: dndWs,
+        };
+
         setLoadingProgress('Applying formatting & compressing Main Cohort workbook...');
-        const xlsxBytes = await recompressWorkbookZip(wb, sheetName);
-        const exportFileName = mainCohortFile.fileName.toLowerCase().endsWith('.xlsx')
-          ? mainCohortFile.fileName
-          : `${mainCohortFile.fileName.replace(/\.[^/.]+$/, '')}.xlsx`;
+        const xlsxBytes = await recompressWorkbookZip(wb, 'main_cohort', mainCohortEnrichedRows, dndData.headers);
         triggerBlobDownload(xlsxBytes, exportFileName);
       } catch (err: any) {
         setErrorMsg('Main Cohort export failed: ' + err.message);
@@ -2814,6 +4256,7 @@ export default function App() {
                   ) : activePreviewTab === 'mainCohort' ? (
                     <>
                       <th className="px-5 py-3.5">Col A (MSISDN)</th>
+                      <th className="px-5 py-3.5">CLM_Mapping</th>
                       <th className="px-5 py-3.5">AA: {cohortLookupLabels.allDndLabel}</th>
                       <th className="px-5 py-3.5">AB: {cohortLookupLabels.acqLabel}</th>
                       <th className="px-5 py-3.5">AC: {cohortLookupLabels.retLabel}</th>
@@ -2834,10 +4277,25 @@ export default function App() {
                 {paginatedPreviewData.length > 0 ? (
                   paginatedPreviewData.map((row, idx) => {
                     const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
+                    const isDndMatchedRow =
+                      activePreviewTab === 'mainCohort' &&
+                      Boolean(row.col2 || row.col3 || row.col4 || row.col5);
                     return (
-                      <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
+                      <tr
+                        key={globalIdx}
+                        className={
+                          isDndMatchedRow
+                            ? 'bg-rose-50/90 hover:bg-rose-100/80 transition'
+                            : 'hover:bg-slate-50/80 transition'
+                        }
+                      >
                         <td className="px-5 py-3 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
                         <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.col1}</td>
+                        {activePreviewTab === 'mainCohort' && (
+                          <td className="px-5 py-3 text-xs font-medium text-slate-600">
+                            {row.col6 || <span className="text-slate-300">—</span>}
+                          </td>
+                        )}
                         <td className="px-5 py-3">
                           {row.col2 ? (
                             <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
@@ -2897,7 +4355,7 @@ export default function App() {
                   })
                 ) : (
                   <tr>
-                    <td colSpan={activePreviewTab === 'main' ? 4 : 6} className="px-5 py-10 text-center text-sm text-slate-400">
+                    <td colSpan={activePreviewTab === 'main' ? 4 : activePreviewTab === 'mainCohort' ? 7 : 6} className="px-5 py-10 text-center text-sm text-slate-400">
                       No preview data available.
                     </td>
                   </tr>
