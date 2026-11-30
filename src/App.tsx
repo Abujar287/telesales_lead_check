@@ -211,6 +211,17 @@ export default function App() {
   const [noticeMsg, setNoticeMsg] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setShowMenuDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('msisdn_mapping_rules', JSON.stringify(mappingRules));
@@ -855,7 +866,7 @@ export default function App() {
           newMap.set(lowerName, {
             fileName: file.name,
             isCohort: true,
-            cohortRows: [...s1Rows, ...s2Rows]
+            cohortRows: s1Rows.concat(s2Rows)
           });
         } else {
           const firstSheetName = workbook.SheetNames[0];
@@ -879,9 +890,13 @@ export default function App() {
         const nextCohortRows: CohortCallRow[] = [];
         newMap.forEach((stored) => {
           if (stored.isCohort && stored.cohortRows) {
-            nextCohortRows.push(...stored.cohortRows);
+            for (let k = 0; k < stored.cohortRows.length; k++) {
+              nextCohortRows.push(stored.cohortRows[k]);
+            }
           } else if (!stored.isCohort && stored.msisdns) {
-            for (const m of stored.msisdns) nextMasterSet.add(m);
+            for (let k = 0; k < stored.msisdns.length; k++) {
+              nextMasterSet.add(stored.msisdns[k]);
+            }
           }
         });
         if (nextCohortRows.length === 0) {
@@ -951,12 +966,21 @@ export default function App() {
   }, [uploadedFilesMap, mappingRules]);
 
   const cohortRows = useMemo(() => {
-    const rows: CohortCallRow[] = [];
+    const cohortLists: CohortCallRow[][] = [];
     uploadedFilesMap.forEach((stored) => {
-      if (stored.isCohort && stored.cohortRows) {
-        rows.push(...stored.cohortRows);
+      if (stored.isCohort && stored.cohortRows && stored.cohortRows.length > 0) {
+        cohortLists.push(stored.cohortRows);
       }
     });
+    if (cohortLists.length === 0) return [];
+    if (cohortLists.length === 1) return cohortLists[0];
+    const rows: CohortCallRow[] = [];
+    for (let i = 0; i < cohortLists.length; i++) {
+      const list = cohortLists[i];
+      for (let k = 0; k < list.length; k++) {
+        rows.push(list[k]);
+      }
+    }
     return rows;
   }, [uploadedFilesMap]);
 
@@ -1012,6 +1036,55 @@ export default function App() {
   }, [cohortRows, submittedCohortSegments, todayYMD, masterMsisdnSet]);
 
   const visibleMainRows = deduplicatedRecords;
+
+  const summaryStats = useMemo(() => {
+    let kamCount = 0;
+    let metabaseCount = 0;
+    let manualExcludeCount = 0;
+    let recentOrderedCount = 0;
+    let orderedCustomerCount = 0;
+    let allDndUniqueCount = 0;
+
+    for (let i = 0; i < deduplicatedRecords.length; i++) {
+      const statusLower = deduplicatedRecords[i].status.trim().toLowerCase();
+      if (statusLower === 'ordered customer') {
+        orderedCustomerCount++;
+      } else {
+        allDndUniqueCount++;
+        if (statusLower === 'kam tagged customer') {
+          kamCount++;
+        } else if (statusLower === 'metabase dnd') {
+          metabaseCount++;
+        } else if (statusLower === 'manual exclude list') {
+          manualExcludeCount++;
+        } else if (statusLower === 'recent ordered customer') {
+          recentOrderedCount++;
+        }
+      }
+    }
+
+    let acquisitionCalledCount = 0;
+    let retentionCalledCount = 0;
+    for (let i = 0; i < filteredCohortRows.length; i++) {
+      const seg = filteredCohortRows[i].matchedSegment;
+      if (seg.startsWith('Acquisition')) {
+        acquisitionCalledCount++;
+      } else if (seg.startsWith('Retention')) {
+        retentionCalledCount++;
+      }
+    }
+
+    return {
+      kamCount,
+      metabaseCount,
+      manualExcludeCount,
+      recentOrderedCount,
+      orderedCustomerCount,
+      allDndUniqueCount,
+      acquisitionCalledCount,
+      retentionCalledCount,
+    };
+  }, [deduplicatedRecords, filteredCohortRows]);
 
   const visibleCohortRows = useMemo(() => {
     if (segmentFilter === 'ALL') return filteredCohortRows;
@@ -1098,6 +1171,184 @@ export default function App() {
     }
   };
 
+  const deflateRawNative = async (data: Uint8Array): Promise<Uint8Array> => {
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    const chunk = new Uint8Array(data.byteLength);
+    chunk.set(data);
+    await writer.write(chunk);
+    await writer.close();
+    const ab = await new Response(cs.readable).arrayBuffer();
+    return new Uint8Array(ab);
+  };
+
+  const buildTightXlsxBytes = async (wb: XLSX.WorkBook): Promise<Uint8Array> => {
+    if (typeof CompressionStream === 'undefined') {
+      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+    }
+
+    try {
+      const rawArr = XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: false, bookSST: true });
+      const src = new Uint8Array(rawArr);
+      const srcView = new DataView(src.buffer, src.byteOffset, src.byteLength);
+
+      const minEocd = Math.max(0, src.length - 65557);
+      let eocd = -1;
+      for (let i = src.length - 22; i >= minEocd; i--) {
+        if (src[i] === 0x50 && src[i + 1] === 0x4b && src[i + 2] === 0x05 && src[i + 3] === 0x06) {
+          if (i + 22 + srcView.getUint16(i + 20, true) === src.length) {
+            eocd = i;
+            break;
+          }
+        }
+      }
+      if (eocd < 0) {
+        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+      }
+
+      const totalEntries = srcView.getUint16(eocd + 10, true);
+      let cdCursor = srcView.getUint32(eocd + 16, true);
+      if (totalEntries === 0xffff || cdCursor === 0xffffffff) {
+        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+      }
+
+      interface ZipRepackEntry {
+        versionMade: number;
+        versionNeed: number;
+        modTime: number;
+        modDate: number;
+        crc32: number;
+        usz: number;
+        csz: number;
+        method: number;
+        intAttr: number;
+        extAttr: number;
+        nameBytes: Uint8Array;
+        comp: Uint8Array;
+        localOff: number;
+      }
+
+      const entries: ZipRepackEntry[] = [];
+      for (let i = 0; i < totalEntries && cdCursor + 46 <= src.length; i++) {
+        if (srcView.getUint32(cdCursor, true) !== 0x02014b50) break;
+        const versionMade = srcView.getUint16(cdCursor + 4, true);
+        const versionNeed = srcView.getUint16(cdCursor + 6, true);
+        const modTime = srcView.getUint16(cdCursor + 12, true);
+        const modDate = srcView.getUint16(cdCursor + 14, true);
+        const crc32 = srcView.getUint32(cdCursor + 16, true);
+        const usz = srcView.getUint32(cdCursor + 24, true);
+        const nameLen = srcView.getUint16(cdCursor + 28, true);
+        const extraLen = srcView.getUint16(cdCursor + 30, true);
+        const commentLen = srcView.getUint16(cdCursor + 32, true);
+        const intAttr = srcView.getUint16(cdCursor + 36, true);
+        const extAttr = srcView.getUint32(cdCursor + 38, true);
+        const localOff = srcView.getUint32(cdCursor + 42, true);
+
+        const nameBytes = src.subarray(cdCursor + 46, cdCursor + 46 + nameLen);
+        const lfhNameLen = srcView.getUint16(localOff + 26, true);
+        const lfhExtraLen = srcView.getUint16(localOff + 28, true);
+        const dataStart = localOff + 30 + lfhNameLen + lfhExtraLen;
+        if (dataStart + usz > src.length) {
+          return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+        }
+        const rawData = src.subarray(dataStart, dataStart + usz);
+
+        let comp = rawData;
+        let method = 0;
+        if (usz > 64) {
+          const deflated = await deflateRawNative(rawData);
+          if (deflated.length < usz) {
+            comp = deflated;
+            method = 8;
+          }
+        }
+        entries.push({
+          versionMade,
+          versionNeed,
+          modTime,
+          modDate,
+          crc32,
+          usz,
+          csz: comp.length,
+          method,
+          intAttr,
+          extAttr,
+          nameBytes,
+          comp,
+          localOff: 0,
+        });
+        cdCursor += 46 + nameLen + extraLen + commentLen;
+      }
+
+      let totalLen = 22;
+      for (const e of entries) {
+        totalLen += 30 + e.nameBytes.length + e.csz + 46 + e.nameBytes.length;
+      }
+
+      const out = new Uint8Array(totalLen);
+      const outView = new DataView(out.buffer);
+      let pos = 0;
+
+      for (const e of entries) {
+        e.localOff = pos;
+        outView.setUint32(pos, 0x04034b50, true);
+        outView.setUint16(pos + 4, e.versionNeed || 20, true);
+        outView.setUint16(pos + 6, 0, true);
+        outView.setUint16(pos + 8, e.method, true);
+        outView.setUint16(pos + 10, e.modTime, true);
+        outView.setUint16(pos + 12, e.modDate, true);
+        outView.setUint32(pos + 14, e.crc32, true);
+        outView.setUint32(pos + 18, e.csz, true);
+        outView.setUint32(pos + 22, e.usz, true);
+        outView.setUint16(pos + 26, e.nameBytes.length, true);
+        outView.setUint16(pos + 28, 0, true);
+        pos += 30;
+        out.set(e.nameBytes, pos);
+        pos += e.nameBytes.length;
+        out.set(e.comp, pos);
+        pos += e.csz;
+      }
+
+      const cdStart = pos;
+      for (const e of entries) {
+        outView.setUint32(pos, 0x02014b50, true);
+        outView.setUint16(pos + 4, e.versionMade || 20, true);
+        outView.setUint16(pos + 6, e.versionNeed || 20, true);
+        outView.setUint16(pos + 8, 0, true);
+        outView.setUint16(pos + 10, e.method, true);
+        outView.setUint16(pos + 12, e.modTime, true);
+        outView.setUint16(pos + 14, e.modDate, true);
+        outView.setUint32(pos + 16, e.crc32, true);
+        outView.setUint32(pos + 20, e.csz, true);
+        outView.setUint32(pos + 24, e.usz, true);
+        outView.setUint16(pos + 28, e.nameBytes.length, true);
+        outView.setUint16(pos + 30, 0, true);
+        outView.setUint16(pos + 32, 0, true);
+        outView.setUint16(pos + 34, 0, true);
+        outView.setUint16(pos + 36, e.intAttr, true);
+        outView.setUint32(pos + 38, e.extAttr, true);
+        outView.setUint32(pos + 42, e.localOff, true);
+        pos += 46;
+        out.set(e.nameBytes, pos);
+        pos += e.nameBytes.length;
+      }
+
+      const cdSize = pos - cdStart;
+      outView.setUint32(pos, 0x06054b50, true);
+      outView.setUint16(pos + 4, 0, true);
+      outView.setUint16(pos + 6, 0, true);
+      outView.setUint16(pos + 8, entries.length, true);
+      outView.setUint16(pos + 10, entries.length, true);
+      outView.setUint32(pos + 12, cdSize, true);
+      outView.setUint32(pos + 16, cdStart, true);
+      outView.setUint16(pos + 20, 0, true);
+
+      return out;
+    } catch {
+      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+    }
+  };
+
   const downloadFinalExcel = () => {
     setNoticeMsg(null);
     setErrorMsg(null);
@@ -1112,12 +1363,23 @@ export default function App() {
 
     setIsLoading(true);
     setLoadingProgress('Generating compact filtered Excel file...');
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         const acqDialDays = submittedCohortSegments.find(s => s.id === 'seg1')?.days ?? 0;
         const acqAnsDays = submittedCohortSegments.find(s => s.id === 'seg2')?.days ?? 0;
         const retDialDays = submittedCohortSegments.find(s => s.id === 'seg3')?.days ?? 0;
         const retAnsDays = submittedCohortSegments.find(s => s.id === 'seg4')?.days ?? 0;
+
+        const dndRows: ProcessedRecord[] = [];
+        const orderedRows: ProcessedRecord[] = [];
+        for (let i = 0; i < visibleMainRows.length; i++) {
+          const r = visibleMainRows[i];
+          if (r.status.trim().toLowerCase() === 'ordered customer') {
+            orderedRows.push(r);
+          } else {
+            dndRows.push(r);
+          }
+        }
 
         const acqRows: FilteredCohortRow[] = [];
         const retRows: FilteredCohortRow[] = [];
@@ -1133,13 +1395,11 @@ export default function App() {
         const aoa: any[][] = [
           [
             'All DND',
-            undefined,
             `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
-            undefined,
             `Retention [${retDialDays}D & ${retAnsDays}D]`,
-            undefined,
+            'Ordered Customer',
           ],
-          ['MSISDN', 'Status', 'MSISDN', 'Status', 'MSISDN', 'Status'],
+          ['MSISDN', 'MSISDN', 'MSISDN', 'MSISDN'],
         ];
 
         const toExcelMsisdnValue = (val: string): number | string => {
@@ -1151,23 +1411,22 @@ export default function App() {
           return trimmed;
         };
 
-        const maxRows = Math.max(visibleMainRows.length, acqRows.length, retRows.length);
+        const maxRows = Math.max(dndRows.length, acqRows.length, retRows.length, orderedRows.length);
         for (let i = 0; i < maxRows; i++) {
-          const dnd = visibleMainRows[i];
+          const dnd = dndRows[i];
           const acq = acqRows[i];
           const ret = retRows[i];
+          const ord = orderedRows[i];
           aoa.push([
             dnd ? toExcelMsisdnValue(dnd.msisdn) : undefined,
-            dnd ? dnd.status : undefined,
             acq ? toExcelMsisdnValue(acq.msisdn) : undefined,
-            acq ? acq.matchedSegment : undefined,
             ret ? toExcelMsisdnValue(ret.msisdn) : undefined,
-            ret ? ret.matchedSegment : undefined,
+            ord ? toExcelMsisdnValue(ord.msisdn) : undefined,
           ]);
         }
 
         const ws = XLSX.utils.aoa_to_sheet(aoa);
-        const msisdnCols = [0, 2, 4];
+        const msisdnCols = [0, 1, 2, 3];
         for (let r = 2; r < aoa.length; r++) {
           for (let k = 0; k < msisdnCols.length; k++) {
             const addr = XLSX.utils.encode_cell({ r, c: msisdnCols[k] });
@@ -1177,23 +1436,29 @@ export default function App() {
             }
           }
         }
-        ws['!merges'] = [
-          { s: { r: 0, c: 0 }, e: { r: 0, c: 1 } },
-          { s: { r: 0, c: 2 }, e: { r: 0, c: 3 } },
-          { s: { r: 0, c: 4 }, e: { r: 0, c: 5 } },
-        ];
         ws['!cols'] = [
-          { wch: 15 },
-          { wch: 24 },
-          { wch: 15 },
           { wch: 18 },
-          { wch: 15 },
+          { wch: 24 },
+          { wch: 24 },
           { wch: 18 },
         ];
 
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'TS_Cohort_Summary');
-        XLSX.writeFile(wb, `TS_Cohort_Export_${todayYMD}.xlsx`, { compression: true, bookType: 'xlsx' });
+
+        setLoadingProgress('Compressing Excel file...');
+        const xlsxBytes = await buildTightXlsxBytes(wb);
+        const blob = new Blob([new Uint8Array(xlsxBytes)], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `TS_Cohort_Export_${todayYMD}.xlsx`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (err: any) {
         setErrorMsg('Export failed: ' + err.message);
       } finally {
@@ -1218,7 +1483,7 @@ export default function App() {
             <h1 className="text-base font-bold text-slate-900">MSISDN Deduplicator Pro</h1>
           </div>
 
-          <div className="relative">
+          <div className="relative" ref={menuRef}>
             <button
               onClick={() => setShowMenuDropdown(!showMenuDropdown)}
               className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
@@ -1344,91 +1609,187 @@ export default function App() {
           )}
         </div>
 
-        {/* 1. Acquisition & 2. Retention Side-by-Side + 3. Single Submit Button */}
+        {/* 1. Acquisition, 2. Retention, 4 KPI Cards & 3. Summary + Single Submit Button */}
         <div className="bg-white rounded-xl border border-slate-200 p-3.5 sm:p-4 space-y-3">
-          <div className="flex flex-col lg:flex-row lg:items-start gap-6 lg:gap-12 xl:gap-20">
-            {/* 1. Acquisition */}
-            <div className="space-y-1.5">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">1. Acquisition</h2>
-              <div className="space-y-1.5">
-                {acquisitionSegments.map(seg => (
-                  <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
-                    <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-xs font-medium text-slate-500">Days</span>
-                      <input
-                        type="number"
-                        min={0}
-                        value={seg.days}
-                        onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                        className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
-                      <input
-                        type="date"
-                        value={seg.startDate}
-                        onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
-                      <input
-                        type="date"
-                        value={seg.endDate}
-                        onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
+          <div className="flex flex-col xl:flex-row xl:items-stretch gap-5 xl:gap-8">
+            {/* Left Side: Acquisition & Retention + 4 Summary Cards underneath */}
+            <div className="flex-1 min-w-0 flex flex-col justify-between gap-4">
+              <div className="flex flex-col lg:flex-row lg:items-start gap-5 xl:gap-8">
+                {/* 1. Acquisition */}
+                <div className="space-y-1.5 shrink-0">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">1. Acquisition</h2>
+                  <div className="space-y-1.5">
+                    {acquisitionSegments.map(seg => (
+                      <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
+                        <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-medium text-slate-500">Days</span>
+                          <input
+                            type="number"
+                            min={0}
+                            value={seg.days}
+                            onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
+                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
+                          <input
+                            type="date"
+                            value={seg.startDate}
+                            onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
+                          <input
+                            type="date"
+                            value={seg.endDate}
+                            onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                ))}
+                </div>
+
+                {/* 2. Retention */}
+                <div className="space-y-1.5 shrink-0">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">2. Retention</h2>
+                  <div className="space-y-1.5">
+                    {retentionSegments.map(seg => (
+                      <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
+                        <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-medium text-slate-500">Days</span>
+                          <input
+                            type="number"
+                            min={0}
+                            value={seg.days}
+                            onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
+                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
+                          <input
+                            type="date"
+                            value={seg.startDate}
+                            onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
+                          <input
+                            type="date"
+                            value={seg.endDate}
+                            onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* 4 KPI Summary Cards under Acquisition & Retention */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase text-indigo-600">All DND</p>
+                  <p className="text-xl font-bold text-indigo-600 mt-1 tabular-nums">
+                    {summaryStats.allDndUniqueCount.toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">KAM, Metabase, Manual &amp; Recent Ordered</p>
+                </div>
+                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase text-blue-600">Acquisition Called DND</p>
+                  <p className="text-xl font-bold text-blue-600 mt-1 tabular-nums">
+                    {summaryStats.acquisitionCalledCount.toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
+                </div>
+                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase text-purple-600">Retention Called DND</p>
+                  <p className="text-xl font-bold text-purple-600 mt-1 tabular-nums">
+                    {summaryStats.retentionCalledCount.toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
+                </div>
+                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                  <p className="text-[11px] font-semibold uppercase text-emerald-600">Ordered Customer Count</p>
+                  <p className="text-xl font-bold text-emerald-600 mt-1 tabular-nums">
+                    {summaryStats.orderedCustomerCount.toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Ordered MSISDNs</p>
+                </div>
               </div>
             </div>
 
-            {/* 2. Retention */}
-            <div className="space-y-1.5">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">2. Retention</h2>
-              <div className="space-y-1.5">
-                {retentionSegments.map(seg => (
-                  <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
-                    <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-xs font-medium text-slate-500">Days</span>
-                      <input
-                        type="number"
-                        min={0}
-                        value={seg.days}
-                        onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                        className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
-                      <input
-                        type="date"
-                        value={seg.startDate}
-                        onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
-                      <input
-                        type="date"
-                        value={seg.endDate}
-                        onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                  </div>
-                ))}
+            {/* 3. Summary Table beside Retention */}
+            <div className="space-y-1.5 w-full xl:w-[300px] shrink-0">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">3. Summary</h2>
+              <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50/70">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-100/90 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="px-3 py-1.5">Source</th>
+                      <th className="px-3 py-1.5 text-right">DND Count</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 text-xs">
+                    <tr className="hover:bg-white/80 transition">
+                      <td className="px-3 py-1.5 font-medium text-slate-700">KAM Tagged Customer</td>
+                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                        {summaryStats.kamCount.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="hover:bg-white/80 transition">
+                      <td className="px-3 py-1.5 font-medium text-slate-700">Metabase DND</td>
+                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                        {summaryStats.metabaseCount.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="hover:bg-white/80 transition">
+                      <td className="px-3 py-1.5 font-medium text-slate-700">Manual Exclude List</td>
+                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                        {summaryStats.manualExcludeCount.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="hover:bg-white/80 transition">
+                      <td className="px-3 py-1.5 font-medium text-slate-700">Recent Ordered Customer</td>
+                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                        {summaryStats.recentOrderedCount.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="hover:bg-white/80 transition bg-indigo-50/40">
+                      <td className="px-3 py-1.5 font-semibold text-indigo-800">Acquisition Called DND</td>
+                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-indigo-700">
+                        {summaryStats.acquisitionCalledCount.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="hover:bg-white/80 transition bg-purple-50/40">
+                      <td className="px-3 py-1.5 font-semibold text-purple-800">Retention Called DND</td>
+                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-purple-700">
+                        {summaryStats.retentionCalledCount.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="hover:bg-white/80 transition bg-emerald-50/40">
+                      <td className="px-3 py-1.5 font-semibold text-emerald-800">Ordered Customer Count</td>
+                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-emerald-700">
+                        {summaryStats.orderedCustomerCount.toLocaleString()}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>
 
-          {/* 3. Single Submit Button below all inputs */}
+          {/* Single Submit Button below all inputs */}
           <div className="pt-2.5 border-t border-slate-100 flex justify-end">
             <button
               type="button"
@@ -1437,30 +1798,6 @@ export default function App() {
             >
               Submit
             </button>
-          </div>
-        </div>
-
-        {/* 4. Summary (Single Row Only) */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
-            <p className="text-[11px] font-semibold uppercase text-slate-400">Total Raw Rows</p>
-            <p className="text-xl font-bold text-slate-900 mt-1">{rawRowsCount.toLocaleString()}</p>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
-            <p className="text-[11px] font-semibold uppercase text-amber-600">Duplicates Removed</p>
-            <p className="text-xl font-bold text-amber-600 mt-1">{duplicatesRemovedCount.toLocaleString()}</p>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
-            <p className="text-[11px] font-semibold uppercase text-indigo-600">Final Unique MSISDNs</p>
-            <p className="text-xl font-bold text-indigo-600 mt-1">{deduplicatedRecords.length.toLocaleString()}</p>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
-            <p className="text-[11px] font-semibold uppercase text-emerald-600">Status Categories</p>
-            <p className="text-xl font-bold text-emerald-600 mt-1">{statusCategoriesCount}</p>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
-            <p className="text-[11px] font-semibold uppercase text-purple-600">Filtered Call Details</p>
-            <p className="text-xl font-bold text-purple-600 mt-1">{filteredCohortRows.length.toLocaleString()}</p>
           </div>
         </div>
 
@@ -1511,7 +1848,8 @@ export default function App() {
 
             <button
               onClick={downloadFinalExcel}
-              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition flex items-center gap-2"
+              disabled={isLoading}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition flex items-center gap-2"
             >
               <Download className="w-4 h-4" />
               <span>Export to XLSX</span>
@@ -1572,7 +1910,7 @@ export default function App() {
                   })
                 ) : (
                   <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-sm text-slate-400">
+                    <td colSpan={activePreviewTab === 'main' ? 4 : 6} className="px-5 py-10 text-center text-sm text-slate-400">
                       No preview data available.
                     </td>
                   </tr>
