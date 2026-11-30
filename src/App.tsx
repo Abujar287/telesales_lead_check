@@ -1171,182 +1171,263 @@ export default function App() {
     }
   };
 
+  const CRC32_TABLE = useMemo(() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      table[i] = c >>> 0;
+    }
+    return table;
+  }, []);
+
+  const computeCrc32 = (bytes: Uint8Array): number => {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+
   const deflateRawNative = async (data: Uint8Array): Promise<Uint8Array> => {
     const cs = new CompressionStream('deflate-raw');
+    const readPromise = new Response(cs.readable).arrayBuffer();
     const writer = cs.writable.getWriter();
-    const chunk = new Uint8Array(data.byteLength);
-    chunk.set(data);
-    await writer.write(chunk);
+    const CHUNK_SIZE = 524288;
+    for (let off = 0; off < data.byteLength; off += CHUNK_SIZE) {
+      const slice = data.subarray(off, Math.min(off + CHUNK_SIZE, data.byteLength));
+      const copy = new Uint8Array(slice.byteLength);
+      copy.set(slice);
+      await writer.write(copy);
+    }
     await writer.close();
-    const ab = await new Response(cs.readable).arrayBuffer();
+    const ab = await readPromise;
     return new Uint8Array(ab);
   };
 
-  const buildTightXlsxBytes = async (wb: XLSX.WorkBook): Promise<Uint8Array> => {
+  const escapeXmlText = (s: string): string =>
+    s
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const formatCellXml = (colLetter: string, rowNum: number, rawVal: string | undefined): string => {
+    if (!rawVal) return '';
+    const trimmed = rawVal.trim();
+    if (!trimmed) return '';
+    if (/^\d{1,15}$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isSafeInteger(num)) {
+        return `<c r="${colLetter}${rowNum}" s="1"><v>${num}</v></c>`;
+      }
+    }
+    return `<c r="${colLetter}${rowNum}" t="inlineStr"><is><t>${escapeXmlText(trimmed)}</t></is></c>`;
+  };
+
+  const buildFastXlsxBytes = async (
+    headers: [string, string, string, string],
+    dndRows: ProcessedRecord[],
+    acqRows: FilteredCohortRow[],
+    retRows: FilteredCohortRow[],
+    orderedRows: ProcessedRecord[]
+  ): Promise<Uint8Array> => {
+    const maxRows = Math.max(dndRows.length, acqRows.length, retRows.length, orderedRows.length);
+
     if (typeof CompressionStream === 'undefined') {
-      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+      const aoa: any[][] = [headers, ['MSISDN', 'MSISDN', 'MSISDN', 'MSISDN']];
+      const toNumOrStr = (val: string): number | string => {
+        const trimmed = val.trim();
+        if (/^\d{1,15}$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (Number.isSafeInteger(num)) return num;
+        }
+        return trimmed;
+      };
+      for (let i = 0; i < maxRows; i++) {
+        aoa.push([
+          dndRows[i] ? toNumOrStr(dndRows[i].msisdn) : undefined,
+          acqRows[i] ? toNumOrStr(acqRows[i].msisdn) : undefined,
+          retRows[i] ? toNumOrStr(retRows[i].msisdn) : undefined,
+          orderedRows[i] ? toNumOrStr(orderedRows[i].msisdn) : undefined,
+        ]);
+      }
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'TS_Cohort_Summary');
+      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true }));
     }
 
-    try {
-      const rawArr = XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: false, bookSST: true });
-      const src = new Uint8Array(rawArr);
-      const srcView = new DataView(src.buffer, src.byteOffset, src.byteLength);
+    const totalRowCount = maxRows + 2;
+    const xmlParts: string[] = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D${totalRowCount}"/>` +
+        '<cols><col min="1" max="1" width="18" customWidth="1"/><col min="2" max="2" width="24" customWidth="1"/><col min="3" max="3" width="24" customWidth="1"/><col min="4" max="4" width="18" customWidth="1"/></cols>' +
+        '<sheetData>' +
+        `<row r="1"><c r="A1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[0])}</t></is></c><c r="B1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[1])}</t></is></c><c r="C1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[2])}</t></is></c><c r="D1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[3])}</t></is></c></row>` +
+        '<row r="2"><c r="A2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c><c r="B2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c><c r="C2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c><c r="D2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c></row>',
+    ];
 
-      const minEocd = Math.max(0, src.length - 65557);
-      let eocd = -1;
-      for (let i = src.length - 22; i >= minEocd; i--) {
-        if (src[i] === 0x50 && src[i + 1] === 0x4b && src[i + 2] === 0x05 && src[i + 3] === 0x06) {
-          if (i + 22 + srcView.getUint16(i + 20, true) === src.length) {
-            eocd = i;
-            break;
-          }
-        }
+    let chunk = '';
+    for (let i = 0; i < maxRows; i++) {
+      const r = i + 3;
+      const cA = formatCellXml('A', r, dndRows[i]?.msisdn);
+      const cB = formatCellXml('B', r, acqRows[i]?.msisdn);
+      const cC = formatCellXml('C', r, retRows[i]?.msisdn);
+      const cD = formatCellXml('D', r, orderedRows[i]?.msisdn);
+      chunk += `<row r="${r}">${cA}${cB}${cC}${cD}</row>`;
+      if ((i & 4095) === 4095) {
+        xmlParts.push(chunk);
+        chunk = '';
       }
-      if (eocd < 0) {
-        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
-      }
-
-      const totalEntries = srcView.getUint16(eocd + 10, true);
-      let cdCursor = srcView.getUint32(eocd + 16, true);
-      if (totalEntries === 0xffff || cdCursor === 0xffffffff) {
-        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
-      }
-
-      interface ZipRepackEntry {
-        versionMade: number;
-        versionNeed: number;
-        modTime: number;
-        modDate: number;
-        crc32: number;
-        usz: number;
-        csz: number;
-        method: number;
-        intAttr: number;
-        extAttr: number;
-        nameBytes: Uint8Array;
-        comp: Uint8Array;
-        localOff: number;
-      }
-
-      const entries: ZipRepackEntry[] = [];
-      for (let i = 0; i < totalEntries && cdCursor + 46 <= src.length; i++) {
-        if (srcView.getUint32(cdCursor, true) !== 0x02014b50) break;
-        const versionMade = srcView.getUint16(cdCursor + 4, true);
-        const versionNeed = srcView.getUint16(cdCursor + 6, true);
-        const modTime = srcView.getUint16(cdCursor + 12, true);
-        const modDate = srcView.getUint16(cdCursor + 14, true);
-        const crc32 = srcView.getUint32(cdCursor + 16, true);
-        const usz = srcView.getUint32(cdCursor + 24, true);
-        const nameLen = srcView.getUint16(cdCursor + 28, true);
-        const extraLen = srcView.getUint16(cdCursor + 30, true);
-        const commentLen = srcView.getUint16(cdCursor + 32, true);
-        const intAttr = srcView.getUint16(cdCursor + 36, true);
-        const extAttr = srcView.getUint32(cdCursor + 38, true);
-        const localOff = srcView.getUint32(cdCursor + 42, true);
-
-        const nameBytes = src.subarray(cdCursor + 46, cdCursor + 46 + nameLen);
-        const lfhNameLen = srcView.getUint16(localOff + 26, true);
-        const lfhExtraLen = srcView.getUint16(localOff + 28, true);
-        const dataStart = localOff + 30 + lfhNameLen + lfhExtraLen;
-        if (dataStart + usz > src.length) {
-          return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
-        }
-        const rawData = src.subarray(dataStart, dataStart + usz);
-
-        let comp = rawData;
-        let method = 0;
-        if (usz > 64) {
-          const deflated = await deflateRawNative(rawData);
-          if (deflated.length < usz) {
-            comp = deflated;
-            method = 8;
-          }
-        }
-        entries.push({
-          versionMade,
-          versionNeed,
-          modTime,
-          modDate,
-          crc32,
-          usz,
-          csz: comp.length,
-          method,
-          intAttr,
-          extAttr,
-          nameBytes,
-          comp,
-          localOff: 0,
-        });
-        cdCursor += 46 + nameLen + extraLen + commentLen;
-      }
-
-      let totalLen = 22;
-      for (const e of entries) {
-        totalLen += 30 + e.nameBytes.length + e.csz + 46 + e.nameBytes.length;
-      }
-
-      const out = new Uint8Array(totalLen);
-      const outView = new DataView(out.buffer);
-      let pos = 0;
-
-      for (const e of entries) {
-        e.localOff = pos;
-        outView.setUint32(pos, 0x04034b50, true);
-        outView.setUint16(pos + 4, e.versionNeed || 20, true);
-        outView.setUint16(pos + 6, 0, true);
-        outView.setUint16(pos + 8, e.method, true);
-        outView.setUint16(pos + 10, e.modTime, true);
-        outView.setUint16(pos + 12, e.modDate, true);
-        outView.setUint32(pos + 14, e.crc32, true);
-        outView.setUint32(pos + 18, e.csz, true);
-        outView.setUint32(pos + 22, e.usz, true);
-        outView.setUint16(pos + 26, e.nameBytes.length, true);
-        outView.setUint16(pos + 28, 0, true);
-        pos += 30;
-        out.set(e.nameBytes, pos);
-        pos += e.nameBytes.length;
-        out.set(e.comp, pos);
-        pos += e.csz;
-      }
-
-      const cdStart = pos;
-      for (const e of entries) {
-        outView.setUint32(pos, 0x02014b50, true);
-        outView.setUint16(pos + 4, e.versionMade || 20, true);
-        outView.setUint16(pos + 6, e.versionNeed || 20, true);
-        outView.setUint16(pos + 8, 0, true);
-        outView.setUint16(pos + 10, e.method, true);
-        outView.setUint16(pos + 12, e.modTime, true);
-        outView.setUint16(pos + 14, e.modDate, true);
-        outView.setUint32(pos + 16, e.crc32, true);
-        outView.setUint32(pos + 20, e.csz, true);
-        outView.setUint32(pos + 24, e.usz, true);
-        outView.setUint16(pos + 28, e.nameBytes.length, true);
-        outView.setUint16(pos + 30, 0, true);
-        outView.setUint16(pos + 32, 0, true);
-        outView.setUint16(pos + 34, 0, true);
-        outView.setUint16(pos + 36, e.intAttr, true);
-        outView.setUint32(pos + 38, e.extAttr, true);
-        outView.setUint32(pos + 42, e.localOff, true);
-        pos += 46;
-        out.set(e.nameBytes, pos);
-        pos += e.nameBytes.length;
-      }
-
-      const cdSize = pos - cdStart;
-      outView.setUint32(pos, 0x06054b50, true);
-      outView.setUint16(pos + 4, 0, true);
-      outView.setUint16(pos + 6, 0, true);
-      outView.setUint16(pos + 8, entries.length, true);
-      outView.setUint16(pos + 10, entries.length, true);
-      outView.setUint32(pos + 12, cdSize, true);
-      outView.setUint32(pos + 16, cdStart, true);
-      outView.setUint16(pos + 20, 0, true);
-
-      return out;
-    } catch {
-      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
     }
+    if (chunk) xmlParts.push(chunk);
+    xmlParts.push('</sheetData></worksheet>');
+
+    const enc = new TextEncoder();
+    const sheetBlob = new Blob(xmlParts);
+    const sheetRaw = new Uint8Array(await sheetBlob.arrayBuffer());
+
+    const staticFiles: Array<[string, Uint8Array]> = [
+      [
+        '[Content_Types].xml',
+        enc.encode(
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+            '<Default Extension="xml" ContentType="application/xml"/>' +
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+            '</Types>'
+        ),
+      ],
+      [
+        '_rels/.rels',
+        enc.encode(
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+            '</Relationships>'
+        ),
+      ],
+      [
+        'xl/_rels/workbook.xml.rels',
+        enc.encode(
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+            '</Relationships>'
+        ),
+      ],
+      [
+        'xl/workbook.xml',
+        enc.encode(
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+            '<sheets><sheet name="TS_Cohort_Summary" sheetId="1" r:id="rId1"/></sheets>' +
+            '</workbook>'
+        ),
+      ],
+      [
+        'xl/styles.xml',
+        enc.encode(
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/package/2006/main">' +
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>' +
+            '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>' +
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+            '<cellXfs count="3">' +
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+            '<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' +
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>' +
+            '</cellXfs>' +
+            '</styleSheet>'
+        ),
+      ],
+      ['xl/worksheets/sheet1.xml', sheetRaw],
+    ];
+
+    interface FastZipEntry {
+      nameBytes: Uint8Array;
+      crc: number;
+      usz: number;
+      csz: number;
+      method: number;
+      comp: Uint8Array;
+      offset: number;
+    }
+
+    const entries: FastZipEntry[] = [];
+    for (const [name, raw] of staticFiles) {
+      const nameBytes = enc.encode(name);
+      const crc = computeCrc32(raw);
+      let comp = raw;
+      let method = 0;
+      if (raw.length > 64) {
+        const deflated = await deflateRawNative(raw);
+        if (deflated.length < raw.length) {
+          comp = deflated;
+          method = 8;
+        }
+      }
+      entries.push({ nameBytes, crc, usz: raw.length, csz: comp.length, method, comp, offset: 0 });
+    }
+
+    let totalLen = 22;
+    for (const e of entries) {
+      totalLen += 30 + e.nameBytes.length + e.csz + 46 + e.nameBytes.length;
+    }
+
+    const out = new Uint8Array(totalLen);
+    const outView = new DataView(out.buffer);
+    let pos = 0;
+
+    for (const e of entries) {
+      e.offset = pos;
+      outView.setUint32(pos, 0x04034b50, true);
+      outView.setUint16(pos + 4, 20, true);
+      outView.setUint16(pos + 8, e.method, true);
+      outView.setUint32(pos + 14, e.crc, true);
+      outView.setUint32(pos + 18, e.csz, true);
+      outView.setUint32(pos + 22, e.usz, true);
+      outView.setUint16(pos + 26, e.nameBytes.length, true);
+      pos += 30;
+      out.set(e.nameBytes, pos);
+      pos += e.nameBytes.length;
+      out.set(e.comp, pos);
+      pos += e.csz;
+    }
+
+    const cdStart = pos;
+    for (const e of entries) {
+      outView.setUint32(pos, 0x02014b50, true);
+      outView.setUint16(pos + 4, 20, true);
+      outView.setUint16(pos + 6, 20, true);
+      outView.setUint16(pos + 10, e.method, true);
+      outView.setUint32(pos + 16, e.crc, true);
+      outView.setUint32(pos + 20, e.csz, true);
+      outView.setUint32(pos + 24, e.usz, true);
+      outView.setUint16(pos + 28, e.nameBytes.length, true);
+      outView.setUint32(pos + 42, e.offset, true);
+      pos += 46;
+      out.set(e.nameBytes, pos);
+      pos += e.nameBytes.length;
+    }
+
+    outView.setUint32(pos, 0x06054b50, true);
+    outView.setUint16(pos + 8, entries.length, true);
+    outView.setUint16(pos + 10, entries.length, true);
+    outView.setUint32(pos + 12, pos - cdStart, true);
+    outView.setUint32(pos + 16, cdStart, true);
+
+    return out;
   };
 
   const downloadFinalExcel = () => {
@@ -1392,62 +1473,14 @@ export default function App() {
           }
         }
 
-        const aoa: any[][] = [
-          [
-            'All DND',
-            `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
-            `Retention [${retDialDays}D & ${retAnsDays}D]`,
-            'Ordered Customer',
-          ],
-          ['MSISDN', 'MSISDN', 'MSISDN', 'MSISDN'],
+        const headers: [string, string, string, string] = [
+          'All DND',
+          `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
+          `Retention [${retDialDays}D & ${retAnsDays}D]`,
+          'Ordered Customer',
         ];
 
-        const toExcelMsisdnValue = (val: string): number | string => {
-          const trimmed = val.trim();
-          if (/^\d{1,15}$/.test(trimmed)) {
-            const num = Number(trimmed);
-            if (Number.isSafeInteger(num)) return num;
-          }
-          return trimmed;
-        };
-
-        const maxRows = Math.max(dndRows.length, acqRows.length, retRows.length, orderedRows.length);
-        for (let i = 0; i < maxRows; i++) {
-          const dnd = dndRows[i];
-          const acq = acqRows[i];
-          const ret = retRows[i];
-          const ord = orderedRows[i];
-          aoa.push([
-            dnd ? toExcelMsisdnValue(dnd.msisdn) : undefined,
-            acq ? toExcelMsisdnValue(acq.msisdn) : undefined,
-            ret ? toExcelMsisdnValue(ret.msisdn) : undefined,
-            ord ? toExcelMsisdnValue(ord.msisdn) : undefined,
-          ]);
-        }
-
-        const ws = XLSX.utils.aoa_to_sheet(aoa);
-        const msisdnCols = [0, 1, 2, 3];
-        for (let r = 2; r < aoa.length; r++) {
-          for (let k = 0; k < msisdnCols.length; k++) {
-            const addr = XLSX.utils.encode_cell({ r, c: msisdnCols[k] });
-            const cell = ws[addr];
-            if (cell && cell.t === 'n') {
-              cell.z = '0';
-            }
-          }
-        }
-        ws['!cols'] = [
-          { wch: 18 },
-          { wch: 24 },
-          { wch: 24 },
-          { wch: 18 },
-        ];
-
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, 'TS_Cohort_Summary');
-
-        setLoadingProgress('Compressing Excel file...');
-        const xlsxBytes = await buildTightXlsxBytes(wb);
+        const xlsxBytes = await buildFastXlsxBytes(headers, dndRows, acqRows, retRows, orderedRows);
         const blob = new Blob([new Uint8Array(xlsxBytes)], {
           type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         });
@@ -1458,14 +1491,14 @@ export default function App() {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
       } catch (err: any) {
         setErrorMsg('Export failed: ' + err.message);
       } finally {
         setIsLoading(false);
         setLoadingProgress('');
       }
-    }, 30);
+    }, 20);
   };
 
   const acquisitionSegments = cohortSegments.filter(s => s.group === 'Acquisition');
