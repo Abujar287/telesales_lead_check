@@ -4,11 +4,10 @@
  */
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { 
-  FileSpreadsheet, Upload, Download, 
-  Search, Trash2, CheckCircle2, 
-  FolderOpen, Sparkles, Layers, Settings,
-  AlertCircle, ChevronLeft, ChevronRight, Check, MoreVertical, X, Loader2, Calendar
+import {
+  FileSpreadsheet, Upload, Download,
+  Trash2, FolderOpen, Layers, Settings,
+  AlertCircle, ChevronLeft, ChevronRight, MoreVertical, X, Loader2
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -48,26 +47,14 @@ interface StoredFile {
 
 interface CohortSegmentConfig {
   id: string;
-  label: string;
-  sheet: 'Sheet1' | 'Sheet2';
-  days: number;
-}
-
-interface SubmittedSegmentSnapshot {
-  id: string;
+  group: 'Acquisition' | 'Retention';
+  typeLabel: 'Dial' | 'Answer';
   label: string;
   sheet: 'Sheet1' | 'Sheet2';
   days: number;
   startDate: string;
   endDate: string;
-  matchedCount: number;
-}
-
-interface GlobalDaySubmission {
-  id: string;
-  submissionDate: string;
-  submittedAt: string;
-  segments: SubmittedSegmentSnapshot[];
+  useCustomDates: boolean;
 }
 
 const DEFAULT_MAPPING_RULES: MappingRule[] = [
@@ -98,6 +85,16 @@ const shiftYMD = (ymd: string, deltaDays: number): string => {
   return formatYMD(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
 };
 
+const createDefaultSegments = (todayYMD: string): CohortSegmentConfig[] => {
+  const defaultStart = shiftYMD(todayYMD, -7);
+  return [
+    { id: 'seg1', group: 'Acquisition', typeLabel: 'Dial', label: 'Acquisition Dial', sheet: 'Sheet1', days: 7, startDate: defaultStart, endDate: todayYMD, useCustomDates: false },
+    { id: 'seg2', group: 'Acquisition', typeLabel: 'Answer', label: 'Acquisition Ans', sheet: 'Sheet2', days: 7, startDate: defaultStart, endDate: todayYMD, useCustomDates: false },
+    { id: 'seg3', group: 'Retention', typeLabel: 'Dial', label: 'Retention Dial', sheet: 'Sheet1', days: 7, startDate: defaultStart, endDate: todayYMD, useCustomDates: false },
+    { id: 'seg4', group: 'Retention', typeLabel: 'Answer', label: 'Retention Ans', sheet: 'Sheet2', days: 7, startDate: defaultStart, endDate: todayYMD, useCustomDates: false },
+  ];
+};
+
 const MONTH_MAP: Record<string, number> = {
   jan: 1, january: 1,
   feb: 2, february: 2,
@@ -124,15 +121,11 @@ export default function App() {
 
   const [showMappingModal, setShowMappingModal] = useState<boolean>(false);
   const [showMenuDropdown, setShowMenuDropdown] = useState<boolean>(false);
-
   const [newKeyword, setNewKeyword] = useState<string>('');
   const [newStatus, setNewStatus] = useState<string>('');
   const [newPriority, setNewPriority] = useState<number>(6);
 
-  // Persistent in-memory store for uploaded files keyed by lowercase filename
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
-
-  // Always track today's calendar date and automatically update when the calendar day changes
   const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
 
   useEffect(() => {
@@ -148,33 +141,71 @@ export default function App() {
     };
   }, []);
 
-  const [cohortSegments, setCohortSegments] = useState<CohortSegmentConfig[]>([
-    { id: 'seg1', label: 'Acquisition Dial', sheet: 'Sheet1', days: 7 },
-    { id: 'seg2', label: 'Acquisition Ans', sheet: 'Sheet2', days: 7 },
-    { id: 'seg3', label: 'Retention Dial', sheet: 'Sheet1', days: 7 },
-    { id: 'seg4', label: 'Retention Ans', sheet: 'Sheet2', days: 7 },
-  ]);
-
-  const [daySubmissions, setDaySubmissions] = useState<GlobalDaySubmission[]>(() => {
-    const saved = localStorage.getItem('ts_cohort_day_submissions');
+  const [cohortSegments, setCohortSegments] = useState<CohortSegmentConfig[]>(() => {
+    const today = getTodayYMD();
+    const saved = localStorage.getItem('ts_cohort_submitted_segments');
     if (saved) {
-      try { return JSON.parse(saved); } catch { /* fallback */ }
+      try {
+        const parsed = JSON.parse(saved) as CohortSegmentConfig[];
+        if (Array.isArray(parsed) && parsed.length === 4) {
+          return parsed.map(seg => ({
+            ...seg,
+            typeLabel: seg.typeLabel === 'Dial' ? 'Dial' : 'Answer',
+            ...(seg.useCustomDates
+              ? {}
+              : { startDate: shiftYMD(today, -Math.max(0, seg.days)), endDate: today }),
+          }));
+        }
+      } catch { /* fallback */ }
     }
-    return [];
+    return createDefaultSegments(today);
   });
 
-  useEffect(() => {
-    localStorage.setItem('ts_cohort_day_submissions', JSON.stringify(daySubmissions));
-  }, [daySubmissions]);
+  const [submittedCohortSegments, setSubmittedCohortSegments] = useState<CohortSegmentConfig[]>(() => {
+    const today = getTodayYMD();
+    const saved = localStorage.getItem('ts_cohort_submitted_segments');
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved) as CohortSegmentConfig[];
+        if (Array.isArray(parsed) && parsed.length === 4) {
+          return parsed.map(seg => ({
+            ...seg,
+            typeLabel: seg.typeLabel === 'Dial' ? 'Dial' : 'Answer',
+            ...(seg.useCustomDates
+              ? {}
+              : { startDate: shiftYMD(today, -Math.max(0, seg.days)), endDate: today }),
+          }));
+        }
+      } catch { /* fallback */ }
+    }
+    return createDefaultSegments(today);
+  });
 
-  // UI state
+  // Non-custom date ranges auto-sync on calendar day rollover
+
+  // Sync non-custom date ranges automatically when calendar day changes
+  useEffect(() => {
+    setCohortSegments(prev =>
+      prev.map(seg =>
+        seg.useCustomDates
+          ? seg
+          : { ...seg, startDate: shiftYMD(todayYMD, -Math.max(0, seg.days)), endDate: todayYMD }
+      )
+    );
+    setSubmittedCohortSegments(prev =>
+      prev.map(seg =>
+        seg.useCustomDates
+          ? seg
+          : { ...seg, startDate: shiftYMD(todayYMD, -Math.max(0, seg.days)), endDate: todayYMD }
+      )
+    );
+  }, [todayYMD]);
+
   const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort'>('main');
-  const [searchTerm, setSearchTerm] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [rowsPerPage] = useState<number>(25);
-  
+
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [loadingProgress, setLoadingProgress] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -255,20 +286,30 @@ export default function App() {
 
     let res: { ymd: string; utc: number } | null = null;
 
-    // 1. ISO YYYY-MM-DD or YYYY/MM/DD (with optional time)
-    const isoMatch = str.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[T\s].*)?$/);
-    if (isoMatch) {
-      const y = Number(isoMatch[1]);
-      const m = Number(isoMatch[2]);
-      const d = Number(isoMatch[3]);
-      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-        res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+    if (/^\d{5}(\.\d+)?$/.test(str)) {
+      const serial = Number(str);
+      if (serial > 20000 && serial < 90000) {
+        const d = XLSX.SSF.parse_date_code(serial);
+        if (d && d.y >= 1900 && d.m >= 1 && d.d >= 1) {
+          res = { ymd: formatYMD(d.y, d.m, d.d), utc: Date.UTC(d.y, d.m - 1, d.d) };
+        }
       }
     }
 
-    // 2. DD-MMM-YYYY or DD/MMM/YYYY or DD MMM YYYY (e.g., 29-Nov-2026)
     if (!res) {
-      const ddMmmYyyy = str.match(/^(\d{1,2})[-\/\s]([A-Za-z]{3,9})[-\/\s](\d{2,4})(?:\s.*)?$/);
+      const isoMatch = str.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[T\s].*)?$/);
+      if (isoMatch) {
+        const y = Number(isoMatch[1]);
+        const m = Number(isoMatch[2]);
+        const d = Number(isoMatch[3]);
+        if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+        }
+      }
+    }
+
+    if (!res) {
+      const ddMmmYyyy = str.match(/^(\d{1,2})[-\/\s]([A-Za-z]{3,9})[-\/\s](\d{2,4})(?:[T\s].*)?$/);
       if (ddMmmYyyy) {
         const d = Number(ddMmmYyyy[1]);
         const m = MONTH_MAP[ddMmmYyyy[2].toLowerCase()];
@@ -280,7 +321,35 @@ export default function App() {
       }
     }
 
-    // 3. Fallback native Date parser
+    if (!res) {
+      const numDate = str.match(/^(\d{1,2})([-\/])(\d{1,2})\2(\d{2,4})(?:\s.*)?$/);
+      if (numDate) {
+        const p1 = Number(numDate[1]);
+        const sep = numDate[2];
+        const p2 = Number(numDate[3]);
+        const rawY = Number(numDate[4]);
+        const y = numDate[4].length === 2 ? 2000 + rawY : rawY;
+        let m = 0;
+        let d = 0;
+        if (p1 > 12 && p2 >= 1 && p2 <= 12) {
+          d = p1;
+          m = p2;
+        } else if (p2 > 12 && p1 >= 1 && p1 <= 12) {
+          m = p1;
+          d = p2;
+        } else if (sep === '-') {
+          d = p1;
+          m = p2;
+        } else {
+          m = p1;
+          d = p2;
+        }
+        if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+        }
+      }
+    }
+
     if (!res) {
       const parsed = new Date(str);
       if (!isNaN(parsed.getTime())) {
@@ -295,14 +364,115 @@ export default function App() {
     return res;
   };
 
-  const readWorkbookSafely = (data: ArrayBuffer): XLSX.WorkBook => {
+  const normalizeZipDataDescriptors = (data: ArrayBuffer): Uint8Array => {
+    const bytes = new Uint8Array(data.slice(0));
+    if (bytes.length < 30 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+      return bytes;
+    }
+
     try {
-      return XLSX.read(data, { type: 'array', cellDates: false, cellNF: false, cellStyles: false });
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+      // Locate End of Central Directory (PK\x05\x06)
+      const minEocdPos = Math.max(0, bytes.length - 65557);
+      let eocdPos = -1;
+      for (let i = bytes.length - 22; i >= minEocdPos; i--) {
+        if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+          const commentLen = view.getUint16(i + 20, true);
+          if (i + 22 + commentLen === bytes.length) {
+            eocdPos = i;
+            break;
+          }
+        }
+      }
+      if (eocdPos < 0) return bytes;
+
+      let totalEntries = view.getUint16(eocdPos + 10, true);
+      let cdOffset = view.getUint32(eocdPos + 16, true);
+
+      // Handle ZIP64 End of Central Directory Locator if present
+      if ((totalEntries === 0xffff || cdOffset === 0xffffffff) && eocdPos >= 20) {
+        if (view.getUint32(eocdPos - 20, true) === 0x07064b50) {
+          const zip64EocdOffset = Number(view.getBigUint64(eocdPos - 12, true));
+          if (zip64EocdOffset + 56 <= bytes.length && view.getUint32(zip64EocdOffset, true) === 0x06064b50) {
+            totalEntries = Number(view.getBigUint64(zip64EocdOffset + 32, true));
+            cdOffset = Number(view.getBigUint64(zip64EocdOffset + 48, true));
+          }
+        }
+      }
+
+      let cursor = cdOffset;
+      for (let i = 0; i < totalEntries && cursor + 46 <= bytes.length; i++) {
+        if (view.getUint32(cursor, true) !== 0x02014b50) break;
+
+        const crc32 = view.getUint32(cursor + 16, true);
+        let csz = view.getUint32(cursor + 20, true);
+        let usz = view.getUint32(cursor + 24, true);
+        const nameLen = view.getUint16(cursor + 28, true);
+        const extraLen = view.getUint16(cursor + 30, true);
+        const commentLen = view.getUint16(cursor + 32, true);
+        let localOffset = view.getUint32(cursor + 42, true);
+
+        // Check ZIP64 extra field (0x0001) if any 32-bit size/offset is 0xffffffff
+        if ((csz === 0xffffffff || usz === 0xffffffff || localOffset === 0xffffffff) && extraLen > 0) {
+          let exPos = cursor + 46 + nameLen;
+          const exEnd = Math.min(bytes.length, exPos + extraLen);
+          while (exPos + 4 <= exEnd) {
+            const headerId = view.getUint16(exPos, true);
+            const dataSize = view.getUint16(exPos + 2, true);
+            if (headerId === 0x0001 && exPos + 4 + dataSize <= exEnd) {
+              let zPos = exPos + 4;
+              if (usz === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+                usz = Number(view.getBigUint64(zPos, true));
+                zPos += 8;
+              }
+              if (csz === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+                csz = Number(view.getBigUint64(zPos, true));
+                zPos += 8;
+              }
+              if (localOffset === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+                localOffset = Number(view.getBigUint64(zPos, true));
+              }
+              break;
+            }
+            exPos += 4 + dataSize;
+          }
+        }
+
+        if (
+          localOffset + 30 <= bytes.length &&
+          view.getUint32(localOffset, true) === 0x04034b50 &&
+          csz < 0xffffffff &&
+          usz < 0xffffffff
+        ) {
+          const lfhFlags = view.getUint16(localOffset + 6, true);
+          const lfhCsz = view.getUint32(localOffset + 18, true);
+          const lfhUsz = view.getUint32(localOffset + 22, true);
+          if ((lfhFlags & 0x0008) !== 0 || lfhCsz !== csz || lfhUsz !== usz) {
+            view.setUint16(localOffset + 6, lfhFlags & ~0x0008, true);
+            view.setUint32(localOffset + 14, crc32, true);
+            view.setUint32(localOffset + 18, csz, true);
+            view.setUint32(localOffset + 22, usz, true);
+          }
+        }
+
+        cursor += 46 + nameLen + extraLen + commentLen;
+      }
     } catch {
-      const bytes = new Uint8Array(data);
+      return new Uint8Array(data);
+    }
+
+    return bytes;
+  };
+
+  const readWorkbookSafely = (data: ArrayBuffer): XLSX.WorkBook => {
+    const normalizedBytes = normalizeZipDataDescriptors(data);
+    try {
+      return XLSX.read(normalizedBytes, { type: 'array', cellDates: false, cellNF: false, cellStyles: false });
+    } catch {
       const chunks: string[] = [];
-      for (let i = 0; i < bytes.length; i += 8192) {
-        chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+      for (let i = 0; i < normalizedBytes.length; i += 8192) {
+        chunks.push(String.fromCharCode(...normalizedBytes.subarray(i, i + 8192)));
       }
       return XLSX.read(chunks.join(''), { type: 'binary', cellDates: false, cellNF: false, cellStyles: false });
     }
@@ -399,63 +569,6 @@ export default function App() {
     return rows;
   };
 
-  const loadSampleData = async () => {
-    setIsLoading(true);
-    setLoadingProgress('Loading sample dataset...');
-    setNoticeMsg(null);
-    setErrorMsg(null);
-    try {
-      await new Promise(r => setTimeout(r, 60));
-      const sampleMap = new Map<string, StoredFile>();
-
-      sampleMap.set('metabase dnd list.xlsx', {
-        fileName: 'metabase dnd list.xlsx',
-        isCohort: false,
-        msisdns: ['8801711223344', '8801811556677']
-      });
-
-      sampleMap.set('kam tagged customer list.xlsx', {
-        fileName: 'kam tagged customer list.xlsx',
-        isCohort: false,
-        msisdns: ['8801711223344', '8801911998877']
-      });
-
-      const d0 = todayYMD;
-      const d2 = shiftYMD(todayYMD, -2);
-      const d5 = shiftYMD(todayYMD, -5);
-      const d10 = shiftYMD(todayYMD, -10);
-
-      sampleMap.set('call_details_for_ts_cohort.xlsx', {
-        fileName: 'Call_Details_For_TS_Cohort.xlsx',
-        isCohort: true,
-        cohortRows: [
-          { dayUTC: ymdToUTC(d0), dateStr: d0, msisdn: '8801711223344', status: 'aqn_dial', sheetSource: 'Sheet1', segHint: 'aqn' },
-          { dayUTC: ymdToUTC(d5), dateStr: d5, msisdn: '8801811556677', status: 'rtn_dial', sheetSource: 'Sheet1', segHint: 'rtn' },
-          { dayUTC: ymdToUTC(d10), dateStr: d10, msisdn: '8801611009988', status: 'aqn_dial', sheetSource: 'Sheet1', segHint: 'aqn' },
-          { dayUTC: ymdToUTC(d2), dateStr: d2, msisdn: '8801711223344', status: 'aqn_ans', sheetSource: 'Sheet2', segHint: 'aqn' },
-          { dayUTC: ymdToUTC(d5), dateStr: d5, msisdn: '8801911998877', status: 'rtn_ans', sheetSource: 'Sheet2', segHint: 'rtn' },
-        ]
-      });
-
-      setCohortSegments([
-        { id: 'seg1', label: 'Acquisition Dial', sheet: 'Sheet1', days: 7 },
-        { id: 'seg2', label: 'Acquisition Ans', sheet: 'Sheet2', days: 7 },
-        { id: 'seg3', label: 'Retention Dial', sheet: 'Sheet1', days: 7 },
-        { id: 'seg4', label: 'Retention Ans', sheet: 'Sheet2', days: 7 },
-      ]);
-
-      setUploadedFilesMap(sampleMap);
-      setSegmentFilter('ALL');
-      setActivePreviewTab('cohort');
-      setCurrentPage(1);
-    } catch (err: any) {
-      setErrorMsg('Failed to load sample data: ' + err.message);
-    } finally {
-      setIsLoading(false);
-      setLoadingProgress('');
-    }
-  };
-
   const removeFile = (key: string) => {
     const newMap = new Map(uploadedFilesMap);
     newMap.delete(key);
@@ -535,7 +648,7 @@ export default function App() {
     }
   };
 
-  const { rawRowsCount, deduplicatedRecords, duplicatesRemovedCount } = useMemo(() => {
+  const { rawRowsCount, deduplicatedRecords, duplicatesRemovedCount, statusCategoriesCount } = useMemo(() => {
     let raw = 0;
     const allRecords: ProcessedRecord[] = [];
 
@@ -558,6 +671,7 @@ export default function App() {
     allRecords.sort((a, b) => a.priority - b.priority);
 
     const msisdnMap = new Map<string, ProcessedRecord>();
+    const uniqueStatuses = new Set<string>();
     let dups = 0;
 
     for (let i = 0; i < allRecords.length; i++) {
@@ -566,49 +680,44 @@ export default function App() {
         dups++;
       } else {
         msisdnMap.set(rec.msisdn, rec);
+        uniqueStatuses.add(rec.status);
       }
     }
-
-    const uniqueRecords = Array.from(msisdnMap.values());
 
     return {
       rawRowsCount: raw,
-      deduplicatedRecords: uniqueRecords,
-      duplicatesRemovedCount: dups
+      deduplicatedRecords: Array.from(msisdnMap.values()),
+      duplicatesRemovedCount: dups,
+      statusCategoriesCount: uniqueStatuses.size,
     };
   }, [uploadedFilesMap, mappingRules]);
 
-  const { cohortFileName, cohortRows } = useMemo(() => {
-    let foundName = '';
+  const cohortRows = useMemo(() => {
     let rows: CohortCallRow[] = [];
-
     uploadedFilesMap.forEach((stored) => {
       if (stored.isCohort) {
-        foundName = stored.fileName;
         rows = stored.cohortRows || [];
       }
     });
-
-    return { cohortFileName: foundName, cohortRows: rows };
+    return rows;
   }, [uploadedFilesMap]);
 
-  // Fixed Today-based date range filtering per segment (completely independent of DB dates or submissions)
-  const { filteredCohortRows, segmentMatchedCounts } = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const seg of cohortSegments) counts[seg.id] = 0;
+  const filteredCohortRows = useMemo(() => {
+    if (cohortRows.length === 0) return [] as FilteredCohortRow[];
 
-    if (cohortRows.length === 0) {
-      return { filteredCohortRows: [] as FilteredCohortRow[], segmentMatchedCounts: counts };
-    }
-
-    const endUTC = ymdToUTC(todayYMD);
-    const segRanges = cohortSegments.map(seg => ({
-      ...seg,
-      startUTC: endUTC - Math.max(0, seg.days) * MS_PER_DAY,
-      endUTC,
-      isAqn: seg.label.includes('Acquisition'),
-      isRtn: seg.label.includes('Retention'),
-    }));
+    const activeRanges = submittedCohortSegments.map(seg => {
+      const startYMD = seg.useCustomDates
+        ? seg.startDate
+        : shiftYMD(todayYMD, -Math.max(0, seg.days));
+      const endYMD = seg.useCustomDates ? seg.endDate : todayYMD;
+      return {
+        ...seg,
+        startUTC: ymdToUTC(startYMD),
+        endUTC: ymdToUTC(endYMD),
+        isAqn: seg.group === 'Acquisition',
+        isRtn: seg.group === 'Retention',
+      };
+    });
 
     const result: FilteredCohortRow[] = [];
 
@@ -616,75 +725,48 @@ export default function App() {
       const row = cohortRows[i];
       if (row.dayUTC === null) continue;
 
-      for (let j = 0; j < segRanges.length; j++) {
-        const seg = segRanges[j];
+      for (let j = 0; j < activeRanges.length; j++) {
+        const seg = activeRanges[j];
         if (row.sheetSource !== seg.sheet) continue;
 
         if (row.dayUTC >= seg.startUTC && row.dayUTC <= seg.endUTC) {
           if (seg.isAqn && row.segHint === 'rtn') continue;
           if (seg.isRtn && row.segHint === 'aqn') continue;
 
-          counts[seg.id] = (counts[seg.id] || 0) + 1;
           result.push({ ...row, matchedSegment: seg.label });
         }
       }
     }
 
-    return { filteredCohortRows: result, segmentMatchedCounts: counts };
-  }, [cohortRows, cohortSegments, todayYMD]);
-
-  const statusBreakdown = useMemo(() => {
-    const counts: Record<string, { count: number; priority: number }> = {};
-    for (let i = 0; i < deduplicatedRecords.length; i++) {
-      const r = deduplicatedRecords[i];
-      if (!counts[r.status]) {
-        counts[r.status] = { count: 0, priority: r.priority };
-      }
-      counts[r.status].count++;
-    }
-
-    return Object.entries(counts)
-      .sort((a, b) => a[1].priority - b[1].priority)
-      .map(([status, data]) => ({ status, count: data.count, priority: data.priority }));
-  }, [deduplicatedRecords]);
-
-  // Exact filtered datasets shared by BOTH preview table and Export to XLSX
-  const visibleMainRows = useMemo(() => {
-    let result = deduplicatedRecords;
-    if (statusFilter !== 'ALL') {
-      result = result.filter(r => r.status === statusFilter);
-    }
-    if (searchTerm.trim()) {
-      const term = searchTerm.toLowerCase();
-      result = result.filter(r => r.msisdn.toLowerCase().includes(term) || r.status.toLowerCase().includes(term));
-    }
     return result;
-  }, [deduplicatedRecords, statusFilter, searchTerm]);
+  }, [cohortRows, submittedCohortSegments, todayYMD]);
+
+  const visibleMainRows = deduplicatedRecords;
 
   const visibleCohortRows = useMemo(() => {
-    let result = filteredCohortRows;
-    if (segmentFilter !== 'ALL') {
-      result = result.filter(r => r.matchedSegment === segmentFilter);
-    }
-    if (searchTerm.trim()) {
-      const term = searchTerm.toLowerCase();
-      result = result.filter(r =>
-        r.msisdn.toLowerCase().includes(term) ||
-        r.status.toLowerCase().includes(term) ||
-        r.matchedSegment.toLowerCase().includes(term) ||
-        r.sheetSource.toLowerCase().includes(term) ||
-        r.dateStr.toLowerCase().includes(term)
-      );
-    }
-    return result;
-  }, [filteredCohortRows, segmentFilter, searchTerm]);
+    if (segmentFilter === 'ALL') return filteredCohortRows;
+    return filteredCohortRows.filter(r => r.matchedSegment === segmentFilter);
+  }, [filteredCohortRows, segmentFilter]);
 
   const currentPreviewData = useMemo(() => {
     if (activePreviewTab === 'main') {
-      return visibleMainRows.map((r, idx) => ({ id: idx + 1, col1: r.msisdn, col2: r.status, col3: `Priority ${r.priority}`, col4: '', col5: '' }));
-    } else {
-      return visibleCohortRows.map((r, idx) => ({ id: idx + 1, col1: r.dateStr, col2: r.msisdn, col3: r.status, col4: r.matchedSegment, col5: r.sheetSource }));
+      return visibleMainRows.map((r, idx) => ({
+        id: idx + 1,
+        col1: r.msisdn,
+        col2: r.status,
+        col3: `Priority ${r.priority}`,
+        col4: '',
+        col5: ''
+      }));
     }
+    return visibleCohortRows.map((r, idx) => ({
+      id: idx + 1,
+      col1: r.dateStr,
+      col2: r.msisdn,
+      col3: r.status,
+      col4: r.matchedSegment,
+      col5: r.sheetSource
+    }));
   }, [activePreviewTab, visibleMainRows, visibleCohortRows]);
 
   const totalPages = Math.ceil(currentPreviewData.length / rowsPerPage) || 1;
@@ -693,98 +775,88 @@ export default function App() {
     return currentPreviewData.slice(start, start + rowsPerPage);
   }, [currentPreviewData, currentPage, rowsPerPage]);
 
-  const isTodayAlreadySubmitted = useMemo(
-    () => daySubmissions.some(sub => sub.submissionDate === todayYMD),
-    [daySubmissions, todayYMD]
-  );
-
-  const handleGlobalDaySubmit = () => {
-    if (daySubmissions.some(sub => sub.submissionDate === todayYMD)) {
-      setNoticeMsg({
-        type: 'warning',
-        text: `Submission for ${todayYMD} is already recorded. Duplicate submissions are prevented.`
-      });
-      return;
-    }
-
-    const snapshot: SubmittedSegmentSnapshot[] = cohortSegments.map(seg => ({
-      id: seg.id,
-      label: seg.label,
-      sheet: seg.sheet,
-      days: seg.days,
-      startDate: shiftYMD(todayYMD, -Math.max(0, seg.days)),
-      endDate: todayYMD,
-      matchedCount: segmentMatchedCounts[seg.id] || 0,
-    }));
-
-    const newSubmission: GlobalDaySubmission = {
-      id: `${todayYMD}_${Date.now()}`,
-      submissionDate: todayYMD,
-      submittedAt: new Date().toLocaleTimeString(),
-      segments: snapshot,
-    };
-
-    setDaySubmissions(prev => [newSubmission, ...prev]);
-    setNoticeMsg({
-      type: 'success',
-      text: `All ${snapshot.length} segments submitted and saved for ${todayYMD}.`
-    });
+  const updateSegmentDays = (id: string, rawValue: string) => {
+    const days = Math.max(0, Number(rawValue) || 0);
+    setCohortSegments(prev =>
+      prev.map(seg =>
+        seg.id === id
+          ? {
+              ...seg,
+              days,
+              startDate: shiftYMD(todayYMD, -days),
+              endDate: todayYMD,
+              useCustomDates: false
+            }
+          : seg
+      )
+    );
   };
 
-  const removeDaySubmission = (id: string) => {
-    setDaySubmissions(prev => prev.filter(s => s.id !== id));
-    setNoticeMsg(null);
+  const updateSegmentDate = (id: string, field: 'startDate' | 'endDate', value: string) => {
+    if (!value) return;
+    setCohortSegments(prev =>
+      prev.map(seg => {
+        if (seg.id !== id) return seg;
+        const nextStart = field === 'startDate' ? value : seg.startDate;
+        const nextEnd = field === 'endDate' ? value : seg.endDate;
+        const diffDays = Math.max(0, Math.round((ymdToUTC(nextEnd) - ymdToUTC(nextStart)) / MS_PER_DAY));
+        return {
+          ...seg,
+          startDate: nextStart,
+          endDate: nextEnd,
+          days: diffDays,
+          useCustomDates: true,
+        };
+      })
+    );
+  };
+
+  const handleGlobalSubmit = () => {
+    const committed = cohortSegments.map(seg => ({ ...seg }));
+    setSubmittedCohortSegments(committed);
+    localStorage.setItem('ts_cohort_submitted_segments', JSON.stringify(committed));
+    setCurrentPage(1);
+    setNoticeMsg({
+      type: 'success',
+      text: 'Submitted all Acquisition and Retention date filters.'
+    });
   };
 
   const downloadFinalExcel = () => {
     setNoticeMsg(null);
     setErrorMsg(null);
 
-    if (activePreviewTab === 'main') {
-      if (visibleMainRows.length === 0) {
-        setNoticeMsg({
-          type: 'warning',
-          text: 'No matching records in Master Priority List for the active filters. Nothing exported.'
-        });
-        return;
-      }
-    } else {
-      if (visibleCohortRows.length === 0) {
-        setNoticeMsg({
-          type: 'warning',
-          text: 'No matching records in Filtered Call Details for the active date range and segment filters. Nothing exported.'
-        });
-        return;
-      }
+    if (visibleMainRows.length === 0 && visibleCohortRows.length === 0) {
+      setNoticeMsg({
+        type: 'warning',
+        text: 'No matching records found in Master Priority List or Filtered Call Details. Nothing exported.'
+      });
+      return;
     }
 
     setIsLoading(true);
     setLoadingProgress('Generating compact filtered Excel file...');
     setTimeout(() => {
       try {
-        const aoa: any[][] = [];
-        let sheetName = 'Filtered_Output';
-
-        if (activePreviewTab === 'main') {
-          aoa.push(['MSISDN', 'Status', 'Priority']);
-          for (let i = 0; i < visibleMainRows.length; i++) {
-            const r = visibleMainRows[i];
-            aoa.push([r.msisdn, r.status, r.priority]);
-          }
-          sheetName = 'Master_Priority_List';
-        } else {
-          aoa.push(['Date', 'MSISDN', 'Status', 'Segment', 'Sheet']);
-          for (let i = 0; i < visibleCohortRows.length; i++) {
-            const r = visibleCohortRows[i];
-            aoa.push([r.dateStr, r.msisdn, r.status, r.matchedSegment, r.sheetSource]);
-          }
-          sheetName = 'Filtered_Call_Details';
-        }
-
         const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.aoa_to_sheet(aoa);
-        XLSX.utils.book_append_sheet(wb, ws, sheetName);
-        XLSX.writeFile(wb, `${sheetName}_${todayYMD}.xlsx`, { compression: true, bookType: 'xlsx' });
+
+        const mainAoa: any[][] = [['MSISDN', 'Status', 'Priority']];
+        for (let i = 0; i < visibleMainRows.length; i++) {
+          const r = visibleMainRows[i];
+          mainAoa.push([r.msisdn, r.status, r.priority]);
+        }
+        const mainWs = XLSX.utils.aoa_to_sheet(mainAoa);
+        XLSX.utils.book_append_sheet(wb, mainWs, 'Master_Priority_List');
+
+        const cohortAoa: any[][] = [['Date', 'MSISDN', 'Status', 'Segment', 'Sheet']];
+        for (let i = 0; i < visibleCohortRows.length; i++) {
+          const r = visibleCohortRows[i];
+          cohortAoa.push([r.dateStr, r.msisdn, r.status, r.matchedSegment, r.sheetSource]);
+        }
+        const cohortWs = XLSX.utils.aoa_to_sheet(cohortAoa);
+        XLSX.utils.book_append_sheet(wb, cohortWs, 'Filtered_Call_Details');
+
+        XLSX.writeFile(wb, `TS_Cohort_Filtered_Export_${todayYMD}.xlsx`, { compression: true, bookType: 'xlsx' });
       } catch (err: any) {
         setErrorMsg('Export failed: ' + err.message);
       } finally {
@@ -794,218 +866,130 @@ export default function App() {
     }, 30);
   };
 
-  const downloadMasterCSV = () => {
-    if (deduplicatedRecords.length === 0) return;
-    const csvRows = ['MSISDN,Status'];
-    for (let i = 0; i < deduplicatedRecords.length; i++) {
-      const r = deduplicatedRecords[i];
-      csvRows.push(`"${r.msisdn}","${r.status}"`);
-    }
-    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `Master_Priority_List_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
-
-  const standaloneHtmlCode = `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MSISDN Priority Deduplicator & TS Cohort Filter</title>
-    <!-- Tailwind CSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <!-- SheetJS (xlsx) CDN -->
-    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-</head>
-<body class="bg-slate-50 text-slate-800 font-sans min-h-screen">
-    <div class="max-w-7xl mx-auto px-4 py-8">
-        <header class="mb-8 flex items-center justify-between">
-            <div>
-                <h1 class="text-3xl font-bold text-indigo-600 mb-1">MSISDN Priority Deduplicator & Cohort Processor</h1>
-                <p class="text-slate-600 text-sm">Client-side static web application for GitHub Pages.</p>
-            </div>
-        </header>
-    </div>
-</body>
-</html>`;
-
-  const downloadStandaloneHtml = () => {
-    const blob = new Blob([standaloneHtmlCode], { type: 'text/html;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'index.html');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
+  const acquisitionSegments = cohortSegments.filter(s => s.group === 'Acquisition');
+  const retentionSegments = cohortSegments.filter(s => s.group === 'Retention');
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col">
-      {/* Top Navbar */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-md shadow-indigo-200">
-              <FileSpreadsheet className="w-6 h-6" />
+      {/* Minimal Header */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="w-full px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white">
+              <FileSpreadsheet className="w-4 h-4" />
             </div>
-            <div>
-              <h1 className="text-lg font-bold text-slate-900 leading-tight">MSISDN Deduplicator Pro</h1>
-              <p className="text-xs text-slate-500">4-Segment TS Cohort Filter & Multi-Sheet Excel Export</p>
-            </div>
+            <h1 className="text-base font-bold text-slate-900">MSISDN Deduplicator Pro</h1>
           </div>
 
-          <div className="flex items-center space-x-3 relative">
+          <div className="relative">
             <button
-              onClick={loadSampleData}
-              disabled={isLoading}
-              className="px-3.5 py-2 text-sm font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition flex items-center gap-2 disabled:opacity-50"
+              onClick={() => setShowMenuDropdown(!showMenuDropdown)}
+              className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
+              title="Options"
+              aria-label="Mapping options"
             >
-              <Sparkles className="w-4 h-4 text-indigo-600" />
-              <span>Load Sample Files</span>
+              <MoreVertical className="w-4 h-4" />
             </button>
-
-            {/* Prominent Export to XLSX Button */}
-            <button
-              onClick={downloadFinalExcel}
-              disabled={deduplicatedRecords.length === 0 && cohortRows.length === 0}
-              className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition shadow-sm flex items-center gap-2 disabled:opacity-50"
-            >
-              <Download className="w-4 h-4" />
-              <span>Export to XLSX ({currentPreviewData.length.toLocaleString()})</span>
-            </button>
-
-            {/* Three-dot Menu Button */}
-            <div className="relative">
-              <button
-                onClick={() => setShowMenuDropdown(!showMenuDropdown)}
-                className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
-                title="Options"
-                aria-label="Mapping options"
-              >
-                <MoreVertical className="w-5 h-5" />
-              </button>
-              {showMenuDropdown && (
-                <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-lg border border-slate-200 py-1.5 z-40">
-                  <button
-                    onClick={() => {
-                      setShowMenuDropdown(false);
-                      setShowMappingModal(true);
-                    }}
-                    className="w-full px-4 py-2 text-left text-sm text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2 font-medium"
-                  >
-                    <Settings className="w-4 h-4" />
-                    <span>Mapping Settings</span>
-                  </button>
-                </div>
-              )}
-            </div>
+            {showMenuDropdown && (
+              <div className="absolute right-0 mt-1.5 w-44 bg-white rounded-xl shadow-lg border border-slate-200 py-1 z-40">
+                <button
+                  onClick={() => {
+                    setShowMenuDropdown(false);
+                    setShowMappingModal(true);
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-sm text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2 font-medium"
+                >
+                  <Settings className="w-4 h-4" />
+                  <span>Mapping Settings</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </header>
 
       {/* Loading Overlay */}
       {isLoading && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex flex-col items-center justify-center p-4 text-white space-y-3">
-          <Loader2 className="w-10 h-10 animate-spin text-indigo-400" />
-          <p className="text-base font-semibold">{loadingProgress || 'Processing files safely...'}</p>
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex flex-col items-center justify-center p-4 text-white space-y-2">
+          <Loader2 className="w-8 h-8 animate-spin text-indigo-400" />
+          <p className="text-sm font-medium">{loadingProgress || 'Processing...'}</p>
         </div>
       )}
 
       {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full space-y-8">
+      <main className="w-full px-4 sm:px-6 lg:px-8 py-5 flex-1 space-y-4">
         {noticeMsg && (
-          <div className={`p-4 rounded-xl border text-sm flex items-center justify-between gap-3 ${
+          <div className={`px-4 py-3 rounded-xl border text-sm flex items-center justify-between gap-3 ${
             noticeMsg.type === 'warning'
               ? 'bg-amber-50 border-amber-200 text-amber-800'
               : noticeMsg.type === 'success'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-indigo-50 border-indigo-200 text-indigo-800'
           }`}>
-            <div className="flex items-center gap-3">
-              <AlertCircle className="w-5 h-5 flex-shrink-0" />
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
               <span className="font-medium">{noticeMsg.text}</span>
             </div>
-            <button
-              onClick={() => setNoticeMsg(null)}
-              className="p-1 hover:bg-black/5 rounded-lg transition"
-              aria-label="Dismiss message"
-            >
+            <button onClick={() => setNoticeMsg(null)} className="p-1 hover:bg-black/5 rounded" aria-label="Dismiss">
               <X className="w-4 h-4" />
             </button>
           </div>
         )}
-        
-        {/* Upload Box & Loaded Files Chips */}
-        <div className="bg-white rounded-2xl shadow-xs border border-slate-200/80 p-8 space-y-6">
-          <div className="max-w-xl mx-auto text-center">
-            <div 
-              className="border-2 border-dashed border-slate-300 rounded-2xl p-8 hover:border-indigo-500 transition cursor-pointer bg-slate-50/50"
-              onClick={() => fileInputRef.current?.click()}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                  const event = { target: { files: e.dataTransfer.files } } as any;
-                  handleFilesSelected(event);
-                }
-              }}
-            >
-              <div className="w-16 h-16 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-inner">
-                <Upload className="w-8 h-8" />
+
+        {errorMsg && (
+          <div className="px-4 py-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-sm flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-500" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {/* Compact File Upload */}
+        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+          <div
+            className="border border-dashed border-slate-300 rounded-xl px-4 py-3 hover:border-indigo-500 transition cursor-pointer bg-slate-50/50 flex flex-wrap items-center justify-between gap-3"
+            onClick={() => fileInputRef.current?.click()}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                const event = { target: { files: e.dataTransfer.files } } as any;
+                handleFilesSelected(event);
+              }
+            }}
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 bg-indigo-100 text-indigo-600 rounded-lg flex items-center justify-center">
+                <Upload className="w-4 h-4" />
               </div>
-              <h3 className="text-lg font-semibold text-slate-800 mb-1">Safe Incremental File Upload</h3>
-              <p className="text-sm text-slate-500 mb-4">Upload Call Details For TS Cohort & Standard List Files</p>
-              <div className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-medium transition shadow-sm">
-                <FolderOpen className="w-4 h-4" />
-                <span>Select Files</span>
+              <div>
+                <p className="text-sm font-semibold text-slate-800">Upload Excel / CSV Files</p>
+                <p className="text-xs text-slate-500">Call Details For TS Cohort & Standard List Files</p>
               </div>
             </div>
-
-            <input 
-              type="file" 
-              ref={fileInputRef} 
-              onChange={handleFilesSelected} 
-              multiple 
-              accept=".xlsx, .xls, .csv" 
-              className="hidden" 
-            />
-
-            {errorMsg && (
-              <div className="mt-4 p-4 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-sm flex items-center gap-3 text-left">
-                <AlertCircle className="w-5 h-5 flex-shrink-0 text-rose-500" />
-                <span>{errorMsg}</span>
-              </div>
-            )}
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition">
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>Select Files</span>
+            </span>
           </div>
 
-          {/* Currently Loaded Files Chips */}
+          <input
+            type="file"
+            ref={fileInputRef}
+            onChange={handleFilesSelected}
+            multiple
+            accept=".xlsx, .xls, .csv"
+            className="hidden"
+          />
+
           {uploadedFilesMap.size > 0 && (
-            <div className="border-t border-slate-100 pt-6">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Currently Loaded Files ({uploadedFilesMap.size}):
-                </span>
-                <button
-                  onClick={clearAllFiles}
-                  className="text-xs text-rose-600 hover:text-rose-700 font-semibold transition"
-                >
-                  Clear All Files
-                </button>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex flex-wrap gap-2">
                 {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => (
-                  <div key={key} className="bg-slate-100 border border-slate-200 rounded-xl px-3.5 py-1.5 flex items-center gap-3 text-xs">
+                  <div key={key} className="bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1 flex items-center gap-2 text-xs">
                     <span className="font-medium text-slate-700">{stored.fileName}</span>
-                    {stored.isCohort && <span className="bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded text-[10px] font-bold">Cohort (Sheet1 & Sheet2)</span>}
                     <button
                       onClick={() => removeFile(key)}
-                      className="text-slate-400 hover:text-rose-600 transition p-0.5 rounded"
+                      className="text-slate-400 hover:text-rose-600 transition"
                       title="Remove file"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -1013,418 +997,302 @@ export default function App() {
                   </div>
                 ))}
               </div>
+              <button
+                onClick={clearAllFiles}
+                className="text-xs text-rose-600 hover:text-rose-700 font-semibold"
+              >
+                Clear All
+              </button>
             </div>
           )}
         </div>
 
-        {/* TS Cohort Call Filter Panel: Fixed Today Reference + 1 Global Day Submitted Button */}
-        {cohortRows.length > 0 && (
-          <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-2xl p-6 shadow-xl space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
-              <div>
-                <h3 className="text-lg font-bold flex items-center gap-2">
-                  <Sparkles className="w-5 h-5 text-indigo-400" />
-                  <span>TS Cohort Call Filter Panel</span>
-                </h3>
-                <p className="text-xs text-slate-300">
-                  File: <span className="font-mono text-indigo-300">{cohortFileName}</span> ({cohortRows.length.toLocaleString()} total rows parsed)
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 text-xs bg-white/10 px-3.5 py-2 rounded-xl border border-white/10">
-                <Calendar className="w-4 h-4 text-indigo-300" />
-                <span className="text-slate-300">Fixed Reference Date (Today):</span>
-                <span className="font-mono font-bold text-white">{todayYMD}</span>
-              </div>
-            </div>
-
-            {/* 4 Segment Inputs (No per-segment submit buttons) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {cohortSegments.map((seg, idx) => {
-                const startDateStr = shiftYMD(todayYMD, -Math.max(0, seg.days));
-                const endDateStr = todayYMD;
-
-                return (
-                  <div key={seg.id} className="bg-white/10 backdrop-blur-xs p-4 rounded-xl border border-white/10 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold uppercase text-indigo-300">{seg.label} ({seg.sheet})</span>
-                      <span className="text-[11px] font-mono text-emerald-300 font-semibold">
-                        {(segmentMatchedCounts[seg.id] || 0).toLocaleString()} rows
-                      </span>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-300 mb-1">Previous X Days:</label>
+        {/* 1. Acquisition & 2. Retention Side-by-Side + 3. Single Submit Button */}
+        <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* 1. Acquisition */}
+            <div className="space-y-2.5 min-w-0">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">1. Acquisition</h2>
+              <div className="space-y-2">
+                {acquisitionSegments.map(seg => (
+                  <div key={seg.id} className="flex flex-wrap xl:flex-nowrap items-center gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                    <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-xs font-medium text-slate-500">Days</span>
                       <input
                         type="number"
                         min={0}
                         value={seg.days}
-                        onChange={(e) => {
-                          const updated = [...cohortSegments];
-                          updated[idx] = { ...updated[idx], days: Math.max(0, Number(e.target.value)) };
-                          setCohortSegments(updated);
-                        }}
-                        className="w-full px-3 py-1.5 bg-black/30 border border-white/25 rounded-lg text-sm font-bold text-white focus:outline-none focus:ring-2 focus:ring-indigo-400 mb-2"
+                        onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
+                        className="w-16 px-2 py-1.5 border border-slate-300 rounded-lg text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
-                      <p className="text-[10px] text-indigo-200 font-mono leading-relaxed">
-                        Start: {startDateStr}<br />
-                        End: {endDateStr}
-                      </p>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* ONE Global Day Submitted Button + View Tab Action */}
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/10">
-              <span className="text-xs text-indigo-200 font-medium">
-                Filtered Matching Call Rows: <strong className="text-white text-sm">{filteredCohortRows.length.toLocaleString()}</strong>
-              </span>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleGlobalDaySubmit}
-                  disabled={isTodayAlreadySubmitted}
-                  className={`px-5 py-2.5 rounded-xl text-xs font-bold transition flex items-center gap-2 shadow-sm ${
-                    isTodayAlreadySubmitted
-                      ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-400/30 cursor-not-allowed'
-                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  }`}
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>{isTodayAlreadySubmitted ? `Day Submitted (${todayYMD}) ✓` : 'Day Submitted'}</span>
-                </button>
-
-                <button
-                  onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
-                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition shadow-sm"
-                >
-                  View Filtered Call Details Tab ➔
-                </button>
-              </div>
-            </div>
-
-            {/* Submitted Previous Day Dates Display (independent of date filter) */}
-            {daySubmissions.length > 0 && (
-              <div className="bg-black/25 rounded-xl p-4 border border-white/10 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
-                    Submitted Previous Day History ({daySubmissions.length})
-                  </span>
-                  <span className="text-[10px] text-slate-400">
-                    Submission log only (does not alter fixed Today − X Days filter range)
-                  </span>
-                </div>
-                <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
-                  {daySubmissions.map(sub => (
-                    <div key={sub.id} className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 rounded font-mono font-bold text-[11px]">
-                            {sub.submissionDate}
-                          </span>
-                          <span className="text-[10px] text-slate-400">Submitted at {sub.submittedAt}</span>
-                        </div>
-                        <div className="flex flex-wrap gap-2 text-[10px] font-mono text-indigo-200">
-                          {sub.segments.map(seg => (
-                            <span key={seg.id} className="bg-black/30 px-2 py-0.5 rounded">
-                              {seg.label}: {seg.days}d ({seg.startDate} → {seg.endDate}) [{seg.matchedCount.toLocaleString()}]
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => removeDaySubmission(sub.id)}
-                        className="text-rose-400 hover:text-rose-300 p-1 rounded hover:bg-white/10 transition"
-                        title="Remove submission record"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
+                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
+                      <input
+                        type="date"
+                        value={seg.startDate}
+                        onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
+                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Dashboard Summary Cards & Preview (shown whenever either standard lists OR cohort data is loaded) */}
-        {(deduplicatedRecords.length > 0 || cohortRows.length > 0) && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-              <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-                <p className="text-xs font-semibold uppercase text-slate-400">Total Raw Rows</p>
-                <p className="text-2xl font-bold text-slate-900 mt-2">{rawRowsCount.toLocaleString()}</p>
-                <p className="text-xs text-slate-500 mt-1">Uploaded list rows</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-                <p className="text-xs font-semibold uppercase text-amber-600">Duplicates Removed</p>
-                <p className="text-2xl font-bold text-amber-600 mt-2">{duplicatesRemovedCount.toLocaleString()}</p>
-                <p className="text-xs text-slate-500 mt-1">Lower priority dropped</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-                <p className="text-xs font-semibold uppercase text-indigo-600">Final Unique MSISDNs</p>
-                <p className="text-2xl font-bold text-indigo-600 mt-2">{deduplicatedRecords.length.toLocaleString()}</p>
-                <p className="text-xs text-slate-500 mt-1">Master priority deduplicated</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-                <p className="text-xs font-semibold uppercase text-emerald-600">Status Categories</p>
-                <p className="text-2xl font-bold text-emerald-600 mt-2">{statusBreakdown.length}</p>
-                <p className="text-xs text-slate-500 mt-1">Mapped by priority</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-                <p className="text-xs font-semibold uppercase text-purple-600">Filtered Call Details</p>
-                <p className="text-2xl font-bold text-purple-600 mt-2">{filteredCohortRows.length.toLocaleString()}</p>
-                <p className="text-xs text-slate-500 mt-1">TS Cohort match</p>
-              </div>
-            </div>
-
-            {/* Status Breakdown Pills */}
-            {statusBreakdown.length > 0 && (
-              <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-wrap items-center gap-3">
-                <span className="text-xs font-bold uppercase text-slate-400 pl-2">Priority Status Breakdown:</span>
-                {statusBreakdown.map(item => (
-                  <div key={item.status} className="px-3.5 py-1.5 bg-slate-100 rounded-xl text-xs font-medium text-slate-700 flex items-center gap-2">
-                    <span className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center font-bold text-[10px]">
-                      {item.priority}
-                    </span>
-                    <span className="font-bold text-slate-900">{item.status}</span>
-                    <span className="px-2 py-0.5 bg-white rounded-md border border-slate-200 font-bold text-indigo-600">{item.count.toLocaleString()}</span>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[170px]">
+                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
+                      <input
+                        type="date"
+                        value={seg.endDate}
+                        onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
+                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
                   </div>
                 ))}
               </div>
-            )}
-
-            {/* Preview Tabs & Export Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-2xl shadow-xs border border-slate-200">
-              <div className="flex items-center gap-3">
-                <button
-                  onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
-                  className={`px-4 py-2 rounded-xl text-sm font-medium transition flex items-center gap-2 ${
-                    activePreviewTab === 'main'
-                      ? 'bg-indigo-600 text-white shadow-md shadow-indigo-100'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  <Layers className="w-4 h-4" />
-                  <span>Master Priority List ({deduplicatedRecords.length.toLocaleString()})</span>
-                </button>
-
-                {cohortRows.length > 0 && (
-                  <button
-                    onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
-                    className={`px-4 py-2 rounded-xl text-sm font-medium transition flex items-center gap-2 ${
-                      activePreviewTab === 'cohort'
-                        ? 'bg-indigo-600 text-white shadow-md shadow-indigo-100'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    <FileSpreadsheet className="w-4 h-4" />
-                    <span>Filtered Call Details ({filteredCohortRows.length.toLocaleString()})</span>
-                  </button>
-                )}
-              </div>
-
-              <div className="flex items-center gap-3">
-                {deduplicatedRecords.length > 0 && (
-                  <button
-                    onClick={downloadMasterCSV}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-medium transition shadow-sm flex items-center gap-2"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Download Master CSV</span>
-                  </button>
-                )}
-
-                <button
-                  onClick={downloadFinalExcel}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-medium transition shadow-sm flex items-center gap-2"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Export to XLSX ({currentPreviewData.length.toLocaleString()})</span>
-                </button>
-              </div>
             </div>
 
-            {/* Search & Filter Toolbar */}
-            <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-wrap items-center justify-between gap-4">
-              <div className="relative flex-1 max-w-md">
-                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder={activePreviewTab === 'main' ? "Search MSISDN or Status..." : "Search Date, MSISDN, Status, Segment, or Sheet..."}
-                  value={searchTerm}
-                  onChange={(e) => { setSearchTerm(e.target.value); setCurrentPage(1); }}
-                  className="w-full pl-10 pr-4 py-2 border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-slate-50/50"
-                />
+            {/* 2. Retention */}
+            <div className="space-y-2.5 min-w-0">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">2. Retention</h2>
+              <div className="space-y-2">
+                {retentionSegments.map(seg => (
+                  <div key={seg.id} className="flex flex-wrap xl:flex-nowrap items-center gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                    <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-xs font-medium text-slate-500">Days</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={seg.days}
+                        onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
+                        className="w-16 px-2 py-1.5 border border-slate-300 rounded-lg text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
+                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
+                      <input
+                        type="date"
+                        value={seg.startDate}
+                        onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
+                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[170px]">
+                      <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
+                      <input
+                        type="date"
+                        value={seg.endDate}
+                        onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
+                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                  </div>
+                ))}
               </div>
-
-              {activePreviewTab === 'main' ? (
-                <div className="flex items-center gap-3">
-                  <span className="text-xs text-slate-500">Filter Status:</span>
-                  <select
-                    value={statusFilter}
-                    onChange={(e) => { setStatusFilter(e.target.value); setCurrentPage(1); }}
-                    className="px-3 py-2 border border-slate-300 rounded-xl text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  >
-                    <option value="ALL">All Statuses</option>
-                    {statusBreakdown.map(s => (
-                      <option key={s.status} value={s.status}>{s.status}</option>
-                    ))}
-                  </select>
-                </div>
-              ) : (
-                <div className="flex items-center gap-3">
-                  <span className="text-xs text-slate-500">Filter Segment:</span>
-                  <select
-                    value={segmentFilter}
-                    onChange={(e) => { setSegmentFilter(e.target.value); setCurrentPage(1); }}
-                    className="px-3 py-2 border border-slate-300 rounded-xl text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  >
-                    <option value="ALL">All Segments</option>
-                    {cohortSegments.map(seg => (
-                      <option key={seg.id} value={seg.label}>{seg.label} ({seg.sheet})</option>
-                    ))}
-                  </select>
-                </div>
-              )}
             </div>
+          </div>
 
-            {/* Preview Table */}
-            <div className="bg-white rounded-2xl shadow-xs border border-slate-200 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                      <th className="px-6 py-4 w-16 text-center">#</th>
-                      {activePreviewTab === 'main' ? (
-                        <>
-                          <th className="px-6 py-4">MSISDN</th>
-                          <th className="px-6 py-4">Status</th>
-                          <th className="px-6 py-4">Priority Order</th>
-                        </>
-                      ) : (
-                        <>
-                          <th className="px-6 py-4">Date</th>
-                          <th className="px-6 py-4">MSISDN</th>
-                          <th className="px-6 py-4">Status</th>
-                          <th className="px-6 py-4">Matched Segment</th>
-                          <th className="px-6 py-4">Sheet Source</th>
-                        </>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
-                    {paginatedPreviewData.length > 0 ? (
-                      paginatedPreviewData.map((row, idx) => {
-                        const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
-                        return (
-                          <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
-                            <td className="px-6 py-4 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
-                            <td className="px-6 py-4 font-mono font-medium text-slate-900">{row.col1}</td>
-                            <td className="px-6 py-4">
-                              <span className="px-3 py-1 bg-indigo-50 text-indigo-700 rounded-full text-xs font-bold">
-                                {row.col2}
+          {/* 3. Single Submit Button below all inputs */}
+          <div className="pt-2 border-t border-slate-100 flex justify-end">
+            <button
+              type="button"
+              onClick={handleGlobalSubmit}
+              className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold transition shadow-xs"
+            >
+              Submit
+            </button>
+          </div>
+        </div>
+
+        {/* 4. Summary (Single Row Only) */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
+            <p className="text-[11px] font-semibold uppercase text-slate-400">Total Raw Rows</p>
+            <p className="text-xl font-bold text-slate-900 mt-1">{rawRowsCount.toLocaleString()}</p>
+          </div>
+          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
+            <p className="text-[11px] font-semibold uppercase text-amber-600">Duplicates Removed</p>
+            <p className="text-xl font-bold text-amber-600 mt-1">{duplicatesRemovedCount.toLocaleString()}</p>
+          </div>
+          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
+            <p className="text-[11px] font-semibold uppercase text-indigo-600">Final Unique MSISDNs</p>
+            <p className="text-xl font-bold text-indigo-600 mt-1">{deduplicatedRecords.length.toLocaleString()}</p>
+          </div>
+          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
+            <p className="text-[11px] font-semibold uppercase text-emerald-600">Status Categories</p>
+            <p className="text-xl font-bold text-emerald-600 mt-1">{statusCategoriesCount}</p>
+          </div>
+          <div className="bg-white px-4 py-3 rounded-xl border border-slate-200">
+            <p className="text-[11px] font-semibold uppercase text-purple-600">Filtered Call Details</p>
+            <p className="text-xl font-bold text-purple-600 mt-1">{filteredCohortRows.length.toLocaleString()}</p>
+          </div>
+        </div>
+
+        {/* 5. Tabs, Filter Segment, and Export to XLSX in the same row */}
+        <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
+              className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                activePreviewTab === 'main'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              <Layers className="w-4 h-4" />
+              <span>Master Priority List ({deduplicatedRecords.length.toLocaleString()})</span>
+            </button>
+
+            <button
+              onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
+              className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                activePreviewTab === 'cohort'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Filter Call Details ({filteredCohortRows.length.toLocaleString()})</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <select
+              value={segmentFilter}
+              onChange={(e) => {
+                setSegmentFilter(e.target.value);
+                setActivePreviewTab('cohort');
+                setCurrentPage(1);
+              }}
+              aria-label="Filter Segment"
+              className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="ALL">Filter Segment: All</option>
+              {submittedCohortSegments.map(seg => (
+                <option key={seg.id} value={seg.label}>{seg.label}</option>
+              ))}
+            </select>
+
+            <button
+              onClick={downloadFinalExcel}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition flex items-center gap-2"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export to XLSX</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 6. Preview Data */}
+        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                  <th className="px-5 py-3.5 w-14 text-center">#</th>
+                  {activePreviewTab === 'main' ? (
+                    <>
+                      <th className="px-5 py-3.5">MSISDN</th>
+                      <th className="px-5 py-3.5">Status</th>
+                      <th className="px-5 py-3.5">Priority Order</th>
+                    </>
+                  ) : (
+                    <>
+                      <th className="px-5 py-3.5">Date</th>
+                      <th className="px-5 py-3.5">MSISDN</th>
+                      <th className="px-5 py-3.5">Status</th>
+                      <th className="px-5 py-3.5">Matched Segment</th>
+                      <th className="px-5 py-3.5">Sheet Source</th>
+                    </>
+                  )}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
+                {paginatedPreviewData.length > 0 ? (
+                  paginatedPreviewData.map((row, idx) => {
+                    const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
+                    return (
+                      <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
+                        <td className="px-5 py-3 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
+                        <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.col1}</td>
+                        <td className="px-5 py-3">
+                          <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
+                            {row.col2}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col3}</td>
+                        {activePreviewTab === 'cohort' && (
+                          <>
+                            <td className="px-5 py-3">
+                              <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
+                                {row.col4}
                               </span>
                             </td>
-                            <td className="px-6 py-4 text-xs font-semibold text-slate-500">
-                              {row.col3}
-                            </td>
-                            {activePreviewTab === 'cohort' && (
-                              <>
-                                <td className="px-6 py-4">
-                                  <span className="px-2.5 py-1 bg-emerald-50 text-emerald-700 rounded-lg text-xs font-bold">
-                                    {row.col4}
-                                  </span>
-                                </td>
-                                <td className="px-6 py-4 text-xs font-semibold text-slate-600">
-                                  {row.col5}
-                                </td>
-                              </>
-                            )}
-                          </tr>
-                        );
-                      })
-                    ) : (
-                      <tr>
-                        <td colSpan={6} className="px-6 py-12 text-center text-slate-400">
-                          No matching records found.
-                        </td>
+                            <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col5}</td>
+                          </>
+                        )}
                       </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Pagination */}
-              {totalPages > 1 && (
-                <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-                  <span className="text-xs text-slate-500">
-                    Page {currentPage} of {totalPages} ({currentPreviewData.length} total records)
-                  </span>
-                  <div className="flex items-center space-x-2">
-                    <button
-                      onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-                      disabled={currentPage === 1}
-                      className="p-2 border border-slate-300 rounded-xl hover:bg-white disabled:opacity-40 transition"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
-                      disabled={currentPage === totalPages}
-                      className="p-2 border border-slate-300 rounded-xl hover:bg-white disabled:opacity-40 transition"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
+                    );
+                  })
+                ) : (
+                  <tr>
+                    <td colSpan={6} className="px-5 py-10 text-center text-sm text-slate-400">
+                      No preview data available.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
           </div>
-        )}
 
+          {totalPages > 1 && (
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+              <span className="text-xs text-slate-500">
+                Page {currentPage} of {totalPages} ({currentPreviewData.length.toLocaleString()} records)
+              </span>
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
+                  disabled={currentPage === 1}
+                  className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
+                  disabled={currentPage === totalPages}
+                  className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </main>
 
       {/* Mapping Settings Modal */}
       {showMappingModal && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl max-w-2xl w-full p-6 space-y-6 border border-slate-200 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center">
-                  <Settings className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-slate-900">File-to-Status Mapping Settings</h3>
-                  <p className="text-xs text-slate-500">Configure keywords, assigned status, and strict priorities</p>
-                </div>
-              </div>
-              <button 
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-5 border border-slate-200 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">File-to-Status Mapping Settings</h3>
+              <button
                 onClick={() => setShowMappingModal(false)}
-                className="text-slate-400 hover:text-slate-600 p-2 rounded-xl hover:bg-slate-100 transition"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100"
               >
-                ✕
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
-              <h4 className="text-xs font-bold uppercase text-slate-600">Add New Mapping Rule</h4>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <input
                   type="text"
-                  placeholder="Keyword (e.g. vip list)"
+                  placeholder="Keyword"
                   value={newKeyword}
                   onChange={(e) => setNewKeyword(e.target.value)}
                   required
-                  className="px-3.5 py-2 border border-slate-300 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
                 <input
                   type="text"
@@ -1432,7 +1300,7 @@ export default function App() {
                   value={newStatus}
                   onChange={(e) => setNewStatus(e.target.value)}
                   required
-                  className="px-3.5 py-2 border border-slate-300 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
                 <div className="flex items-center gap-2">
                   <input
@@ -1442,70 +1310,60 @@ export default function App() {
                     value={newPriority}
                     onChange={(e) => setNewPriority(Number(e.target.value))}
                     required
-                    className="w-20 px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    className="w-20 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                   <button
                     type="submit"
-                    className="flex-1 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-medium transition shadow-sm"
+                    className="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition"
                   >
-                    Add Rule
+                    Add
                   </button>
                 </div>
               </div>
             </form>
 
-            <div className="space-y-2">
-              <h4 className="text-xs font-bold uppercase text-slate-500">Active Rules (Sorted by Priority)</h4>
-              <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
-                {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
-                  <div key={rule.id} className="p-4 flex items-center justify-between hover:bg-slate-50/80 transition">
-                    <div className="flex items-center gap-3">
-                      <span className="w-7 h-7 rounded-xl bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">
-                        P{rule.priority}
-                      </span>
-                      <div>
-                        <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
-                        <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
-                      </div>
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+              {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
+                <div key={rule.id} className="p-3 flex items-center justify-between hover:bg-slate-50">
+                  <div className="flex items-center gap-3">
+                    <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">
+                      P{rule.priority}
+                    </span>
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
+                      <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
                     </div>
-                    <button
-                      onClick={() => deleteRule(rule.id)}
-                      className="text-slate-400 hover:text-rose-600 p-2 rounded-lg transition"
-                      title="Delete rule"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
                   </div>
-                ))}
-              </div>
+                  <button
+                    onClick={() => deleteRule(rule.id)}
+                    className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg"
+                    title="Delete rule"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
             </div>
 
-            <div className="flex items-center justify-between pt-4 border-t border-slate-100">
+            <div className="flex items-center justify-between pt-2 border-t border-slate-100">
               <button
                 type="button"
                 onClick={resetMappingRules}
-                className="px-4 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 rounded-xl transition"
+                className="px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 rounded-lg"
               >
                 Reset to Defaults
               </button>
               <button
                 type="button"
                 onClick={() => setShowMappingModal(false)}
-                className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-sm font-medium transition shadow-sm"
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
               >
-                Save & Close
+                Close
               </button>
             </div>
           </div>
         </div>
       )}
-
-      {/* Footer */}
-      <footer className="bg-white border-t border-slate-200 py-6 mt-auto">
-        <div className="max-w-7xl mx-auto px-4 text-center text-xs text-slate-500">
-          MSISDN Deduplicator Pro • Built with React, Tailwind CSS, and SheetJS. GitHub Pages Ready.
-        </div>
-      </footer>
     </div>
   );
 }
