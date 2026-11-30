@@ -1008,14 +1008,14 @@ export default function App() {
         </div>
 
         {/* 1. Acquisition & 2. Retention Side-by-Side + 3. Single Submit Button */}
-        <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white rounded-xl border border-slate-200 p-3.5 sm:p-4 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-start gap-6 lg:gap-12 xl:gap-20">
             {/* 1. Acquisition */}
-            <div className="space-y-2.5 min-w-0">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">1. Acquisition</h2>
-              <div className="space-y-2">
+            <div className="space-y-1.5">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">1. Acquisition</h2>
+              <div className="space-y-1.5">
                 {acquisitionSegments.map(seg => (
-                  <div key={seg.id} className="flex flex-wrap xl:flex-nowrap items-center gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                  <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
                     <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-xs font-medium text-slate-500">Days</span>
@@ -1024,25 +1024,25 @@ export default function App() {
                         min={0}
                         value={seg.days}
                         onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                        className="w-16 px-2 py-1.5 border border-slate-300 rounded-lg text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
-                    <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
                       <input
                         type="date"
                         value={seg.startDate}
                         onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
-                    <div className="flex items-center gap-1.5 flex-1 min-w-[170px]">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
                       <input
                         type="date"
                         value={seg.endDate}
                         onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
                   </div>
@@ -1051,11 +1051,11 @@ export default function App() {
             </div>
 
             {/* 2. Retention */}
-            <div className="space-y-2.5 min-w-0">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">2. Retention</h2>
-              <div className="space-y-2">
+            <div className="space-y-1.5">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">2. Retention</h2>
+              <div className="space-y-1.5">
                 {retentionSegments.map(seg => (
-                  <div key={seg.id} className="flex flex-wrap xl:flex-nowrap items-center gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                  <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
                     <span className="w-14 shrink-0 text-sm font-semibold text-slate-800">{seg.typeLabel}</span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-xs font-medium text-slate-500">Days</span>
@@ -1064,25 +1064,25 @@ export default function App() {
                         min={0}
                         value={seg.days}
                         onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                        className="w-16 px-2 py-1.5 border border-slate-300 rounded-lg text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
-                    <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
                       <input
                         type="date"
                         value={seg.startDate}
                         onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
-                    <div className="flex items-center gap-1.5 flex-1 min-w-[170px]">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
                       <input
                         type="date"
                         value={seg.endDate}
                         onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                        className="w-full min-w-0 px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
                   </div>
@@ -1092,7 +1092,7 @@ export default function App() {
           </div>
 
           {/* 3. Single Submit Button below all inputs */}
-          <div className="pt-2 border-t border-slate-100 flex justify-end">
+          <div className="pt-2.5 border-t border-slate-100 flex justify-end">
             <button
               type="button"
               onClick={handleGlobalSubmit}
