@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useRef, useEffect, useTransition } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
-  FileSpreadsheet, Upload, Download, Table, Calculator, 
-  Search, Trash2, Plus, RefreshCw, FileCode, CheckCircle2, 
-  FolderOpen, Sparkles, Filter, ArrowUpDown, Layers, Settings,
-  AlertCircle, ChevronLeft, ChevronRight, HelpCircle, Code2, Copy, Check, MoreVertical, X, Loader2
+  FileSpreadsheet, Upload, Download, 
+  Search, Trash2, CheckCircle2, 
+  FolderOpen, Sparkles, Layers, Settings,
+  AlertCircle, ChevronLeft, ChevronRight, Check, MoreVertical, X, Loader2, Calendar
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -27,20 +27,23 @@ interface ProcessedRecord {
 }
 
 interface CohortCallRow {
-  date: Date | null;
+  dayUTC: number | null;
   dateStr: string;
   msisdn: string;
   status: string;
-  sheetSource: string; // 'Sheet1' or 'Sheet2'
+  sheetSource: 'Sheet1' | 'Sheet2';
+  segHint: 'aqn' | 'rtn' | 'any';
+}
+
+interface FilteredCohortRow extends CohortCallRow {
   matchedSegment: string;
-  rawRow: Record<string, any>;
 }
 
 interface StoredFile {
   fileName: string;
   isCohort: boolean;
-  rows: Record<string, any>[];
-  sheet2Rows?: Record<string, any>[];
+  msisdns?: string[];
+  cohortRows?: CohortCallRow[];
 }
 
 interface CohortSegmentConfig {
@@ -48,6 +51,23 @@ interface CohortSegmentConfig {
   label: string;
   sheet: 'Sheet1' | 'Sheet2';
   days: number;
+}
+
+interface SubmittedSegmentSnapshot {
+  id: string;
+  label: string;
+  sheet: 'Sheet1' | 'Sheet2';
+  days: number;
+  startDate: string;
+  endDate: string;
+  matchedCount: number;
+}
+
+interface GlobalDaySubmission {
+  id: string;
+  submissionDate: string;
+  submittedAt: string;
+  segments: SubmittedSegmentSnapshot[];
 }
 
 const DEFAULT_MAPPING_RULES: MappingRule[] = [
@@ -58,11 +78,46 @@ const DEFAULT_MAPPING_RULES: MappingRule[] = [
   { id: '5', keyword: 'partner ordered customer list', status: 'Ordered Customer', priority: 5 },
 ];
 
+const MS_PER_DAY = 86400000;
+
+const formatYMD = (y: number, m: number, d: number): string =>
+  `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+
+const getTodayYMD = (): string => {
+  const now = new Date();
+  return formatYMD(now.getFullYear(), now.getMonth() + 1, now.getDate());
+};
+
+const ymdToUTC = (ymd: string): number => {
+  const parts = ymd.split('-');
+  return Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+};
+
+const shiftYMD = (ymd: string, deltaDays: number): string => {
+  const dt = new Date(ymdToUTC(ymd) + deltaDays * MS_PER_DAY);
+  return formatYMD(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+};
+
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
 export default function App() {
   const [mappingRules, setMappingRules] = useState<MappingRule[]>(() => {
     const saved = localStorage.getItem('msisdn_mapping_rules');
     if (saved) {
-      try { return JSON.parse(saved); } catch (e) { /* fallback */ }
+      try { return JSON.parse(saved); } catch { /* fallback */ }
     }
     return DEFAULT_MAPPING_RULES;
   });
@@ -77,25 +132,53 @@ export default function App() {
   // Persistent in-memory store for uploaded files keyed by lowercase filename
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
 
+  // Always track today's calendar date and automatically update when the calendar day changes
+  const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
+
+  useEffect(() => {
+    const checkDateRollover = () => {
+      const current = getTodayYMD();
+      setTodayYMD(prev => (prev !== current ? current : prev));
+    };
+    const interval = setInterval(checkDateRollover, 30000);
+    window.addEventListener('focus', checkDateRollover);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', checkDateRollover);
+    };
+  }, []);
+
   const [cohortSegments, setCohortSegments] = useState<CohortSegmentConfig[]>([
-    { id: 'seg1', label: 'Acquisition Dial', sheet: 'Sheet1', days: 365 },
-    { id: 'seg2', label: 'Acquisition Ans', sheet: 'Sheet2', days: 365 },
-    { id: 'seg3', label: 'Retention Dial', sheet: 'Sheet1', days: 365 },
-    { id: 'seg4', label: 'Retention Ans', sheet: 'Sheet2', days: 365 },
+    { id: 'seg1', label: 'Acquisition Dial', sheet: 'Sheet1', days: 7 },
+    { id: 'seg2', label: 'Acquisition Ans', sheet: 'Sheet2', days: 7 },
+    { id: 'seg3', label: 'Retention Dial', sheet: 'Sheet1', days: 7 },
+    { id: 'seg4', label: 'Retention Ans', sheet: 'Sheet2', days: 7 },
   ]);
 
-  const [useTodayForCohort, setUseTodayForCohort] = useState<boolean>(false);
+  const [daySubmissions, setDaySubmissions] = useState<GlobalDaySubmission[]>(() => {
+    const saved = localStorage.getItem('ts_cohort_day_submissions');
+    if (saved) {
+      try { return JSON.parse(saved); } catch { /* fallback */ }
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    localStorage.setItem('ts_cohort_day_submissions', JSON.stringify(daySubmissions));
+  }, [daySubmissions]);
 
   // UI state
   const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort'>('main');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [rowsPerPage, setRowsPerPage] = useState<number>(25);
+  const [rowsPerPage] = useState<number>(25);
   
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [loadingProgress, setLoadingProgress] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -139,93 +222,232 @@ export default function App() {
     return { status: cleanName || 'Unknown', priority: 6 };
   };
 
-  const parseExcelDate = (val: any): Date | null => {
+  const parseExcelDateCached = (
+    val: any,
+    cache: Map<string | number, { ymd: string; utc: number } | null>
+  ): { ymd: string; utc: number } | null => {
     if (val === null || val === undefined || val === '') return null;
+
     if (typeof val === 'number') {
+      const hit = cache.get(val);
+      if (hit !== undefined) return hit;
       const d = XLSX.SSF.parse_date_code(val);
-      if (d) {
-        return new Date(Date.UTC(d.y, d.m - 1, d.d, d.H || 0, d.M || 0, d.S || 0));
-      }
-    }
-    if (val instanceof Date) {
-      return !isNaN(val.getTime()) ? val : null;
-    }
-    
-    const str = String(val).trim();
-    let parsed = new Date(str);
-    if (!isNaN(parsed.getTime())) {
-      return parsed;
-    }
-    
-    const ddmmyyyy = str.match(/^(\d{1,2})[-\/](\w{3,9})[-\/](\d{2,4})$/);
-    if (ddmmyyyy) {
-      const day = ddmmyyyy[1];
-      const month = ddmmyyyy[2];
-      const year = ddmmyyyy[3].length === 2 ? '20' + ddmmyyyy[3] : ddmmyyyy[3];
-      parsed = new Date(`${month} ${day}, ${year}`);
-      if (!isNaN(parsed.getTime())) return parsed;
+      const res = d && d.y >= 1900 && d.m >= 1 && d.d >= 1
+        ? { ymd: formatYMD(d.y, d.m, d.d), utc: Date.UTC(d.y, d.m - 1, d.d) }
+        : null;
+      cache.set(val, res);
+      return res;
     }
 
-    return null;
+    if (val instanceof Date) {
+      if (isNaN(val.getTime())) return null;
+      const rounded = new Date(Math.round(val.getTime() / 60000) * 60000);
+      const y = rounded.getFullYear();
+      const m = rounded.getMonth() + 1;
+      const d = rounded.getDate();
+      return { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+    }
+
+    const str = String(val).trim();
+    if (!str) return null;
+    const hit = cache.get(str);
+    if (hit !== undefined) return hit;
+
+    let res: { ymd: string; utc: number } | null = null;
+
+    // 1. ISO YYYY-MM-DD or YYYY/MM/DD (with optional time)
+    const isoMatch = str.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[T\s].*)?$/);
+    if (isoMatch) {
+      const y = Number(isoMatch[1]);
+      const m = Number(isoMatch[2]);
+      const d = Number(isoMatch[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+      }
+    }
+
+    // 2. DD-MMM-YYYY or DD/MMM/YYYY or DD MMM YYYY (e.g., 29-Nov-2026)
+    if (!res) {
+      const ddMmmYyyy = str.match(/^(\d{1,2})[-\/\s]([A-Za-z]{3,9})[-\/\s](\d{2,4})(?:\s.*)?$/);
+      if (ddMmmYyyy) {
+        const d = Number(ddMmmYyyy[1]);
+        const m = MONTH_MAP[ddMmmYyyy[2].toLowerCase()];
+        const rawY = Number(ddMmmYyyy[3]);
+        const y = ddMmmYyyy[3].length === 2 ? 2000 + rawY : rawY;
+        if (m && d >= 1 && d <= 31) {
+          res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+        }
+      }
+    }
+
+    // 3. Fallback native Date parser
+    if (!res) {
+      const parsed = new Date(str);
+      if (!isNaN(parsed.getTime())) {
+        const y = parsed.getFullYear();
+        const m = parsed.getMonth() + 1;
+        const d = parsed.getDate();
+        res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+      }
+    }
+
+    cache.set(str, res);
+    return res;
   };
 
   const readWorkbookSafely = (data: ArrayBuffer): XLSX.WorkBook => {
     try {
-      return XLSX.read(data, { type: 'array', cellDates: true, cellNF: false, cellStyles: false });
-    } catch (err) {
-      const binaryStr = new Uint8Array(data).reduce((acc, byte) => acc + String.fromCharCode(byte), '');
-      return XLSX.read(binaryStr, { type: 'binary', cellDates: true, cellNF: false, cellStyles: false });
+      return XLSX.read(data, { type: 'array', cellDates: false, cellNF: false, cellStyles: false });
+    } catch {
+      const bytes = new Uint8Array(data);
+      const chunks: string[] = [];
+      for (let i = 0; i < bytes.length; i += 8192) {
+        chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+      }
+      return XLSX.read(chunks.join(''), { type: 'binary', cellDates: false, cellNF: false, cellStyles: false });
     }
+  };
+
+  const extractStandardMsisdns = (worksheet: XLSX.WorkSheet): string[] => {
+    const aoa = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1, defval: '', blankrows: false });
+    if (aoa.length === 0) return [];
+    const header = aoa[0].map(h => String(h ?? '').trim().toUpperCase());
+    const matchedIdx = header.findIndex(u => u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') || u.includes('PHONE') || u.includes('MOBILE'));
+    const msisdnIdx = matchedIdx >= 0 ? matchedIdx : 0;
+    const firstCell = String(aoa[0]?.[msisdnIdx] ?? '').trim();
+    const looksLikeHeaderlessPhone = matchedIdx < 0 && /^\+?\d{7,15}$/.test(firstCell);
+    const startIdx = looksLikeHeaderlessPhone ? 0 : 1;
+
+    const result: string[] = [];
+    for (let i = startIdx; i < aoa.length; i++) {
+      const row = aoa[i];
+      if (!row) continue;
+      const val = row[msisdnIdx];
+      if (val !== undefined && val !== null) {
+        const str = String(val).trim();
+        if (str !== '') result.push(str);
+      }
+    }
+    return result;
+  };
+
+  const extractCohortSheetRows = (
+    worksheet: XLSX.WorkSheet,
+    sheetSource: 'Sheet1' | 'Sheet2',
+    dateCache: Map<string | number, { ymd: string; utc: number } | null>
+  ): CohortCallRow[] => {
+    const aoa = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1, defval: '', blankrows: false });
+    if (aoa.length <= 1) return [];
+
+    const header = aoa[0].map(h => String(h ?? '').trim().toUpperCase());
+    let dateIdx = header.findIndex(u => u === 'DATE' || u === 'DATETIME' || u.includes('DATE') || u.includes('TIME'));
+    if (dateIdx < 0) dateIdx = 0;
+
+    let msisdnIdx = header.findIndex(u => u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') || u.includes('PHONE') || u.includes('MOBILE'));
+    if (msisdnIdx < 0) msisdnIdx = 1;
+
+    let statusIdx = header.findIndex(u => u === 'STATUS' || u === 'TYPE' || u === 'RESULT' || u.includes('STATUS') || u.includes('DISPOSITION'));
+    if (statusIdx < 0) statusIdx = 2;
+
+    const rows: CohortCallRow[] = [];
+    const colCount = header.length;
+
+    for (let i = 1; i < aoa.length; i++) {
+      const row = aoa[i];
+      if (!row) continue;
+
+      const rawMsisdn = row[msisdnIdx];
+      if (rawMsisdn === undefined || rawMsisdn === null) continue;
+      const msisdn = String(rawMsisdn).trim();
+      if (!msisdn) continue;
+
+      const rawDate = row[dateIdx];
+      const parsedDate = parseExcelDateCached(rawDate, dateCache);
+      const statusStr = String(row[statusIdx] ?? '').trim();
+
+      let segHint: 'aqn' | 'rtn' | 'any' = 'any';
+      const statusLower = statusStr.toLowerCase();
+      if (statusLower.includes('retention') || statusLower.includes('rtn')) {
+        segHint = 'rtn';
+      } else if (statusLower.includes('acquisition') || statusLower.includes('aqn')) {
+        segHint = 'aqn';
+      } else if (colCount > 3) {
+        for (let c = 0; c < colCount; c++) {
+          if (c === dateIdx || c === msisdnIdx || c === statusIdx) continue;
+          const cellLower = String(row[c] ?? '').toLowerCase();
+          if (cellLower.includes('retention') || cellLower.includes('rtn')) {
+            segHint = 'rtn';
+            break;
+          }
+          if (cellLower.includes('acquisition') || cellLower.includes('aqn')) {
+            segHint = 'aqn';
+            break;
+          }
+        }
+      }
+
+      rows.push({
+        dayUTC: parsedDate ? parsedDate.utc : null,
+        dateStr: parsedDate ? parsedDate.ymd : String(rawDate ?? ''),
+        msisdn,
+        status: statusStr,
+        sheetSource,
+        segHint,
+      });
+    }
+
+    return rows;
   };
 
   const loadSampleData = async () => {
     setIsLoading(true);
     setLoadingProgress('Loading sample dataset...');
+    setNoticeMsg(null);
+    setErrorMsg(null);
     try {
-      await new Promise(r => setTimeout(r, 100));
+      await new Promise(r => setTimeout(r, 60));
       const sampleMap = new Map<string, StoredFile>();
-      
-      sampleMap.set('metabase_dnd_list.xlsx', {
+
+      sampleMap.set('metabase dnd list.xlsx', {
         fileName: 'metabase dnd list.xlsx',
         isCohort: false,
-        rows: [
-          { MSISDN: '8801711223344', Reason: 'Opt-out' },
-          { MSISDN: '8801811556677', Reason: 'DND' }
-        ]
+        msisdns: ['8801711223344', '8801811556677']
       });
 
-      sampleMap.set('kam_tagged_customer_list.xlsx', {
+      sampleMap.set('kam tagged customer list.xlsx', {
         fileName: 'kam tagged customer list.xlsx',
         isCohort: false,
-        rows: [
-          { MSISDN: '8801711223344', KAM: 'Tanvir' },
-          { MSISDN: '8801911998877', KAM: 'Rahim' }
-        ]
+        msisdns: ['8801711223344', '8801911998877']
       });
 
-      const now = new Date();
+      const d0 = todayYMD;
+      const d2 = shiftYMD(todayYMD, -2);
+      const d5 = shiftYMD(todayYMD, -5);
+      const d10 = shiftYMD(todayYMD, -10);
+
       sampleMap.set('call_details_for_ts_cohort.xlsx', {
         fileName: 'Call_Details_For_TS_Cohort.xlsx',
         isCohort: true,
-        rows: [
-          { Date: new Date(now.getTime() - 2 * 86400000), MSISDN: '8801711223344', Status: 'Answered' },
-          { Date: new Date(now.getTime() - 5 * 86400000), MSISDN: '8801811556677', Status: 'Answered' }
-        ],
-        sheet2Rows: [
-          { Date: new Date(now.getTime() - 1 * 86400000), MSISDN: '8801711223344', Status: 'Answered' },
-          { Date: new Date(now.getTime() - 3 * 86400000), MSISDN: '8801911998877', Status: 'Answered' }
+        cohortRows: [
+          { dayUTC: ymdToUTC(d0), dateStr: d0, msisdn: '8801711223344', status: 'aqn_dial', sheetSource: 'Sheet1', segHint: 'aqn' },
+          { dayUTC: ymdToUTC(d5), dateStr: d5, msisdn: '8801811556677', status: 'rtn_dial', sheetSource: 'Sheet1', segHint: 'rtn' },
+          { dayUTC: ymdToUTC(d10), dateStr: d10, msisdn: '8801611009988', status: 'aqn_dial', sheetSource: 'Sheet1', segHint: 'aqn' },
+          { dayUTC: ymdToUTC(d2), dateStr: d2, msisdn: '8801711223344', status: 'aqn_ans', sheetSource: 'Sheet2', segHint: 'aqn' },
+          { dayUTC: ymdToUTC(d5), dateStr: d5, msisdn: '8801911998877', status: 'rtn_ans', sheetSource: 'Sheet2', segHint: 'rtn' },
         ]
       });
 
       setCohortSegments([
-        { id: 'seg1', label: 'Acquisition Dial', sheet: 'Sheet1', days: 365 },
-        { id: 'seg2', label: 'Acquisition Ans', sheet: 'Sheet2', days: 365 },
-        { id: 'seg3', label: 'Retention Dial', sheet: 'Sheet1', days: 365 },
-        { id: 'seg4', label: 'Retention Ans', sheet: 'Sheet2', days: 365 },
+        { id: 'seg1', label: 'Acquisition Dial', sheet: 'Sheet1', days: 7 },
+        { id: 'seg2', label: 'Acquisition Ans', sheet: 'Sheet2', days: 7 },
+        { id: 'seg3', label: 'Retention Dial', sheet: 'Sheet1', days: 7 },
+        { id: 'seg4', label: 'Retention Ans', sheet: 'Sheet2', days: 7 },
       ]);
 
       setUploadedFilesMap(sampleMap);
+      setSegmentFilter('ALL');
       setActivePreviewTab('cohort');
+      setCurrentPage(1);
     } catch (err: any) {
       setErrorMsg('Failed to load sample data: ' + err.message);
     } finally {
@@ -242,6 +464,8 @@ export default function App() {
 
   const clearAllFiles = () => {
     setUploadedFilesMap(new Map());
+    setNoticeMsg(null);
+    setErrorMsg(null);
   };
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -250,15 +474,17 @@ export default function App() {
 
     setIsLoading(true);
     setErrorMsg(null);
+    setNoticeMsg(null);
 
     try {
       const newMap = new Map(uploadedFilesMap);
       let hasCohortFile = false;
+      const dateCache = new Map<string | number, { ymd: string; utc: number } | null>();
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         setLoadingProgress(`Reading file ${i + 1} of ${files.length}: ${file.name}...`);
-        await new Promise(r => setTimeout(r, 20));
+        await new Promise(r => setTimeout(r, 10));
 
         const lowerName = file.name.toLowerCase();
         const data = await file.arrayBuffer();
@@ -270,37 +496,34 @@ export default function App() {
           await new Promise(r => setTimeout(r, 10));
 
           const sheetNames = workbook.SheetNames;
-          const s1Name = sheetNames[0];
-          const s2Name = sheetNames.length > 1 ? sheetNames[1] : s1Name;
+          const s1Name = sheetNames.find(n => n.toLowerCase() === 'sheet1') || sheetNames[0];
+          const s2Name = sheetNames.find(n => n.toLowerCase() === 'sheet2') || (sheetNames.length > 1 ? sheetNames[1] : undefined);
 
-          const sheet1Rows = s1Name ? XLSX.utils.sheet_to_json<Record<string, any>>(workbook.Sheets[s1Name], { defval: '' }) : [];
-          const sheet2Rows = s2Name && s2Name !== s1Name ? XLSX.utils.sheet_to_json<Record<string, any>>(workbook.Sheets[s2Name], { defval: '' }) : [];
+          const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache) : [];
+          const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache) : [];
 
           newMap.set(lowerName, {
             fileName: file.name,
             isCohort: true,
-            rows: sheet1Rows,
-            sheet2Rows
+            cohortRows: [...s1Rows, ...s2Rows]
           });
         } else {
           const firstSheetName = workbook.SheetNames[0];
           const worksheet = workbook.Sheets[firstSheetName];
-          const jsonRows = XLSX.utils.sheet_to_json<Record<string, any>>(worksheet, { defval: '' });
+          const msisdns = worksheet ? extractStandardMsisdns(worksheet) : [];
 
           newMap.set(lowerName, {
             fileName: file.name,
             isCohort: false,
-            rows: jsonRows
+            msisdns
           });
         }
       }
 
-      setLoadingProgress('Optimizing records...');
-      await new Promise(r => setTimeout(r, 20));
-
       setUploadedFilesMap(newMap);
       if (hasCohortFile) {
         setActivePreviewTab('cohort');
+        setCurrentPage(1);
       }
     } catch (err: any) {
       console.error(err);
@@ -317,29 +540,17 @@ export default function App() {
     const allRecords: ProcessedRecord[] = [];
 
     uploadedFilesMap.forEach((stored) => {
-      if (!stored.isCohort) {
+      if (!stored.isCohort && stored.msisdns) {
         const { status, priority } = getStatusAndPriority(stored.fileName);
-        const rows = stored.rows;
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          const keys = Object.keys(row);
-          const msisdnKey = keys.find(k => {
-            const upper = k.trim().toUpperCase();
-            return upper === 'MSISDN' || upper === 'MSSISDN' || upper.includes('MSISDN');
-          }) || keys[0];
-
-          if (msisdnKey && row[msisdnKey] !== undefined && row[msisdnKey] !== null) {
-            const val = String(row[msisdnKey]).trim();
-            if (val !== '') {
-              raw++;
-              allRecords.push({
-                msisdn: val,
-                status,
-                priority,
-                fileName: stored.fileName
-              });
-            }
-          }
+        const list = stored.msisdns;
+        for (let i = 0; i < list.length; i++) {
+          raw++;
+          allRecords.push({
+            msisdn: list[i],
+            status,
+            priority,
+            fileName: stored.fileName
+          });
         }
       }
     });
@@ -359,7 +570,6 @@ export default function App() {
     }
 
     const uniqueRecords = Array.from(msisdnMap.values());
-    uniqueRecords.sort((a, b) => a.priority - b.priority);
 
     return {
       rawRowsCount: raw,
@@ -368,151 +578,60 @@ export default function App() {
     };
   }, [uploadedFilesMap, mappingRules]);
 
-  const { cohortFileName, cohortRows, maxCohortDateSheet1, maxCohortDateSheet2 } = useMemo(() => {
+  const { cohortFileName, cohortRows } = useMemo(() => {
     let foundName = '';
-    let s1Rows: Record<string, any>[] = [];
-    let s2Rows: Record<string, any>[] = [];
-    let maxD1: Date | null = null;
-    let maxD2: Date | null = null;
+    let rows: CohortCallRow[] = [];
 
     uploadedFilesMap.forEach((stored) => {
       if (stored.isCohort) {
         foundName = stored.fileName;
-        s1Rows = stored.rows;
-        s2Rows = stored.sheet2Rows || [];
+        rows = stored.cohortRows || [];
       }
     });
 
-    const parsedRows: CohortCallRow[] = [];
-
-    const parseRowFields = (row: Record<string, any>) => {
-      const keys = Object.keys(row);
-      const dateKey = keys.find(k => {
-        const u = k.trim().toUpperCase();
-        return u === 'DATE' || u === 'DATETIME' || u.includes('DATE') || u.includes('TIME');
-      }) || keys[0];
-
-      const msisdnKey = keys.find(k => {
-        const u = k.trim().toUpperCase();
-        return u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') || u.includes('PHONE') || u.includes('MOBILE');
-      }) || keys[1];
-
-      const statusKey = keys.find(k => {
-        const u = k.trim().toUpperCase();
-        return u === 'STATUS' || u === 'TYPE' || u === 'RESULT' || u.includes('STATUS') || u.includes('DISPOSITION');
-      }) || keys[2];
-
-      const dateVal = row[dateKey!];
-      const msisdnVal = row[msisdnKey!];
-      const statusVal = row[statusKey!];
-
-      return { dateVal, msisdnVal, statusVal };
-    };
-
-    for (let i = 0; i < s1Rows.length; i++) {
-      const r = s1Rows[i];
-      const { dateVal, msisdnVal, statusVal } = parseRowFields(r);
-      const parsedDate = parseExcelDate(dateVal);
-      if (parsedDate) {
-        if (!maxD1 || parsedDate > maxD1) maxD1 = parsedDate;
-      }
-
-      if (msisdnVal !== undefined && msisdnVal !== null && String(msisdnVal).trim() !== '') {
-        parsedRows.push({
-          date: parsedDate,
-          dateStr: parsedDate ? parsedDate.toISOString().split('T')[0] : String(dateVal || ''),
-          msisdn: String(msisdnVal).trim(),
-          status: String(statusVal || '').trim(),
-          sheetSource: 'Sheet1',
-          matchedSegment: '',
-          rawRow: r
-        });
-      }
-    }
-
-    for (let i = 0; i < s2Rows.length; i++) {
-      const r = s2Rows[i];
-      const { dateVal, msisdnVal, statusVal } = parseRowFields(r);
-      const parsedDate = parseExcelDate(dateVal);
-      if (parsedDate) {
-        if (!maxD2 || parsedDate > maxD2) maxD2 = parsedDate;
-      }
-
-      if (msisdnVal !== undefined && msisdnVal !== null && String(msisdnVal).trim() !== '') {
-        parsedRows.push({
-          date: parsedDate,
-          dateStr: parsedDate ? parsedDate.toISOString().split('T')[0] : String(dateVal || ''),
-          msisdn: String(msisdnVal).trim(),
-          status: String(statusVal || '').trim(),
-          sheetSource: 'Sheet2',
-          matchedSegment: '',
-          rawRow: r
-        });
-      }
-    }
-
-    return {
-      cohortFileName: foundName,
-      cohortRows: parsedRows,
-      maxCohortDateSheet1: maxD1,
-      maxCohortDateSheet2: maxD2
-    };
+    return { cohortFileName: foundName, cohortRows: rows };
   }, [uploadedFilesMap]);
 
-  // Filtered Cohort Call Details based on the 4 exact segments with UTC midnight normalized date filtering
-  const filteredCohortRows = useMemo(() => {
-    if (cohortRows.length === 0) return [];
+  // Fixed Today-based date range filtering per segment (completely independent of DB dates or submissions)
+  const { filteredCohortRows, segmentMatchedCounts } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const seg of cohortSegments) counts[seg.id] = 0;
 
-    const now = new Date();
-    const refDateS1 = (!useTodayForCohort && maxCohortDateSheet1) ? new Date(maxCohortDateSheet1) : now;
-    const refDateS2 = (!useTodayForCohort && maxCohortDateSheet2) ? new Date(maxCohortDateSheet2) : now;
+    if (cohortRows.length === 0) {
+      return { filteredCohortRows: [] as FilteredCohortRow[], segmentMatchedCounts: counts };
+    }
 
-    const refUTCS1 = Date.UTC(refDateS1.getFullYear(), refDateS1.getMonth(), refDateS1.getDate());
-    const refUTCS2 = Date.UTC(refDateS2.getFullYear(), refDateS2.getMonth(), refDateS2.getDate());
+    const endUTC = ymdToUTC(todayYMD);
+    const segRanges = cohortSegments.map(seg => ({
+      ...seg,
+      startUTC: endUTC - Math.max(0, seg.days) * MS_PER_DAY,
+      endUTC,
+      isAqn: seg.label.includes('Acquisition'),
+      isRtn: seg.label.includes('Retention'),
+    }));
 
-    const result: (CohortCallRow & { matchedSegment: string })[] = [];
-    const segs = cohortSegments;
+    const result: FilteredCohortRow[] = [];
 
     for (let i = 0; i < cohortRows.length; i++) {
       const row = cohortRows[i];
-      const isSheet1 = row.sheetSource === 'Sheet1';
-      const refUTC = isSheet1 ? refUTCS1 : refUTCS2;
-      
-      let diffDays = 0;
-      if (row.date) {
-        const rowUTC = Date.UTC(row.date.getFullYear(), row.date.getMonth(), row.date.getDate());
-        const diffMs = refUTC - rowUTC;
-        diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-      }
+      if (row.dayUTC === null) continue;
 
-      const rowText = Object.values(row.rawRow).join(' ').toLowerCase();
-      const isRetention = rowText.includes('retention') || rowText.includes('rtn');
-      const isAcquisition = rowText.includes('acquisition') || rowText.includes('aqn');
+      for (let j = 0; j < segRanges.length; j++) {
+        const seg = segRanges[j];
+        if (row.sheetSource !== seg.sheet) continue;
 
-      for (let j = 0; j < segs.length; j++) {
-        const seg = segs[j];
-        if (row.sheetSource === seg.sheet) {
-          // diffDays >= 0 (not in future) and diffDays <= seg.days (inclusive of X days prior up to refDate)
-          const satisfiesDays = !row.date || seg.days <= 0 || (diffDays >= 0 && diffDays <= seg.days);
-          if (satisfiesDays) {
-            if (seg.label.includes('Acquisition')) {
-              if (!isRetention || isAcquisition || (!isRetention && !isAcquisition)) {
-                result.push({ ...row, matchedSegment: seg.label });
-              }
-            } else if (seg.label.includes('Retention')) {
-              if (!isAcquisition || isRetention || (!isRetention && !isAcquisition)) {
-                result.push({ ...row, matchedSegment: seg.label });
-              }
-            } else {
-              result.push({ ...row, matchedSegment: seg.label });
-            }
-          }
+        if (row.dayUTC >= seg.startUTC && row.dayUTC <= seg.endUTC) {
+          if (seg.isAqn && row.segHint === 'rtn') continue;
+          if (seg.isRtn && row.segHint === 'aqn') continue;
+
+          counts[seg.id] = (counts[seg.id] || 0) + 1;
+          result.push({ ...row, matchedSegment: seg.label });
         }
       }
     }
 
-    return result;
-  }, [cohortRows, cohortSegments, maxCohortDateSheet1, maxCohortDateSheet2, useTodayForCohort]);
+    return { filteredCohortRows: result, segmentMatchedCounts: counts };
+  }, [cohortRows, cohortSegments, todayYMD]);
 
   const statusBreakdown = useMemo(() => {
     const counts: Record<string, { count: number; priority: number }> = {};
@@ -529,26 +648,44 @@ export default function App() {
       .map(([status, data]) => ({ status, count: data.count, priority: data.priority }));
   }, [deduplicatedRecords]);
 
+  // Exact filtered datasets shared by BOTH preview table and Export to XLSX
+  const visibleMainRows = useMemo(() => {
+    let result = deduplicatedRecords;
+    if (statusFilter !== 'ALL') {
+      result = result.filter(r => r.status === statusFilter);
+    }
+    if (searchTerm.trim()) {
+      const term = searchTerm.toLowerCase();
+      result = result.filter(r => r.msisdn.toLowerCase().includes(term) || r.status.toLowerCase().includes(term));
+    }
+    return result;
+  }, [deduplicatedRecords, statusFilter, searchTerm]);
+
+  const visibleCohortRows = useMemo(() => {
+    let result = filteredCohortRows;
+    if (segmentFilter !== 'ALL') {
+      result = result.filter(r => r.matchedSegment === segmentFilter);
+    }
+    if (searchTerm.trim()) {
+      const term = searchTerm.toLowerCase();
+      result = result.filter(r =>
+        r.msisdn.toLowerCase().includes(term) ||
+        r.status.toLowerCase().includes(term) ||
+        r.matchedSegment.toLowerCase().includes(term) ||
+        r.sheetSource.toLowerCase().includes(term) ||
+        r.dateStr.toLowerCase().includes(term)
+      );
+    }
+    return result;
+  }, [filteredCohortRows, segmentFilter, searchTerm]);
+
   const currentPreviewData = useMemo(() => {
     if (activePreviewTab === 'main') {
-      let result = deduplicatedRecords;
-      if (statusFilter !== 'ALL') {
-        result = result.filter(r => r.status === statusFilter);
-      }
-      if (searchTerm.trim()) {
-        const term = searchTerm.toLowerCase();
-        result = result.filter(r => r.msisdn.toLowerCase().includes(term));
-      }
-      return result.map((r, idx) => ({ id: idx + 1, col1: r.msisdn, col2: r.status, col3: `Priority ${r.priority}`, col4: '', col5: '' }));
+      return visibleMainRows.map((r, idx) => ({ id: idx + 1, col1: r.msisdn, col2: r.status, col3: `Priority ${r.priority}`, col4: '', col5: '' }));
     } else {
-      let result = filteredCohortRows;
-      if (searchTerm.trim()) {
-        const term = searchTerm.toLowerCase();
-        result = result.filter(r => r.msisdn.toLowerCase().includes(term) || r.matchedSegment.toLowerCase().includes(term) || r.sheetSource.toLowerCase().includes(term));
-      }
-      return result.map((r, idx) => ({ id: idx + 1, col1: r.dateStr, col2: r.msisdn, col3: r.status, col4: r.matchedSegment, col5: r.sheetSource }));
+      return visibleCohortRows.map((r, idx) => ({ id: idx + 1, col1: r.dateStr, col2: r.msisdn, col3: r.status, col4: r.matchedSegment, col5: r.sheetSource }));
     }
-  }, [activePreviewTab, deduplicatedRecords, filteredCohortRows, statusFilter, searchTerm]);
+  }, [activePreviewTab, visibleMainRows, visibleCohortRows]);
 
   const totalPages = Math.ceil(currentPreviewData.length / rowsPerPage) || 1;
   const paginatedPreviewData = useMemo(() => {
@@ -556,38 +693,105 @@ export default function App() {
     return currentPreviewData.slice(start, start + rowsPerPage);
   }, [currentPreviewData, currentPage, rowsPerPage]);
 
+  const isTodayAlreadySubmitted = useMemo(
+    () => daySubmissions.some(sub => sub.submissionDate === todayYMD),
+    [daySubmissions, todayYMD]
+  );
+
+  const handleGlobalDaySubmit = () => {
+    if (daySubmissions.some(sub => sub.submissionDate === todayYMD)) {
+      setNoticeMsg({
+        type: 'warning',
+        text: `Submission for ${todayYMD} is already recorded. Duplicate submissions are prevented.`
+      });
+      return;
+    }
+
+    const snapshot: SubmittedSegmentSnapshot[] = cohortSegments.map(seg => ({
+      id: seg.id,
+      label: seg.label,
+      sheet: seg.sheet,
+      days: seg.days,
+      startDate: shiftYMD(todayYMD, -Math.max(0, seg.days)),
+      endDate: todayYMD,
+      matchedCount: segmentMatchedCounts[seg.id] || 0,
+    }));
+
+    const newSubmission: GlobalDaySubmission = {
+      id: `${todayYMD}_${Date.now()}`,
+      submissionDate: todayYMD,
+      submittedAt: new Date().toLocaleTimeString(),
+      segments: snapshot,
+    };
+
+    setDaySubmissions(prev => [newSubmission, ...prev]);
+    setNoticeMsg({
+      type: 'success',
+      text: `All ${snapshot.length} segments submitted and saved for ${todayYMD}.`
+    });
+  };
+
+  const removeDaySubmission = (id: string) => {
+    setDaySubmissions(prev => prev.filter(s => s.id !== id));
+    setNoticeMsg(null);
+  };
+
   const downloadFinalExcel = () => {
+    setNoticeMsg(null);
+    setErrorMsg(null);
+
+    if (activePreviewTab === 'main') {
+      if (visibleMainRows.length === 0) {
+        setNoticeMsg({
+          type: 'warning',
+          text: 'No matching records in Master Priority List for the active filters. Nothing exported.'
+        });
+        return;
+      }
+    } else {
+      if (visibleCohortRows.length === 0) {
+        setNoticeMsg({
+          type: 'warning',
+          text: 'No matching records in Filtered Call Details for the active date range and segment filters. Nothing exported.'
+        });
+        return;
+      }
+    }
+
     setIsLoading(true);
-    setLoadingProgress('Generating Final Excel workbook...');
+    setLoadingProgress('Generating compact filtered Excel file...');
     setTimeout(() => {
       try {
+        const aoa: any[][] = [];
+        let sheetName = 'Filtered_Output';
+
+        if (activePreviewTab === 'main') {
+          aoa.push(['MSISDN', 'Status', 'Priority']);
+          for (let i = 0; i < visibleMainRows.length; i++) {
+            const r = visibleMainRows[i];
+            aoa.push([r.msisdn, r.status, r.priority]);
+          }
+          sheetName = 'Master_Priority_List';
+        } else {
+          aoa.push(['Date', 'MSISDN', 'Status', 'Segment', 'Sheet']);
+          for (let i = 0; i < visibleCohortRows.length; i++) {
+            const r = visibleCohortRows[i];
+            aoa.push([r.dateStr, r.msisdn, r.status, r.matchedSegment, r.sheetSource]);
+          }
+          sheetName = 'Filtered_Call_Details';
+        }
+
         const wb = XLSX.utils.book_new();
-
-        const masterDeduplicatedData = deduplicatedRecords.map(r => ({
-          MSISDN: r.msisdn,
-          Status: r.status
-        }));
-        const ws1 = XLSX.utils.json_to_sheet(masterDeduplicatedData);
-        XLSX.utils.book_append_sheet(wb, ws1, "Master_Priority_List");
-
-        const filteredCallDetailsData = filteredCohortRows.map(r => ({
-          Date: r.dateStr,
-          MSISDN: r.msisdn,
-          Status: r.status,
-          Segment: r.matchedSegment,
-          Sheet: r.sheetSource
-        }));
-        const ws2 = XLSX.utils.json_to_sheet(filteredCallDetailsData);
-        XLSX.utils.book_append_sheet(wb, ws2, "Filtered_Call_Details");
-
-        XLSX.writeFile(wb, "Final_Processed_Output.xlsx");
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        XLSX.utils.book_append_sheet(wb, ws, sheetName);
+        XLSX.writeFile(wb, `${sheetName}_${todayYMD}.xlsx`, { compression: true, bookType: 'xlsx' });
       } catch (err: any) {
         setErrorMsg('Export failed: ' + err.message);
       } finally {
         setIsLoading(false);
         setLoadingProgress('');
       }
-    }, 50);
+    }, 30);
   };
 
   const downloadMasterCSV = () => {
@@ -656,7 +860,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center space-x-3 relative">
             <button
               onClick={loadSampleData}
               disabled={isLoading}
@@ -673,8 +877,34 @@ export default function App() {
               className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition shadow-sm flex items-center gap-2 disabled:opacity-50"
             >
               <Download className="w-4 h-4" />
-              <span>Export to XLSX</span>
+              <span>Export to XLSX ({currentPreviewData.length.toLocaleString()})</span>
             </button>
+
+            {/* Three-dot Menu Button */}
+            <div className="relative">
+              <button
+                onClick={() => setShowMenuDropdown(!showMenuDropdown)}
+                className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
+                title="Options"
+                aria-label="Mapping options"
+              >
+                <MoreVertical className="w-5 h-5" />
+              </button>
+              {showMenuDropdown && (
+                <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-lg border border-slate-200 py-1.5 z-40">
+                  <button
+                    onClick={() => {
+                      setShowMenuDropdown(false);
+                      setShowMappingModal(true);
+                    }}
+                    className="w-full px-4 py-2 text-left text-sm text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2 font-medium"
+                  >
+                    <Settings className="w-4 h-4" />
+                    <span>Mapping Settings</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -689,6 +919,27 @@ export default function App() {
 
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full space-y-8">
+        {noticeMsg && (
+          <div className={`p-4 rounded-xl border text-sm flex items-center justify-between gap-3 ${
+            noticeMsg.type === 'warning'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : noticeMsg.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+          }`}>
+            <div className="flex items-center gap-3">
+              <AlertCircle className="w-5 h-5 flex-shrink-0" />
+              <span className="font-medium">{noticeMsg.text}</span>
+            </div>
+            <button
+              onClick={() => setNoticeMsg(null)}
+              className="p-1 hover:bg-black/5 rounded-lg transition"
+              aria-label="Dismiss message"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         
         {/* Upload Box & Loaded Files Chips */}
         <div className="bg-white rounded-2xl shadow-xs border border-slate-200/80 p-8 space-y-6">
@@ -766,7 +1017,7 @@ export default function App() {
           )}
         </div>
 
-        {/* TS Cohort Call Filter Panel: Exactly 4 Options */}
+        {/* TS Cohort Call Filter Panel: Fixed Today Reference + 1 Global Day Submitted Button */}
         {cohortRows.length > 0 && (
           <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-2xl p-6 shadow-xl space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
@@ -775,63 +1026,132 @@ export default function App() {
                   <Sparkles className="w-5 h-5 text-indigo-400" />
                   <span>TS Cohort Call Filter Panel</span>
                 </h3>
-                <p className="text-xs text-slate-300">File: <span className="font-mono text-indigo-300">{cohortFileName}</span> ({cohortRows.length} total rows parsed)</p>
+                <p className="text-xs text-slate-300">
+                  File: <span className="font-mono text-indigo-300">{cohortFileName}</span> ({cohortRows.length.toLocaleString()} total rows parsed)
+                </p>
               </div>
 
-              <div className="flex items-center gap-3 text-xs">
-                <span className="text-slate-300">Reference Date Basis:</span>
+              <div className="flex items-center gap-2 text-xs bg-white/10 px-3.5 py-2 rounded-xl border border-white/10">
+                <Calendar className="w-4 h-4 text-indigo-300" />
+                <span className="text-slate-300">Fixed Reference Date (Today):</span>
+                <span className="font-mono font-bold text-white">{todayYMD}</span>
+              </div>
+            </div>
+
+            {/* 4 Segment Inputs (No per-segment submit buttons) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {cohortSegments.map((seg, idx) => {
+                const startDateStr = shiftYMD(todayYMD, -Math.max(0, seg.days));
+                const endDateStr = todayYMD;
+
+                return (
+                  <div key={seg.id} className="bg-white/10 backdrop-blur-xs p-4 rounded-xl border border-white/10 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold uppercase text-indigo-300">{seg.label} ({seg.sheet})</span>
+                      <span className="text-[11px] font-mono text-emerald-300 font-semibold">
+                        {(segmentMatchedCounts[seg.id] || 0).toLocaleString()} rows
+                      </span>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-300 mb-1">Previous X Days:</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={seg.days}
+                        onChange={(e) => {
+                          const updated = [...cohortSegments];
+                          updated[idx] = { ...updated[idx], days: Math.max(0, Number(e.target.value)) };
+                          setCohortSegments(updated);
+                        }}
+                        className="w-full px-3 py-1.5 bg-black/30 border border-white/25 rounded-lg text-sm font-bold text-white focus:outline-none focus:ring-2 focus:ring-indigo-400 mb-2"
+                      />
+                      <p className="text-[10px] text-indigo-200 font-mono leading-relaxed">
+                        Start: {startDateStr}<br />
+                        End: {endDateStr}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* ONE Global Day Submitted Button + View Tab Action */}
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/10">
+              <span className="text-xs text-indigo-200 font-medium">
+                Filtered Matching Call Rows: <strong className="text-white text-sm">{filteredCohortRows.length.toLocaleString()}</strong>
+              </span>
+
+              <div className="flex flex-wrap items-center gap-3">
                 <button
-                  onClick={() => setUseTodayForCohort(!useTodayForCohort)}
-                  className={`px-3 py-1.5 rounded-xl font-semibold transition ${
-                    useTodayForCohort ? 'bg-indigo-600 text-white' : 'bg-white/10 text-slate-300 hover:bg-white/20'
+                  type="button"
+                  onClick={handleGlobalDaySubmit}
+                  disabled={isTodayAlreadySubmitted}
+                  className={`px-5 py-2.5 rounded-xl text-xs font-bold transition flex items-center gap-2 shadow-sm ${
+                    isTodayAlreadySubmitted
+                      ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-400/30 cursor-not-allowed'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
                   }`}
                 >
-                  {useTodayForCohort ? 'Calculated from Today' : 'Calculated from Max Date in Sheet'}
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{isTodayAlreadySubmitted ? `Day Submitted (${todayYMD}) ✓` : 'Day Submitted'}</span>
+                </button>
+
+                <button
+                  onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
+                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition shadow-sm"
+                >
+                  View Filtered Call Details Tab ➔
                 </button>
               </div>
             </div>
 
-            {/* Exactly 4 Options: Acquisition Dial, Acquisition Ans, Retention Dial, Retention Ans */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {cohortSegments.map((seg, idx) => (
-                <div key={seg.id} className="bg-white/10 backdrop-blur-xs p-4 rounded-xl border border-white/10 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold uppercase text-indigo-300">{seg.label} ({seg.sheet})</span>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-300 mb-1">Previous X Days:</label>
-                    <input
-                      type="number"
-                      min={0}
-                      value={seg.days}
-                      onChange={(e) => {
-                        const updated = [...cohortSegments];
-                        updated[idx].days = Math.max(0, Number(e.target.value));
-                        setCohortSegments(updated);
-                      }}
-                      className="w-full px-3 py-1.5 bg-black/30 border border-white/25 rounded-lg text-sm font-bold text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                    />
-                  </div>
+            {/* Submitted Previous Day Dates Display (independent of date filter) */}
+            {daySubmissions.length > 0 && (
+              <div className="bg-black/25 rounded-xl p-4 border border-white/10 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                    Submitted Previous Day History ({daySubmissions.length})
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    Submission log only (does not alter fixed Today − X Days filter range)
+                  </span>
                 </div>
-              ))}
-            </div>
-
-            <div className="flex items-center justify-between pt-2">
-              <span className="text-xs text-indigo-200 font-medium">
-                Filtered Matching Call Rows: <strong className="text-white text-sm">{filteredCohortRows.length}</strong>
-              </span>
-              <button
-                onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
-                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition shadow-sm"
-              >
-                View Filtered Call Details Tab ➔
-              </button>
-            </div>
+                <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+                  {daySubmissions.map(sub => (
+                    <div key={sub.id} className="bg-white/5 border border-white/10 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 rounded font-mono font-bold text-[11px]">
+                            {sub.submissionDate}
+                          </span>
+                          <span className="text-[10px] text-slate-400">Submitted at {sub.submittedAt}</span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 text-[10px] font-mono text-indigo-200">
+                          {sub.segments.map(seg => (
+                            <span key={seg.id} className="bg-black/30 px-2 py-0.5 rounded">
+                              {seg.label}: {seg.days}d ({seg.startDate} → {seg.endDate}) [{seg.matchedCount.toLocaleString()}]
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeDaySubmission(sub.id)}
+                        className="text-rose-400 hover:text-rose-300 p-1 rounded hover:bg-white/10 transition"
+                        title="Remove submission record"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Dashboard Summary Cards */}
-        {deduplicatedRecords.length > 0 && (
+        {/* Dashboard Summary Cards & Preview (shown whenever either standard lists OR cohort data is loaded) */}
+        {(deduplicatedRecords.length > 0 || cohortRows.length > 0) && (
           <div className="space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
               <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
@@ -866,18 +1186,20 @@ export default function App() {
             </div>
 
             {/* Status Breakdown Pills */}
-            <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-wrap items-center gap-3">
-              <span className="text-xs font-bold uppercase text-slate-400 pl-2">Priority Status Breakdown:</span>
-              {statusBreakdown.map(item => (
-                <div key={item.status} className="px-3.5 py-1.5 bg-slate-100 rounded-xl text-xs font-medium text-slate-700 flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center font-bold text-[10px]">
-                    {item.priority}
-                  </span>
-                  <span className="font-bold text-slate-900">{item.status}</span>
-                  <span className="px-2 py-0.5 bg-white rounded-md border border-slate-200 font-bold text-indigo-600">{item.count}</span>
-                </div>
-              ))}
-            </div>
+            {statusBreakdown.length > 0 && (
+              <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-wrap items-center gap-3">
+                <span className="text-xs font-bold uppercase text-slate-400 pl-2">Priority Status Breakdown:</span>
+                {statusBreakdown.map(item => (
+                  <div key={item.status} className="px-3.5 py-1.5 bg-slate-100 rounded-xl text-xs font-medium text-slate-700 flex items-center gap-2">
+                    <span className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center font-bold text-[10px]">
+                      {item.priority}
+                    </span>
+                    <span className="font-bold text-slate-900">{item.status}</span>
+                    <span className="px-2 py-0.5 bg-white rounded-md border border-slate-200 font-bold text-indigo-600">{item.count.toLocaleString()}</span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* Preview Tabs & Export Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-2xl shadow-xs border border-slate-200">
@@ -891,7 +1213,7 @@ export default function App() {
                   }`}
                 >
                   <Layers className="w-4 h-4" />
-                  <span>Master Priority List ({deduplicatedRecords.length})</span>
+                  <span>Master Priority List ({deduplicatedRecords.length.toLocaleString()})</span>
                 </button>
 
                 {cohortRows.length > 0 && (
@@ -904,26 +1226,28 @@ export default function App() {
                     }`}
                   >
                     <FileSpreadsheet className="w-4 h-4" />
-                    <span>Filtered Call Details ({filteredCohortRows.length})</span>
+                    <span>Filtered Call Details ({filteredCohortRows.length.toLocaleString()})</span>
                   </button>
                 )}
               </div>
 
               <div className="flex items-center gap-3">
-                <button
-                  onClick={downloadMasterCSV}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-medium transition shadow-sm flex items-center gap-2"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download Master CSV</span>
-                </button>
+                {deduplicatedRecords.length > 0 && (
+                  <button
+                    onClick={downloadMasterCSV}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-medium transition shadow-sm flex items-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Download Master CSV</span>
+                  </button>
+                )}
 
                 <button
                   onClick={downloadFinalExcel}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-medium transition shadow-sm flex items-center gap-2"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Export to XLSX</span>
+                  <span>Export to XLSX ({currentPreviewData.length.toLocaleString()})</span>
                 </button>
               </div>
             </div>
@@ -934,14 +1258,14 @@ export default function App() {
                 <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                 <input
                   type="text"
-                  placeholder={activePreviewTab === 'main' ? "Search MSISDN..." : "Search MSISDN, Status, or Sheet..."}
+                  placeholder={activePreviewTab === 'main' ? "Search MSISDN or Status..." : "Search Date, MSISDN, Status, Segment, or Sheet..."}
                   value={searchTerm}
                   onChange={(e) => { setSearchTerm(e.target.value); setCurrentPage(1); }}
                   className="w-full pl-10 pr-4 py-2 border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-slate-50/50"
                 />
               </div>
 
-              {activePreviewTab === 'main' && (
+              {activePreviewTab === 'main' ? (
                 <div className="flex items-center gap-3">
                   <span className="text-xs text-slate-500">Filter Status:</span>
                   <select
@@ -952,6 +1276,20 @@ export default function App() {
                     <option value="ALL">All Statuses</option>
                     {statusBreakdown.map(s => (
                       <option key={s.status} value={s.status}>{s.status}</option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-slate-500">Filter Segment:</span>
+                  <select
+                    value={segmentFilter}
+                    onChange={(e) => { setSegmentFilter(e.target.value); setCurrentPage(1); }}
+                    className="px-3 py-2 border border-slate-300 rounded-xl text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="ALL">All Segments</option>
+                    {cohortSegments.map(seg => (
+                      <option key={seg.id} value={seg.label}>{seg.label} ({seg.sheet})</option>
                     ))}
                   </select>
                 </div>
