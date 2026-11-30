@@ -459,7 +459,7 @@ export default function App() {
     };
   }, [uploadedFilesMap]);
 
-  // Filtered Cohort Call Details based on the 4 exact segments with robust matching
+  // Filtered Cohort Call Details based on the 4 exact segments with UTC midnight normalized date filtering
   const filteredCohortRows = useMemo(() => {
     if (cohortRows.length === 0) return [];
 
@@ -467,62 +467,47 @@ export default function App() {
     const refDateS1 = (!useTodayForCohort && maxCohortDateSheet1) ? new Date(maxCohortDateSheet1) : now;
     const refDateS2 = (!useTodayForCohort && maxCohortDateSheet2) ? new Date(maxCohortDateSheet2) : now;
 
+    const refUTCS1 = Date.UTC(refDateS1.getFullYear(), refDateS1.getMonth(), refDateS1.getDate());
+    const refUTCS2 = Date.UTC(refDateS2.getFullYear(), refDateS2.getMonth(), refDateS2.getDate());
+
     const result: (CohortCallRow & { matchedSegment: string })[] = [];
+    const segs = cohortSegments;
 
     for (let i = 0; i < cohortRows.length; i++) {
       const row = cohortRows[i];
-      const refDate = row.sheetSource === 'Sheet1' ? refDateS1 : refDateS2;
+      const isSheet1 = row.sheetSource === 'Sheet1';
+      const refUTC = isSheet1 ? refUTCS1 : refUTCS2;
       
       let diffDays = 0;
       if (row.date) {
-        const diffTime = refDate.getTime() - row.date.getTime();
-        diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+        const rowUTC = Date.UTC(row.date.getFullYear(), row.date.getMonth(), row.date.getDate());
+        const diffMs = refUTC - rowUTC;
+        diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
       }
 
-      let matched = '';
       const rowText = Object.values(row.rawRow).join(' ').toLowerCase();
+      const isRetention = rowText.includes('retention') || rowText.includes('rtn');
+      const isAcquisition = rowText.includes('acquisition') || rowText.includes('aqn');
 
-      for (const seg of cohortSegments) {
+      for (let j = 0; j < segs.length; j++) {
+        const seg = segs[j];
         if (row.sheetSource === seg.sheet) {
+          // diffDays >= 0 (not in future) and diffDays <= seg.days (inclusive of X days prior up to refDate)
           const satisfiesDays = !row.date || seg.days <= 0 || (diffDays >= 0 && diffDays <= seg.days);
           if (satisfiesDays) {
             if (seg.label.includes('Acquisition')) {
-              if (rowText.includes('retention') || rowText.includes('rtn')) continue;
-              matched = seg.label;
-              break;
+              if (!isRetention || isAcquisition || (!isRetention && !isAcquisition)) {
+                result.push({ ...row, matchedSegment: seg.label });
+              }
             } else if (seg.label.includes('Retention')) {
-              if (rowText.includes('acquisition') || rowText.includes('aqn')) continue;
-              matched = seg.label;
-              break;
+              if (!isAcquisition || isRetention || (!isRetention && !isAcquisition)) {
+                result.push({ ...row, matchedSegment: seg.label });
+              }
             } else {
-              matched = seg.label;
-              break;
+              result.push({ ...row, matchedSegment: seg.label });
             }
           }
         }
-      }
-
-      if (!matched) {
-        for (const seg of cohortSegments) {
-          if (row.sheetSource === seg.sheet) {
-            const satisfiesDays = !row.date || seg.days <= 0 || (diffDays >= 0 && diffDays <= seg.days);
-            if (satisfiesDays) {
-              matched = seg.label;
-              break;
-            }
-          }
-        }
-      }
-
-      if (!matched) {
-        const fallbackSeg = cohortSegments.find(s => s.sheet === row.sheetSource);
-        if (fallbackSeg) {
-          matched = fallbackSeg.label;
-        }
-      }
-
-      if (matched) {
-        result.push({ ...row, matchedSegment: matched });
       }
     }
 
