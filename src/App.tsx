@@ -95,6 +95,37 @@ const createDefaultSegments = (todayYMD: string): CohortSegmentConfig[] => {
   ];
 };
 
+const hydrateSegmentsFromStorage = (today: string): CohortSegmentConfig[] => {
+  const defaults = createDefaultSegments(today);
+  const saved = localStorage.getItem('ts_cohort_submitted_segments');
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved) as Partial<CohortSegmentConfig>[];
+      if (Array.isArray(parsed) && parsed.length === 4) {
+        return defaults.map((def, idx) => {
+          const item = parsed.find(p => p.id === def.id) || parsed[idx];
+          if (!item) return def;
+          const days = typeof item.days === 'number' && Number.isFinite(item.days) ? Math.max(0, item.days) : def.days;
+          const hasValidDates =
+            typeof item.startDate === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test(item.startDate) &&
+            typeof item.endDate === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test(item.endDate);
+          const useCustomDates = Boolean(item.useCustomDates) && hasValidDates;
+          return {
+            ...def,
+            days,
+            useCustomDates,
+            startDate: useCustomDates ? item.startDate! : shiftYMD(today, -days),
+            endDate: useCustomDates ? item.endDate! : today,
+          };
+        });
+      }
+    } catch { /* fallback */ }
+  }
+  return defaults;
+};
+
 const MONTH_MAP: Record<string, number> = {
   jan: 1, january: 1,
   feb: 2, february: 2,
@@ -141,45 +172,13 @@ export default function App() {
     };
   }, []);
 
-  const [cohortSegments, setCohortSegments] = useState<CohortSegmentConfig[]>(() => {
-    const today = getTodayYMD();
-    const saved = localStorage.getItem('ts_cohort_submitted_segments');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved) as CohortSegmentConfig[];
-        if (Array.isArray(parsed) && parsed.length === 4) {
-          return parsed.map(seg => ({
-            ...seg,
-            typeLabel: seg.typeLabel === 'Dial' ? 'Dial' : 'Answer',
-            ...(seg.useCustomDates
-              ? {}
-              : { startDate: shiftYMD(today, -Math.max(0, seg.days)), endDate: today }),
-          }));
-        }
-      } catch { /* fallback */ }
-    }
-    return createDefaultSegments(today);
-  });
+  const [cohortSegments, setCohortSegments] = useState<CohortSegmentConfig[]>(() =>
+    hydrateSegmentsFromStorage(getTodayYMD())
+  );
 
-  const [submittedCohortSegments, setSubmittedCohortSegments] = useState<CohortSegmentConfig[]>(() => {
-    const today = getTodayYMD();
-    const saved = localStorage.getItem('ts_cohort_submitted_segments');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved) as CohortSegmentConfig[];
-        if (Array.isArray(parsed) && parsed.length === 4) {
-          return parsed.map(seg => ({
-            ...seg,
-            typeLabel: seg.typeLabel === 'Dial' ? 'Dial' : 'Answer',
-            ...(seg.useCustomDates
-              ? {}
-              : { startDate: shiftYMD(today, -Math.max(0, seg.days)), endDate: today }),
-          }));
-        }
-      } catch { /* fallback */ }
-    }
-    return createDefaultSegments(today);
-  });
+  const [submittedCohortSegments, setSubmittedCohortSegments] = useState<CohortSegmentConfig[]>(() =>
+    hydrateSegmentsFromStorage(getTodayYMD())
+  );
 
   // Non-custom date ranges auto-sync on calendar day rollover
 
@@ -255,17 +254,29 @@ export default function App() {
 
   const parseExcelDateCached = (
     val: any,
-    cache: Map<string | number, { ymd: string; utc: number } | null>
+    cache: Map<string | number, { ymd: string; utc: number } | null>,
+    date1904 = false
   ): { ymd: string; utc: number } | null => {
     if (val === null || val === undefined || val === '') return null;
 
     if (typeof val === 'number') {
       const hit = cache.get(val);
       if (hit !== undefined) return hit;
-      const d = XLSX.SSF.parse_date_code(val);
-      const res = d && d.y >= 1900 && d.m >= 1 && d.d >= 1
-        ? { ymd: formatYMD(d.y, d.m, d.d), utc: Date.UTC(d.y, d.m - 1, d.d) }
-        : null;
+      let res: { ymd: string; utc: number } | null = null;
+      if (val >= 19000101 && val <= 21991231 && Number.isInteger(val)) {
+        const y = Math.floor(val / 10000);
+        const m = Math.floor((val % 10000) / 100);
+        const d = val % 100;
+        if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+        }
+      } else {
+        const serial = date1904 ? val + 1462 : val;
+        const d = XLSX.SSF.parse_date_code(serial);
+        if (d && d.y >= 1900 && d.m >= 1 && d.d >= 1) {
+          res = { ymd: formatYMD(d.y, d.m, d.d), utc: Date.UTC(d.y, d.m - 1, d.d) };
+        }
+      }
       cache.set(val, res);
       return res;
     }
@@ -286,9 +297,21 @@ export default function App() {
 
     let res: { ymd: string; utc: number } | null = null;
 
-    if (/^\d{5}(\.\d+)?$/.test(str)) {
-      const serial = Number(str);
-      if (serial > 20000 && serial < 90000) {
+    // 1. Compact YYYYMMDD string (e.g. "20261129")
+    if (/^(19|20|21)\d{6}$/.test(str)) {
+      const y = Number(str.slice(0, 4));
+      const m = Number(str.slice(4, 6));
+      const d = Number(str.slice(6, 8));
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+      }
+    }
+
+    // 2. Excel serial string (e.g. "46355" or "46355.5")
+    if (!res && /^\d{5}(\.\d+)?$/.test(str)) {
+      const rawSerial = Number(str);
+      if (rawSerial > 20000 && rawSerial < 90000) {
+        const serial = date1904 ? rawSerial + 1462 : rawSerial;
         const d = XLSX.SSF.parse_date_code(serial);
         if (d && d.y >= 1900 && d.m >= 1 && d.d >= 1) {
           res = { ymd: formatYMD(d.y, d.m, d.d), utc: Date.UTC(d.y, d.m - 1, d.d) };
@@ -296,8 +319,9 @@ export default function App() {
       }
     }
 
+    // 3. ISO YYYY-MM-DD or YYYY/MM/DD
     if (!res) {
-      const isoMatch = str.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[T\s].*)?$/);
+      const isoMatch = str.match(/^(\d{4})[-\/\.](\d{1,2})[-\/\.](\d{1,2})(?:[T\s].*)?$/);
       if (isoMatch) {
         const y = Number(isoMatch[1]);
         const m = Number(isoMatch[2]);
@@ -308,8 +332,9 @@ export default function App() {
       }
     }
 
+    // 4. DD-MMM-YYYY / DD MMM YY
     if (!res) {
-      const ddMmmYyyy = str.match(/^(\d{1,2})[-\/\s]([A-Za-z]{3,9})[-\/\s](\d{2,4})(?:[T\s].*)?$/);
+      const ddMmmYyyy = str.match(/^(\d{1,2})[-\/\.\s]([A-Za-z]{3,9})[-\/\.\s](\d{2,4})(?:[\s,T].*)?$/);
       if (ddMmmYyyy) {
         const d = Number(ddMmmYyyy[1]);
         const m = MONTH_MAP[ddMmmYyyy[2].toLowerCase()];
@@ -321,8 +346,23 @@ export default function App() {
       }
     }
 
+    // 4b. MMM DD, YYYY
     if (!res) {
-      const numDate = str.match(/^(\d{1,2})([-\/])(\d{1,2})\2(\d{2,4})(?:\s.*)?$/);
+      const mmmDdYyyy = str.match(/^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{2,4})(?:[\s,T].*)?$/);
+      if (mmmDdYyyy) {
+        const m = MONTH_MAP[mmmDdYyyy[1].toLowerCase()];
+        const d = Number(mmmDdYyyy[2]);
+        const rawY = Number(mmmDdYyyy[3]);
+        const y = mmmDdYyyy[3].length === 2 ? 2000 + rawY : rawY;
+        if (m && d >= 1 && d <= 31) {
+          res = { ymd: formatYMD(y, m, d), utc: Date.UTC(y, m - 1, d) };
+        }
+      }
+    }
+
+    // 5. Numeric DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, MM/DD/YYYY
+    if (!res) {
+      const numDate = str.match(/^(\d{1,2})([-\/\.])(\d{1,2})\2(\d{2,4})(?:[\s,T].*)?$/);
       if (numDate) {
         const p1 = Number(numDate[1]);
         const sep = numDate[2];
@@ -337,7 +377,7 @@ export default function App() {
         } else if (p2 > 12 && p1 >= 1 && p1 <= 12) {
           m = p1;
           d = p2;
-        } else if (sep === '-') {
+        } else if (sep === '-' || sep === '.') {
           d = p1;
           m = p2;
         } else {
@@ -501,28 +541,115 @@ export default function App() {
     return result;
   };
 
+  const detectSegHint = (text: string): 'aqn' | 'rtn' | 'any' => {
+    const lower = text.toLowerCase();
+    if (lower.includes('retention') || lower.includes('rtn') || /\bret\b/.test(lower)) {
+      return 'rtn';
+    }
+    if (lower.includes('acquisition') || lower.includes('aqn') || /\bacq\b/.test(lower)) {
+      return 'aqn';
+    }
+    return 'any';
+  };
+
   const extractCohortSheetRows = (
     worksheet: XLSX.WorkSheet,
     sheetSource: 'Sheet1' | 'Sheet2',
-    dateCache: Map<string | number, { ymd: string; utc: number } | null>
+    dateCache: Map<string | number, { ymd: string; utc: number } | null>,
+    date1904 = false
   ): CohortCallRow[] => {
     const aoa = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1, defval: '', blankrows: false });
-    if (aoa.length <= 1) return [];
+    if (aoa.length === 0) return [];
 
-    const header = aoa[0].map(h => String(h ?? '').trim().toUpperCase());
-    let dateIdx = header.findIndex(u => u === 'DATE' || u === 'DATETIME' || u.includes('DATE') || u.includes('TIME'));
-    if (dateIdx < 0) dateIdx = 0;
+    const hasMsisdnHeaderToken = (u: string) =>
+      u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') ||
+      u.includes('PHONE') || u.includes('MOBILE') || u.includes('NUMBER') || u.includes('CONTACT');
+    const hasDateHeaderToken = (u: string) =>
+      u === 'DATE' || u === 'DATETIME' || u === 'DAY' || u === 'DT' ||
+      u.includes('DATE') || u.includes('TIME') || u.includes('DAY') || u.includes('CREATED');
 
-    let msisdnIdx = header.findIndex(u => u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') || u.includes('PHONE') || u.includes('MOBILE'));
-    if (msisdnIdx < 0) msisdnIdx = 1;
+    // Locate header row within first 15 rows (prefer a row matching BOTH Date & MSISDN)
+    let headerRowIdx = -1;
+    const scanLimit = Math.min(15, aoa.length);
+    for (let r = 0; r < scanLimit; r++) {
+      const cand = (aoa[r] || []).map(h => String(h ?? '').trim().toUpperCase());
+      if (cand.some(hasMsisdnHeaderToken) && cand.some(hasDateHeaderToken)) {
+        headerRowIdx = r;
+        break;
+      }
+    }
+    if (headerRowIdx < 0) {
+      for (let r = 0; r < scanLimit; r++) {
+        const cand = (aoa[r] || []).map(h => String(h ?? '').trim().toUpperCase());
+        if (cand.some(hasMsisdnHeaderToken) || cand.some(hasDateHeaderToken)) {
+          headerRowIdx = r;
+          break;
+        }
+      }
+    }
 
-    let statusIdx = header.findIndex(u => u === 'STATUS' || u === 'TYPE' || u === 'RESULT' || u.includes('STATUS') || u.includes('DISPOSITION'));
+    const foundHeader = headerRowIdx >= 0;
+    const effectiveHdrIdx = foundHeader ? headerRowIdx : 0;
+    const header = foundHeader
+      ? (aoa[effectiveHdrIdx] || []).map(h => String(h ?? '').trim().toUpperCase())
+      : [];
+
+    let dateIdx = header.findIndex(hasDateHeaderToken);
+    let msisdnIdx = header.findIndex(hasMsisdnHeaderToken);
+    let statusIdx = header.findIndex(u =>
+      u === 'STATUS' || u === 'TYPE' || u === 'RESULT' || u === 'SEGMENT' ||
+      u.includes('STATUS') || u.includes('DISPOSITION') || u.includes('SEGMENT') || u.includes('COHORT')
+    );
+
+    const sampleStart = foundHeader ? effectiveHdrIdx + 1 : 0;
+    const sampleEnd = Math.min(aoa.length, sampleStart + 15);
+    const maxCols = Math.max(header.length, ...(aoa.slice(0, sampleEnd).map(r => (r ? r.length : 0))));
+
+    if (dateIdx < 0) {
+      let bestDateCol = -1;
+      let bestDateHits = 0;
+      for (let c = 0; c < maxCols; c++) {
+        if (c === msisdnIdx) continue;
+        let hits = 0;
+        for (let r = sampleStart; r < sampleEnd; r++) {
+          const val = aoa[r]?.[c];
+          if (val === undefined || val === null || val === '') continue;
+          const s = String(val).trim();
+          if (/^\+?\d{7,15}$/.test(s) && !/^(19|20|21)\d{6}$/.test(s) && !(Number(s) > 20000 && Number(s) < 90000)) continue;
+          if (parseExcelDateCached(val, dateCache, date1904)) hits++;
+        }
+        if (hits > bestDateHits) {
+          bestDateHits = hits;
+          bestDateCol = c;
+        }
+      }
+      dateIdx = bestDateCol >= 0 ? bestDateCol : 0;
+    }
+
+    if (msisdnIdx < 0) {
+      let bestMsisdnCol = -1;
+      let bestMsisdnHits = 0;
+      for (let c = 0; c < maxCols; c++) {
+        if (c === dateIdx) continue;
+        let hits = 0;
+        for (let r = sampleStart; r < sampleEnd; r++) {
+          const s = String(aoa[r]?.[c] ?? '').trim();
+          if (/^\+?\d{8,15}$/.test(s) && !/^(19|20|21)\d{6}$/.test(s)) hits++;
+        }
+        if (hits > bestMsisdnHits) {
+          bestMsisdnHits = hits;
+          bestMsisdnCol = c;
+        }
+      }
+      msisdnIdx = bestMsisdnCol >= 0 ? bestMsisdnCol : 1;
+    }
+
     if (statusIdx < 0) statusIdx = 2;
 
+    const startDataIdx = foundHeader ? effectiveHdrIdx + 1 : 0;
     const rows: CohortCallRow[] = [];
-    const colCount = header.length;
 
-    for (let i = 1; i < aoa.length; i++) {
+    for (let i = startDataIdx; i < aoa.length; i++) {
       const row = aoa[i];
       if (!row) continue;
 
@@ -532,25 +659,16 @@ export default function App() {
       if (!msisdn) continue;
 
       const rawDate = row[dateIdx];
-      const parsedDate = parseExcelDateCached(rawDate, dateCache);
+      const parsedDate = parseExcelDateCached(rawDate, dateCache, date1904);
       const statusStr = String(row[statusIdx] ?? '').trim();
 
-      let segHint: 'aqn' | 'rtn' | 'any' = 'any';
-      const statusLower = statusStr.toLowerCase();
-      if (statusLower.includes('retention') || statusLower.includes('rtn')) {
-        segHint = 'rtn';
-      } else if (statusLower.includes('acquisition') || statusLower.includes('aqn')) {
-        segHint = 'aqn';
-      } else if (colCount > 3) {
-        for (let c = 0; c < colCount; c++) {
+      let segHint: 'aqn' | 'rtn' | 'any' = detectSegHint(statusStr);
+      if (segHint === 'any' && row.length > 1) {
+        for (let c = 0; c < row.length; c++) {
           if (c === dateIdx || c === msisdnIdx || c === statusIdx) continue;
-          const cellLower = String(row[c] ?? '').toLowerCase();
-          if (cellLower.includes('retention') || cellLower.includes('rtn')) {
-            segHint = 'rtn';
-            break;
-          }
-          if (cellLower.includes('acquisition') || cellLower.includes('aqn')) {
-            segHint = 'aqn';
+          const hint = detectSegHint(String(row[c] ?? ''));
+          if (hint !== 'any') {
+            segHint = hint;
             break;
           }
         }
@@ -567,6 +685,118 @@ export default function App() {
     }
 
     return rows;
+  };
+
+  const isCohortWorkbook = (lowerFileName: string, workbook: XLSX.WorkBook): boolean => {
+    if (
+      lowerFileName.includes('call_details_for_ts_cohort') ||
+      lowerFileName.includes('ts_cohort') ||
+      lowerFileName.includes('ts cohort') ||
+      lowerFileName.includes('call_details') ||
+      lowerFileName.includes('call details') ||
+      lowerFileName.includes('cohort')
+    ) {
+      return true;
+    }
+    if (workbook.SheetNames.length >= 2) {
+      const sheetsToCheck = workbook.SheetNames.slice(0, 2);
+      for (const sName of sheetsToCheck) {
+        const ws = workbook.Sheets[sName];
+        if (!ws) continue;
+        const preview = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', blankrows: false }).slice(0, 15);
+        const hasHdr = preview.some(row => {
+          const hdr = (row || []).map(c => String(c ?? '').trim().toUpperCase());
+          const hasDate = hdr.some(u =>
+            u === 'DATE' || u === 'DATETIME' || u === 'DAY' || u === 'DT' ||
+            u.includes('DATE') || u.includes('TIME') || u.includes('DAY') || u.includes('CREATED')
+          );
+          const hasMsisdn = hdr.some(u =>
+            u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') ||
+            u.includes('PHONE') || u.includes('MOBILE') || u.includes('NUMBER') || u.includes('CONTACT')
+          );
+          return hasDate && hasMsisdn;
+        });
+        if (hasHdr) return true;
+      }
+    }
+    return false;
+  };
+
+  const getCohortMatchDiagnostic = (
+    rows: CohortCallRow[],
+    segments: CohortSegmentConfig[],
+    today: string,
+    masterSet: Set<string>
+  ): string | null => {
+    if (rows.length === 0) return null;
+
+    let validDateCount = 0;
+    let minYmd = '';
+    let maxYmd = '';
+    let minUtc = Infinity;
+    let maxUtc = -Infinity;
+    let dndSkipped = 0;
+
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.dayUTC !== null) {
+        validDateCount++;
+        if (r.dayUTC < minUtc) {
+          minUtc = r.dayUTC;
+          minYmd = r.dateStr;
+        }
+        if (r.dayUTC > maxUtc) {
+          maxUtc = r.dayUTC;
+          maxYmd = r.dateStr;
+        }
+      }
+      if (masterSet.has(r.msisdn)) dndSkipped++;
+    }
+
+    if (validDateCount === 0) {
+      return `Loaded ${rows.length.toLocaleString()} cohort rows, but none had a recognized Date format. Check the Date column in Sheet1/Sheet2.`;
+    }
+
+    const activeRanges = segments.map(seg => {
+      const startYMD = seg.useCustomDates ? seg.startDate : shiftYMD(today, -Math.max(0, seg.days));
+      const endYMD = seg.useCustomDates ? seg.endDate : today;
+      return {
+        ...seg,
+        startUTC: ymdToUTC(startYMD),
+        endUTC: ymdToUTC(endYMD),
+        isAqn: seg.group === 'Acquisition',
+        isRtn: seg.group === 'Retention',
+      };
+    });
+
+    const seen = new Set<string>();
+    let matched = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.dayUTC === null) continue;
+      if (masterSet.has(row.msisdn) || seen.has(row.msisdn)) continue;
+      for (let j = 0; j < activeRanges.length; j++) {
+        const seg = activeRanges[j];
+        if (row.sheetSource !== seg.sheet) continue;
+        if (row.dayUTC >= seg.startUTC && row.dayUTC <= seg.endUTC) {
+          if (seg.isAqn && row.segHint === 'rtn') continue;
+          if (seg.isRtn && row.segHint === 'aqn') continue;
+          seen.add(row.msisdn);
+          matched++;
+          break;
+        }
+      }
+    }
+
+    if (matched === 0) {
+      const dateSpan = minYmd === maxYmd ? minYmd : `${minYmd} to ${maxYmd}`;
+      if (dndSkipped >= validDateCount) {
+        return `0 unique cohort rows remained because all ${validDateCount.toLocaleString()} rows were excluded by the Master Priority List.`;
+      }
+      return `0 of ${rows.length.toLocaleString()} cohort rows matched the submitted date filters (file dates: ${dateSpan}). Adjust Start Date / End Date and click Submit.`;
+    }
+
+    return null;
   };
 
   const removeFile = (key: string) => {
@@ -602,18 +832,25 @@ export default function App() {
         const lowerName = file.name.toLowerCase();
         const data = await file.arrayBuffer();
         const workbook = readWorkbookSafely(data);
+        const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
 
-        if (lowerName.includes('call_details_for_ts_cohort')) {
+        if (isCohortWorkbook(lowerName, workbook)) {
           hasCohortFile = true;
           setLoadingProgress(`Parsing Sheet1 & Sheet2 for ${file.name}...`);
           await new Promise(r => setTimeout(r, 10));
 
           const sheetNames = workbook.SheetNames;
-          const s1Name = sheetNames.find(n => n.toLowerCase() === 'sheet1') || sheetNames[0];
-          const s2Name = sheetNames.find(n => n.toLowerCase() === 'sheet2') || (sheetNames.length > 1 ? sheetNames[1] : undefined);
+          const s1Name =
+            sheetNames.find(n => n.toLowerCase().trim() === 'sheet1') ||
+            sheetNames.find(n => n.toLowerCase().includes('dial')) ||
+            sheetNames[0];
+          const s2Name =
+            sheetNames.find(n => n.toLowerCase().trim() === 'sheet2') ||
+            sheetNames.find(n => n.toLowerCase().includes('ans') && n !== s1Name) ||
+            sheetNames.find(n => n !== s1Name);
 
-          const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache) : [];
-          const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache) : [];
+          const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache, date1904) : [];
+          const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache, date1904) : [];
 
           newMap.set(lowerName, {
             fileName: file.name,
@@ -637,6 +874,27 @@ export default function App() {
       if (hasCohortFile) {
         setActivePreviewTab('cohort');
         setCurrentPage(1);
+
+        const nextMasterSet = new Set<string>();
+        const nextCohortRows: CohortCallRow[] = [];
+        newMap.forEach((stored) => {
+          if (stored.isCohort && stored.cohortRows) {
+            nextCohortRows.push(...stored.cohortRows);
+          } else if (!stored.isCohort && stored.msisdns) {
+            for (const m of stored.msisdns) nextMasterSet.add(m);
+          }
+        });
+        if (nextCohortRows.length === 0) {
+          setNoticeMsg({
+            type: 'warning',
+            text: 'Cohort file was loaded, but 0 rows were found in Sheet1 / Sheet2.'
+          });
+        } else {
+          const diag = getCohortMatchDiagnostic(nextCohortRows, submittedCohortSegments, todayYMD, nextMasterSet);
+          if (diag) {
+            setNoticeMsg({ type: 'warning', text: diag });
+          }
+        }
       }
     } catch (err: any) {
       console.error(err);
@@ -693,14 +951,22 @@ export default function App() {
   }, [uploadedFilesMap, mappingRules]);
 
   const cohortRows = useMemo(() => {
-    let rows: CohortCallRow[] = [];
+    const rows: CohortCallRow[] = [];
     uploadedFilesMap.forEach((stored) => {
-      if (stored.isCohort) {
-        rows = stored.cohortRows || [];
+      if (stored.isCohort && stored.cohortRows) {
+        rows.push(...stored.cohortRows);
       }
     });
     return rows;
   }, [uploadedFilesMap]);
+
+  const masterMsisdnSet = useMemo(() => {
+    const set = new Set<string>();
+    for (let i = 0; i < deduplicatedRecords.length; i++) {
+      set.add(deduplicatedRecords[i].msisdn);
+    }
+    return set;
+  }, [deduplicatedRecords]);
 
   const filteredCohortRows = useMemo(() => {
     if (cohortRows.length === 0) return [] as FilteredCohortRow[];
@@ -719,11 +985,13 @@ export default function App() {
       };
     });
 
+    const seenIncomingMsisdns = new Set<string>();
     const result: FilteredCohortRow[] = [];
 
     for (let i = 0; i < cohortRows.length; i++) {
       const row = cohortRows[i];
       if (row.dayUTC === null) continue;
+      if (masterMsisdnSet.has(row.msisdn) || seenIncomingMsisdns.has(row.msisdn)) continue;
 
       for (let j = 0; j < activeRanges.length; j++) {
         const seg = activeRanges[j];
@@ -733,13 +1001,15 @@ export default function App() {
           if (seg.isAqn && row.segHint === 'rtn') continue;
           if (seg.isRtn && row.segHint === 'aqn') continue;
 
+          seenIncomingMsisdns.add(row.msisdn);
           result.push({ ...row, matchedSegment: seg.label });
+          break;
         }
       }
     }
 
     return result;
-  }, [cohortRows, submittedCohortSegments, todayYMD]);
+  }, [cohortRows, submittedCohortSegments, todayYMD, masterMsisdnSet]);
 
   const visibleMainRows = deduplicatedRecords;
 
@@ -816,17 +1086,23 @@ export default function App() {
     setSubmittedCohortSegments(committed);
     localStorage.setItem('ts_cohort_submitted_segments', JSON.stringify(committed));
     setCurrentPage(1);
-    setNoticeMsg({
-      type: 'success',
-      text: 'Submitted all Acquisition and Retention date filters.'
-    });
+
+    const diag = getCohortMatchDiagnostic(cohortRows, committed, todayYMD, masterMsisdnSet);
+    if (diag) {
+      setNoticeMsg({ type: 'warning', text: diag });
+    } else {
+      setNoticeMsg({
+        type: 'success',
+        text: 'Submitted all Acquisition and Retention date filters.'
+      });
+    }
   };
 
   const downloadFinalExcel = () => {
     setNoticeMsg(null);
     setErrorMsg(null);
 
-    if (visibleMainRows.length === 0 && visibleCohortRows.length === 0) {
+    if (visibleMainRows.length === 0 && filteredCohortRows.length === 0) {
       setNoticeMsg({
         type: 'warning',
         text: 'No matching records found in Master Priority List or Filtered Call Details. Nothing exported.'
@@ -838,25 +1114,86 @@ export default function App() {
     setLoadingProgress('Generating compact filtered Excel file...');
     setTimeout(() => {
       try {
+        const acqDialDays = submittedCohortSegments.find(s => s.id === 'seg1')?.days ?? 0;
+        const acqAnsDays = submittedCohortSegments.find(s => s.id === 'seg2')?.days ?? 0;
+        const retDialDays = submittedCohortSegments.find(s => s.id === 'seg3')?.days ?? 0;
+        const retAnsDays = submittedCohortSegments.find(s => s.id === 'seg4')?.days ?? 0;
+
+        const acqRows: FilteredCohortRow[] = [];
+        const retRows: FilteredCohortRow[] = [];
+        for (let i = 0; i < filteredCohortRows.length; i++) {
+          const r = filteredCohortRows[i];
+          if (r.matchedSegment.startsWith('Acquisition')) {
+            acqRows.push(r);
+          } else if (r.matchedSegment.startsWith('Retention')) {
+            retRows.push(r);
+          }
+        }
+
+        const aoa: any[][] = [
+          [
+            'All DND',
+            undefined,
+            `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
+            undefined,
+            `Retention [${retDialDays}D & ${retAnsDays}D]`,
+            undefined,
+          ],
+          ['MSISDN', 'Status', 'MSISDN', 'Status', 'MSISDN', 'Status'],
+        ];
+
+        const toExcelMsisdnValue = (val: string): number | string => {
+          const trimmed = val.trim();
+          if (/^\d{1,15}$/.test(trimmed)) {
+            const num = Number(trimmed);
+            if (Number.isSafeInteger(num)) return num;
+          }
+          return trimmed;
+        };
+
+        const maxRows = Math.max(visibleMainRows.length, acqRows.length, retRows.length);
+        for (let i = 0; i < maxRows; i++) {
+          const dnd = visibleMainRows[i];
+          const acq = acqRows[i];
+          const ret = retRows[i];
+          aoa.push([
+            dnd ? toExcelMsisdnValue(dnd.msisdn) : undefined,
+            dnd ? dnd.status : undefined,
+            acq ? toExcelMsisdnValue(acq.msisdn) : undefined,
+            acq ? acq.matchedSegment : undefined,
+            ret ? toExcelMsisdnValue(ret.msisdn) : undefined,
+            ret ? ret.matchedSegment : undefined,
+          ]);
+        }
+
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        const msisdnCols = [0, 2, 4];
+        for (let r = 2; r < aoa.length; r++) {
+          for (let k = 0; k < msisdnCols.length; k++) {
+            const addr = XLSX.utils.encode_cell({ r, c: msisdnCols[k] });
+            const cell = ws[addr];
+            if (cell && cell.t === 'n') {
+              cell.z = '0';
+            }
+          }
+        }
+        ws['!merges'] = [
+          { s: { r: 0, c: 0 }, e: { r: 0, c: 1 } },
+          { s: { r: 0, c: 2 }, e: { r: 0, c: 3 } },
+          { s: { r: 0, c: 4 }, e: { r: 0, c: 5 } },
+        ];
+        ws['!cols'] = [
+          { wch: 15 },
+          { wch: 24 },
+          { wch: 15 },
+          { wch: 18 },
+          { wch: 15 },
+          { wch: 18 },
+        ];
+
         const wb = XLSX.utils.book_new();
-
-        const mainAoa: any[][] = [['MSISDN', 'Status', 'Priority']];
-        for (let i = 0; i < visibleMainRows.length; i++) {
-          const r = visibleMainRows[i];
-          mainAoa.push([r.msisdn, r.status, r.priority]);
-        }
-        const mainWs = XLSX.utils.aoa_to_sheet(mainAoa);
-        XLSX.utils.book_append_sheet(wb, mainWs, 'Master_Priority_List');
-
-        const cohortAoa: any[][] = [['Date', 'MSISDN', 'Status', 'Segment', 'Sheet']];
-        for (let i = 0; i < visibleCohortRows.length; i++) {
-          const r = visibleCohortRows[i];
-          cohortAoa.push([r.dateStr, r.msisdn, r.status, r.matchedSegment, r.sheetSource]);
-        }
-        const cohortWs = XLSX.utils.aoa_to_sheet(cohortAoa);
-        XLSX.utils.book_append_sheet(wb, cohortWs, 'Filtered_Call_Details');
-
-        XLSX.writeFile(wb, `TS_Cohort_Filtered_Export_${todayYMD}.xlsx`, { compression: true, bookType: 'xlsx' });
+        XLSX.utils.book_append_sheet(wb, ws, 'TS_Cohort_Summary');
+        XLSX.writeFile(wb, `TS_Cohort_Export_${todayYMD}.xlsx`, { compression: true, bookType: 'xlsx' });
       } catch (err: any) {
         setErrorMsg('Export failed: ' + err.message);
       } finally {
