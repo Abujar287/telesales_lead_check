@@ -1,0 +1,6 @@
+{
+  "name": "Excel & CSV Data Analyzer & Calculator",
+  "description": "Upload Excel and CSV files, analyze data with statistical dashboard cards, custom calculation formulas, search/filters, and export to CSV/Excel or standalone GitHub Pages HTML.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
