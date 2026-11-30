@@ -38,11 +38,31 @@ interface FilteredCohortRow extends CohortCallRow {
   matchedSegment: string;
 }
 
+interface MainCohortRow {
+  rowIndex: number;
+  msisdn: string;
+  isHeader: boolean;
+}
+
+interface MainCohortEnrichedRow {
+  rowIndex: number;
+  msisdn: string;
+  isHeader: boolean;
+  aa: string;
+  ab: string;
+  ac: string;
+  ad: string;
+}
+
 interface StoredFile {
   fileName: string;
   isCohort: boolean;
+  isMainCohort?: boolean;
   msisdns?: string[];
   cohortRows?: CohortCallRow[];
+  mainCohortSheetName?: string;
+  mainCohortRows?: MainCohortRow[];
+  mainCohortBuffer?: ArrayBuffer;
 }
 
 interface CohortSegmentConfig {
@@ -200,7 +220,7 @@ export default function App() {
     );
   }, [todayYMD]);
 
-  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort'>('main');
+  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort'>('main');
   const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [rowsPerPage] = useState<number>(25);
@@ -516,16 +536,16 @@ export default function App() {
     return bytes;
   };
 
-  const readWorkbookSafely = (data: ArrayBuffer): XLSX.WorkBook => {
+  const readWorkbookSafely = (data: ArrayBuffer, preserveCellNF = false): XLSX.WorkBook => {
     const normalizedBytes = normalizeZipDataDescriptors(data);
     try {
-      return XLSX.read(normalizedBytes, { type: 'array', cellDates: false, cellNF: false, cellStyles: false });
+      return XLSX.read(normalizedBytes, { type: 'array', cellDates: false, cellNF: preserveCellNF, cellStyles: false });
     } catch {
       const chunks: string[] = [];
       for (let i = 0; i < normalizedBytes.length; i += 8192) {
         chunks.push(String.fromCharCode(...normalizedBytes.subarray(i, i + 8192)));
       }
-      return XLSX.read(chunks.join(''), { type: 'binary', cellDates: false, cellNF: false, cellStyles: false });
+      return XLSX.read(chunks.join(''), { type: 'binary', cellDates: false, cellNF: preserveCellNF, cellStyles: false });
     }
   };
 
@@ -698,7 +718,62 @@ export default function App() {
     return rows;
   };
 
+  const isMainCohortFileName = (fileName: string): boolean => {
+    const normalized = fileName.trim().toLowerCase().replace(/[\s_]+/g, ' ');
+    return normalized.startsWith('main cohort on');
+  };
+
+  const extractExactCellText = (cell: XLSX.CellObject | undefined): string => {
+    if (!cell || cell.v === undefined || cell.v === null) return '';
+    if (cell.t === 's' || cell.t === 'b') {
+      return String(cell.v).trim();
+    }
+    if (cell.t === 'n') {
+      if (typeof cell.w === 'string' && /^\d+$/.test(cell.w.trim())) {
+        return cell.w.trim();
+      }
+      if (typeof cell.v === 'number' && Number.isInteger(cell.v)) {
+        return cell.v.toFixed(0);
+      }
+      return String(cell.v).trim();
+    }
+    return String(cell.v).trim();
+  };
+
+  const extractMainCohortRows = (worksheet: XLSX.WorkSheet): MainCohortRow[] => {
+    const ref = worksheet['!ref'];
+    if (!ref) return [];
+    const range = XLSX.utils.decode_range(ref);
+    const rows: MainCohortRow[] = [];
+    let checkedHeader = false;
+
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      const addr = XLSX.utils.encode_cell({ r, c: 0 });
+      const text = extractExactCellText(worksheet[addr] as XLSX.CellObject | undefined);
+      if (!text) continue;
+
+      let isHeader = false;
+      if (!checkedHeader) {
+        checkedHeader = true;
+        if (!/^\+?\d{6,}$/.test(text)) {
+          isHeader = true;
+        }
+      }
+
+      rows.push({
+        rowIndex: r,
+        msisdn: text,
+        isHeader,
+      });
+    }
+
+    return rows;
+  };
+
   const isCohortWorkbook = (lowerFileName: string, workbook: XLSX.WorkBook): boolean => {
+    if (isMainCohortFileName(lowerFileName)) {
+      return false;
+    }
     if (
       lowerFileName.includes('call_details_for_ts_cohort') ||
       lowerFileName.includes('ts_cohort') ||
@@ -812,14 +887,23 @@ export default function App() {
 
   const removeFile = (key: string) => {
     const newMap = new Map(uploadedFilesMap);
+    const removed = newMap.get(key);
     newMap.delete(key);
     setUploadedFilesMap(newMap);
+    if (removed?.isMainCohort && activePreviewTab === 'mainCohort') {
+      setActivePreviewTab('main');
+      setCurrentPage(1);
+    }
   };
 
   const clearAllFiles = () => {
     setUploadedFilesMap(new Map());
     setNoticeMsg(null);
     setErrorMsg(null);
+    if (activePreviewTab === 'mainCohort') {
+      setActivePreviewTab('main');
+      setCurrentPage(1);
+    }
   };
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -833,6 +917,7 @@ export default function App() {
     try {
       const newMap = new Map(uploadedFilesMap);
       let hasCohortFile = false;
+      let hasMainCohortFile = false;
       const dateCache = new Map<string | number, { ymd: string; utc: number } | null>();
 
       for (let i = 0; i < files.length; i++) {
@@ -841,11 +926,41 @@ export default function App() {
         await new Promise(r => setTimeout(r, 10));
 
         const lowerName = file.name.toLowerCase();
+        const isMcFile = isMainCohortFileName(file.name);
         const data = await file.arrayBuffer();
-        const workbook = readWorkbookSafely(data);
+        const workbook = readWorkbookSafely(data, isMcFile);
         const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
 
-        if (isCohortWorkbook(lowerName, workbook)) {
+        if (isMainCohortFileName(file.name)) {
+          const mcSheetName =
+            workbook.SheetNames.find(n => n.trim().toLowerCase() === 'main_cohort') ||
+            workbook.SheetNames.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort');
+
+          if (!mcSheetName) {
+            setErrorMsg(`File "${file.name}" does not contain a "main_cohort" tab.`);
+            continue;
+          }
+
+          setLoadingProgress(`Reading main_cohort tab from ${file.name}...`);
+          await new Promise(r => setTimeout(r, 10));
+
+          const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
+          for (const [existingKey, existingStored] of Array.from(newMap.entries())) {
+            if (existingStored.isMainCohort) {
+              newMap.delete(existingKey);
+            }
+          }
+
+          newMap.set(lowerName, {
+            fileName: file.name,
+            isCohort: false,
+            isMainCohort: true,
+            mainCohortSheetName: mcSheetName,
+            mainCohortRows: mcRows,
+            mainCohortBuffer: data,
+          });
+          hasMainCohortFile = true;
+        } else if (isCohortWorkbook(lowerName, workbook)) {
           hasCohortFile = true;
           setLoadingProgress(`Parsing Sheet1 & Sheet2 for ${file.name}...`);
           await new Promise(r => setTimeout(r, 10));
@@ -882,7 +997,10 @@ export default function App() {
       }
 
       setUploadedFilesMap(newMap);
-      if (hasCohortFile) {
+      if (hasMainCohortFile) {
+        setActivePreviewTab('mainCohort');
+        setCurrentPage(1);
+      } else if (hasCohortFile) {
         setActivePreviewTab('cohort');
         setCurrentPage(1);
 
@@ -893,7 +1011,7 @@ export default function App() {
             for (let k = 0; k < stored.cohortRows.length; k++) {
               nextCohortRows.push(stored.cohortRows[k]);
             }
-          } else if (!stored.isCohort && stored.msisdns) {
+          } else if (!stored.isCohort && !stored.isMainCohort && stored.msisdns) {
             for (let k = 0; k < stored.msisdns.length; k++) {
               nextMasterSet.add(stored.msisdns[k]);
             }
@@ -926,7 +1044,7 @@ export default function App() {
     const allRecords: ProcessedRecord[] = [];
 
     uploadedFilesMap.forEach((stored) => {
-      if (!stored.isCohort && stored.msisdns) {
+      if (!stored.isCohort && !stored.isMainCohort && stored.msisdns) {
         const { status, priority } = getStatusAndPriority(stored.fileName);
         const list = stored.msisdns;
         for (let i = 0; i < list.length; i++) {
@@ -1086,6 +1204,111 @@ export default function App() {
     };
   }, [deduplicatedRecords, filteredCohortRows]);
 
+  const mainCohortFile = useMemo(() => {
+    let found: StoredFile | null = null;
+    uploadedFilesMap.forEach((stored) => {
+      if (stored.isMainCohort) {
+        found = stored;
+      }
+    });
+    return found as StoredFile | null;
+  }, [uploadedFilesMap]);
+
+  const cohortLookupLabels = useMemo(() => {
+    const acqDialDays = submittedCohortSegments.find(s => s.id === 'seg1')?.days ?? 0;
+    const acqAnsDays = submittedCohortSegments.find(s => s.id === 'seg2')?.days ?? 0;
+    const retDialDays = submittedCohortSegments.find(s => s.id === 'seg3')?.days ?? 0;
+    const retAnsDays = submittedCohortSegments.find(s => s.id === 'seg4')?.days ?? 0;
+    return {
+      allDndLabel: 'All DND',
+      acqLabel: `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
+      retLabel: `Retention [${retDialDays}D & ${retAnsDays}D]`,
+      orderedLabel: 'Ordered Customer',
+    };
+  }, [submittedCohortSegments]);
+
+  const mainCohortEnrichedRows = useMemo((): MainCohortEnrichedRow[] => {
+    if (!mainCohortFile?.mainCohortRows || mainCohortFile.mainCohortRows.length === 0) {
+      return [];
+    }
+
+    const allDndSet = new Set<string>();
+    const orderedSet = new Set<string>();
+    for (let i = 0; i < visibleMainRows.length; i++) {
+      const rec = visibleMainRows[i];
+      const key = rec.msisdn.trim();
+      if (!key) continue;
+      if (rec.status.trim().toLowerCase() === 'ordered customer') {
+        orderedSet.add(key);
+      } else {
+        allDndSet.add(key);
+      }
+    }
+
+    const acqSet = new Set<string>();
+    const retSet = new Set<string>();
+    for (let i = 0; i < filteredCohortRows.length; i++) {
+      const r = filteredCohortRows[i];
+      const key = r.msisdn.trim();
+      if (!key) continue;
+      if (r.matchedSegment.startsWith('Acquisition')) {
+        acqSet.add(key);
+      } else if (r.matchedSegment.startsWith('Retention')) {
+        retSet.add(key);
+      }
+    }
+
+    const { allDndLabel, acqLabel, retLabel, orderedLabel } = cohortLookupLabels;
+    const lookupCache = new Map<string, { aa: string; ab: string; ac: string; ad: string }>();
+    const srcRows = mainCohortFile.mainCohortRows;
+    const out: MainCohortEnrichedRow[] = new Array(srcRows.length);
+
+    for (let i = 0; i < srcRows.length; i++) {
+      const row = srcRows[i];
+      if (row.isHeader) {
+        out[i] = {
+          rowIndex: row.rowIndex,
+          msisdn: row.msisdn,
+          isHeader: true,
+          aa: allDndLabel,
+          ab: acqLabel,
+          ac: retLabel,
+          ad: orderedLabel,
+        };
+        continue;
+      }
+
+      const key = row.msisdn.trim();
+      let matched = lookupCache.get(key);
+      if (!matched) {
+        matched = {
+          aa: allDndSet.has(key) ? allDndLabel : '',
+          ab: acqSet.has(key) ? acqLabel : '',
+          ac: retSet.has(key) ? retLabel : '',
+          ad: orderedSet.has(key) ? orderedLabel : '',
+        };
+        lookupCache.set(key, matched);
+      }
+
+      out[i] = {
+        rowIndex: row.rowIndex,
+        msisdn: row.msisdn,
+        isHeader: false,
+        aa: matched.aa,
+        ab: matched.ab,
+        ac: matched.ac,
+        ad: matched.ad,
+      };
+    }
+
+    return out;
+  }, [mainCohortFile, visibleMainRows, filteredCohortRows, cohortLookupLabels]);
+
+  const mainCohortDataRows = useMemo(
+    () => mainCohortEnrichedRows.filter(r => !r.isHeader),
+    [mainCohortEnrichedRows]
+  );
+
   const visibleCohortRows = useMemo(() => {
     if (segmentFilter === 'ALL') return filteredCohortRows;
     return filteredCohortRows.filter(r => r.matchedSegment === segmentFilter);
@@ -1102,6 +1325,16 @@ export default function App() {
         col5: ''
       }));
     }
+    if (activePreviewTab === 'mainCohort') {
+      return mainCohortDataRows.map((r, idx) => ({
+        id: idx + 1,
+        col1: r.msisdn,
+        col2: r.aa,
+        col3: r.ab,
+        col4: r.ac,
+        col5: r.ad
+      }));
+    }
     return visibleCohortRows.map((r, idx) => ({
       id: idx + 1,
       col1: r.dateStr,
@@ -1110,7 +1343,7 @@ export default function App() {
       col4: r.matchedSegment,
       col5: r.sheetSource
     }));
-  }, [activePreviewTab, visibleMainRows, visibleCohortRows]);
+  }, [activePreviewTab, visibleMainRows, mainCohortDataRows, visibleCohortRows]);
 
   const totalPages = Math.ceil(currentPreviewData.length / rowsPerPage) || 1;
   const paginatedPreviewData = useMemo(() => {
@@ -1238,7 +1471,7 @@ export default function App() {
     const maxRows = Math.max(dndRows.length, acqRows.length, retRows.length, orderedRows.length);
 
     if (typeof CompressionStream === 'undefined') {
-      const aoa: any[][] = [headers, ['MSISDN', 'MSISDN', 'MSISDN', 'MSISDN']];
+      const aoa: any[][] = [headers];
       const toNumOrStr = (val: string): number | string => {
         const trimmed = val.trim();
         if (/^\d{1,15}$/.test(trimmed)) {
@@ -1256,25 +1489,31 @@ export default function App() {
         ]);
       }
       const ws = XLSX.utils.aoa_to_sheet(aoa);
+      for (let r = 1; r < aoa.length; r++) {
+        for (let c = 0; c < 4; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          const cell = ws[addr];
+          if (cell && cell.t === 'n') cell.z = '0';
+        }
+      }
       ws['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'TS_Cohort_Summary');
       return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true }));
     }
 
-    const totalRowCount = maxRows + 2;
+    const totalRowCount = maxRows + 1;
     const xmlParts: string[] = [
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D${totalRowCount}"/>` +
         '<cols><col min="1" max="1" width="18" customWidth="1"/><col min="2" max="2" width="24" customWidth="1"/><col min="3" max="3" width="24" customWidth="1"/><col min="4" max="4" width="18" customWidth="1"/></cols>' +
         '<sheetData>' +
-        `<row r="1"><c r="A1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[0])}</t></is></c><c r="B1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[1])}</t></is></c><c r="C1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[2])}</t></is></c><c r="D1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[3])}</t></is></c></row>` +
-        '<row r="2"><c r="A2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c><c r="B2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c><c r="C2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c><c r="D2" t="inlineStr" s="2"><is><t>MSISDN</t></is></c></row>',
+        `<row r="1"><c r="A1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[0])}</t></is></c><c r="B1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[1])}</t></is></c><c r="C1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[2])}</t></is></c><c r="D1" t="inlineStr" s="2"><is><t>${escapeXmlText(headers[3])}</t></is></c></row>`,
     ];
 
     let chunk = '';
     for (let i = 0; i < maxRows; i++) {
-      const r = i + 3;
+      const r = i + 2;
       const cA = formatCellXml('A', r, dndRows[i]?.msisdn);
       const cB = formatCellXml('B', r, acqRows[i]?.msisdn);
       const cC = formatCellXml('C', r, retRows[i]?.msisdn);
@@ -1430,6 +1669,660 @@ export default function App() {
     return out;
   };
 
+  const resolveSheetXmlPath = (workbookXml: string, relsXml: string, targetSheetName: string): string | null => {
+    try {
+      const parser = new DOMParser();
+      const wbDoc = parser.parseFromString(workbookXml, 'application/xml');
+      const sheets = wbDoc.getElementsByTagName('sheet');
+      let targetRid: string | null = null;
+      for (let i = 0; i < sheets.length; i++) {
+        const s = sheets[i];
+        if (s.getAttribute('name') === targetSheetName) {
+          targetRid =
+            s.getAttribute('r:id') ||
+            s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+          break;
+        }
+      }
+      if (!targetRid) return null;
+
+      const relsDoc = parser.parseFromString(relsXml, 'application/xml');
+      const rels = relsDoc.getElementsByTagName('Relationship');
+      for (let i = 0; i < rels.length; i++) {
+        const rel = rels[i];
+        if (rel.getAttribute('Id') === targetRid) {
+          const target = (rel.getAttribute('Target') || '').replace(/^\/+/, '');
+          if (!target) return null;
+          return target.startsWith('xl/') ? target : `xl/${target}`;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const parseEmptySstIndices = (sharedStringsXml: string): Set<string> => {
+    const emptySet = new Set<string>();
+    let pos = 0;
+    let idx = 0;
+    while (true) {
+      const siStart = sharedStringsXml.indexOf('<si', pos);
+      if (siStart < 0) break;
+      const siOpenEnd = sharedStringsXml.indexOf('>', siStart);
+      if (siOpenEnd < 0) break;
+      if (sharedStringsXml[siOpenEnd - 1] === '/') {
+        emptySet.add(String(idx));
+        idx++;
+        pos = siOpenEnd + 1;
+        continue;
+      }
+      const siEnd = sharedStringsXml.indexOf('</si>', siOpenEnd + 1);
+      if (siEnd < 0) break;
+      const inner = sharedStringsXml.slice(siOpenEnd + 1, siEnd);
+      // Extract text inside <t ...>...</t> elements
+      let hasText = false;
+      let tCursor = 0;
+      while (true) {
+        const tStart = inner.indexOf('<t', tCursor);
+        if (tStart < 0) break;
+        const tOpenEnd = inner.indexOf('>', tStart);
+        if (tOpenEnd < 0) break;
+        if (inner[tOpenEnd - 1] === '/') {
+          tCursor = tOpenEnd + 1;
+          continue;
+        }
+        const tClose = inner.indexOf('</t>', tOpenEnd + 1);
+        if (tClose < 0) break;
+        if (tClose > tOpenEnd + 1) {
+          hasText = true;
+          break;
+        }
+        tCursor = tClose + 4;
+      }
+      if (!hasText) {
+        emptySet.add(String(idx));
+      }
+      idx++;
+      pos = siEnd + 5;
+    }
+    return emptySet;
+  };
+
+  const insertIntoXmlCollection = (xml: string, tagName: string, addedItemsXml: string, newCount: number): string => {
+    if (!addedItemsXml) return xml;
+    const openIdx = xml.indexOf(`<${tagName}`);
+    if (openIdx < 0) return xml;
+    const openEnd = xml.indexOf('>', openIdx);
+    if (openEnd < 0) return xml;
+
+    let openTag = xml.slice(openIdx, openEnd + 1);
+    const isSelfClosing = openTag.endsWith('/>');
+    if (/\bcount="\d+"/.test(openTag)) {
+      openTag = openTag.replace(/\bcount="\d+"/, `count="${newCount}"`);
+    } else if (isSelfClosing) {
+      openTag = openTag.slice(0, -2) + ` count="${newCount}"/>`;
+    } else {
+      openTag = openTag.slice(0, -1) + ` count="${newCount}">`;
+    }
+
+    if (isSelfClosing) {
+      const expanded = openTag.slice(0, -2) + '>' + addedItemsXml + `</${tagName}>`;
+      return xml.slice(0, openIdx) + expanded + xml.slice(openEnd + 1);
+    }
+
+    const closeTag = `</${tagName}>`;
+    const closeIdx = xml.indexOf(closeTag, openEnd + 1);
+    if (closeIdx < 0) return xml;
+    return xml.slice(0, openIdx) + openTag + xml.slice(openEnd + 1, closeIdx) + addedItemsXml + xml.slice(closeIdx);
+  };
+
+  const hasWorksheetCellData = (openTag: string, inner: string, emptySstSet: Set<string>): boolean => {
+    if (inner.indexOf('<f') >= 0) return true;
+    const vStart = inner.indexOf('<v');
+    if (vStart >= 0) {
+      const vOpenEnd = inner.indexOf('>', vStart);
+      if (vOpenEnd >= 0 && inner[vOpenEnd - 1] !== '/') {
+        const vEnd = inner.indexOf('</v>', vOpenEnd + 1);
+        if (vEnd > vOpenEnd + 1) {
+          const vVal = inner.slice(vOpenEnd + 1, vEnd);
+          const isSharedString = openTag.includes('t="s"');
+          if (!isSharedString || !emptySstSet.has(vVal)) {
+            return true;
+          }
+        }
+      }
+    }
+    let tCursor = 0;
+    while (true) {
+      const tStart = inner.indexOf('<t', tCursor);
+      if (tStart < 0) break;
+      const tOpenEnd = inner.indexOf('>', tStart);
+      if (tOpenEnd < 0) break;
+      if (inner[tOpenEnd - 1] === '/') {
+        tCursor = tOpenEnd + 1;
+        continue;
+      }
+      const tClose = inner.indexOf('</t>', tOpenEnd + 1);
+      if (tClose < 0) break;
+      if (tClose > tOpenEnd + 1) return true;
+      tCursor = tClose + 4;
+    }
+    return false;
+  };
+
+  const applyMainCohortOoxmlFormatting = (
+    stylesXml: string,
+    sheetXml: string,
+    emptySstSet: Set<string>
+  ): { stylesXml: string; sheetXml: string } => {
+    const parser = new DOMParser();
+    const stylesDoc = parser.parseFromString(stylesXml, 'application/xml');
+
+    const fontsEl = stylesDoc.getElementsByTagName('fonts')[0];
+    const fillsEl = stylesDoc.getElementsByTagName('fills')[0];
+    const bordersEl = stylesDoc.getElementsByTagName('borders')[0];
+    const cellXfsEl = stylesDoc.getElementsByTagName('cellXfs')[0];
+    if (!fontsEl || !fillsEl || !bordersEl || !cellXfsEl) {
+      return { stylesXml, sheetXml };
+    }
+
+    const baseFontCount = fontsEl.getElementsByTagName('font').length;
+    const baseFillCount = fillsEl.getElementsByTagName('fill').length;
+    const baseBorderCount = bordersEl.getElementsByTagName('border').length;
+    const existingXfs = cellXfsEl.getElementsByTagName('xf');
+    const origNumFmtIds: string[] = [];
+    for (let i = 0; i < existingXfs.length; i++) {
+      origNumFmtIds.push(existingXfs[i].getAttribute('numFmtId') || '0');
+    }
+
+    const dataFontId = baseFontCount;
+    const headerFontId = baseFontCount + 1;
+    const headerFillId = baseFillCount;
+    const thinBorderId = baseBorderCount;
+
+    const appendedFonts =
+      '<font><sz val="10.5"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>' +
+      '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>';
+    const appendedFills =
+      '<fill><patternFill patternType="solid"><fgColor rgb="FF351C75"/><bgColor indexed="64"/></patternFill></fill>';
+    const appendedBorders =
+      '<border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border>';
+
+    let nextXfId = existingXfs.length;
+    const defaultColXfId = nextXfId++;
+    const appendedXfs: string[] = [
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="0" xfId="0" applyFont="1"/>`,
+    ];
+    const xfCache = new Map<string, number>();
+
+    const getOrCreateXf = (kind: 'header' | 'colA' | 'data', origStyleIdx: number): number => {
+      const numFmtId = origNumFmtIds[origStyleIdx] || '0';
+      const cacheKey = `${kind}|${numFmtId}`;
+      const existing = xfCache.get(cacheKey);
+      if (existing !== undefined) return existing;
+
+      const id = nextXfId++;
+      if (kind === 'header') {
+        appendedXfs.push(
+          `<xf numFmtId="${numFmtId}" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`
+        );
+      } else if (kind === 'colA') {
+        appendedXfs.push(
+          `<xf numFmtId="${numFmtId}" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`
+        );
+      } else {
+        appendedXfs.push(
+          `<xf numFmtId="${numFmtId}" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1"/>`
+        );
+      }
+      xfCache.set(cacheKey, id);
+      return id;
+    };
+
+    const sdStart = sheetXml.indexOf('<sheetData');
+    if (sdStart < 0) {
+      return { stylesXml, sheetXml };
+    }
+    const sdOpenEnd = sheetXml.indexOf('>', sdStart);
+    if (sdOpenEnd < 0) {
+      return { stylesXml, sheetXml };
+    }
+
+    const isEmptySheetData = sheetXml[sdOpenEnd - 1] === '/';
+    const sdEnd = isEmptySheetData ? sdOpenEnd + 1 : sheetXml.indexOf('</sheetData>', sdOpenEnd + 1);
+    if (sdEnd < 0) {
+      return { stylesXml, sheetXml };
+    }
+
+    let prefix = sheetXml.slice(0, sdOpenEnd + 1);
+    const suffix = sheetXml.slice(sdEnd);
+
+    const freezeSheetViewsXml =
+      '<sheetViews><sheetView workbookViewId="0">' +
+      '<pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>' +
+      '<selection pane="bottomRight" activeCell="B2" sqref="B2"/>' +
+      '</sheetView></sheetViews>';
+    const formatAndColsXml =
+      '<sheetFormatPr defaultColWidth="18" defaultRowHeight="15"/>' +
+      `<cols><col min="1" max="16384" width="18" customWidth="1" style="${defaultColXfId}"/></cols>`;
+
+    // Strip existing sheetViews, sheetFormatPr, and cols so ECMA-376 element order is exact
+    prefix = prefix
+      .replace(/<sheetViews\/>|<sheetViews>[\s\S]*?<\/sheetViews>/, '')
+      .replace(/<sheetFormatPr\/>|<sheetFormatPr[^>]*>[\s\S]*?<\/sheetFormatPr>|<sheetFormatPr[^>]*\/>/, '')
+      .replace(/<cols\/>|<cols>[\s\S]*?<\/cols>/, '');
+
+    const sdPrefixIdx = prefix.indexOf('<sheetData');
+    prefix =
+      prefix.slice(0, sdPrefixIdx) +
+      freezeSheetViewsXml +
+      formatAndColsXml +
+      prefix.slice(sdPrefixIdx);
+
+    const outParts: string[] = [prefix];
+
+    if (!isEmptySheetData) {
+      let cursor = sdOpenEnd + 1;
+      let chunk = '';
+
+      while (cursor < sdEnd) {
+        const cPos = sheetXml.indexOf('<c ', cursor);
+        if (cPos < 0 || cPos >= sdEnd) {
+          chunk += sheetXml.slice(cursor, sdEnd);
+          break;
+        }
+        chunk += sheetXml.slice(cursor, cPos);
+
+        const tagEnd = sheetXml.indexOf('>', cPos);
+        if (tagEnd < 0 || tagEnd >= sdEnd) {
+          chunk += sheetXml.slice(cPos, sdEnd);
+          break;
+        }
+
+        if (sheetXml[tagEnd - 1] === '/') {
+          chunk += sheetXml.slice(cPos, tagEnd + 1);
+          cursor = tagEnd + 1;
+        } else {
+          const closePos = sheetXml.indexOf('</c>', tagEnd + 1);
+          if (closePos < 0 || closePos >= sdEnd) {
+            chunk += sheetXml.slice(cPos, sdEnd);
+            break;
+          }
+
+          const openTag = sheetXml.slice(cPos, tagEnd + 1);
+          const inner = sheetXml.slice(tagEnd + 1, closePos);
+
+          if (!hasWorksheetCellData(openTag, inner, emptySstSet)) {
+            chunk += sheetXml.slice(cPos, closePos + 4);
+            cursor = closePos + 4;
+          } else {
+            const refMatch = /\br="([A-Z]+)(\d+)"/.exec(openTag);
+            if (!refMatch) {
+              chunk += sheetXml.slice(cPos, closePos + 4);
+              cursor = closePos + 4;
+            } else {
+              const colLetters = refMatch[1];
+              const rowNum = Number(refMatch[2]);
+              const sMatch = /\bs="(\d+)"/.exec(openTag);
+              const origStyleIdx = sMatch ? Number(sMatch[1]) : 0;
+              const kind = rowNum === 1 ? 'header' : colLetters === 'A' ? 'colA' : 'data';
+              const newStyleIdx = getOrCreateXf(kind, origStyleIdx);
+
+              const newOpenTag = sMatch
+                ? openTag.replace(/\bs="\d+"/, `s="${newStyleIdx}"`)
+                : openTag.slice(0, -1) + ` s="${newStyleIdx}">`;
+
+              chunk += newOpenTag + inner + '</c>';
+              cursor = closePos + 4;
+            }
+          }
+        }
+
+        if (chunk.length >= 65536) {
+          outParts.push(chunk);
+          chunk = '';
+        }
+      }
+
+      if (chunk) outParts.push(chunk);
+    }
+
+    outParts.push(suffix);
+
+    let nextStylesXml = stylesXml;
+    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fonts', appendedFonts, baseFontCount + 2);
+    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fills', appendedFills, baseFillCount + 1);
+    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'borders', appendedBorders, baseBorderCount + 1);
+    nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'cellXfs', appendedXfs.join(''), nextXfId);
+
+    return {
+      stylesXml: nextStylesXml,
+      sheetXml: outParts.join(''),
+    };
+  };
+
+  const recompressWorkbookZip = async (
+    wb: XLSX.WorkBook,
+    formatMainCohortSheetName?: string
+  ): Promise<Uint8Array> => {
+    if (typeof CompressionStream === 'undefined') {
+      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+    }
+    try {
+      const rawArr = XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: false, bookSST: true });
+      const src = new Uint8Array(rawArr);
+      const srcView = new DataView(src.buffer, src.byteOffset, src.byteLength);
+
+      const minEocd = Math.max(0, src.length - 65557);
+      let eocd = -1;
+      for (let i = src.length - 22; i >= minEocd; i--) {
+        if (src[i] === 0x50 && src[i + 1] === 0x4b && src[i + 2] === 0x05 && src[i + 3] === 0x06) {
+          if (i + 22 + srcView.getUint16(i + 20, true) === src.length) {
+            eocd = i;
+            break;
+          }
+        }
+      }
+      if (eocd < 0) {
+        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+      }
+
+      const totalEntries = srcView.getUint16(eocd + 10, true);
+      let cdCursor = srcView.getUint32(eocd + 16, true);
+      if (totalEntries === 0xffff || cdCursor === 0xffffffff) {
+        return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+      }
+
+      const dec = new TextDecoder();
+      const enc = new TextEncoder();
+
+      interface RawZipEntry {
+        versionMade: number;
+        versionNeed: number;
+        modTime: number;
+        modDate: number;
+        crc32: number;
+        usz: number;
+        intAttr: number;
+        extAttr: number;
+        name: string;
+        nameBytes: Uint8Array;
+        rawData: Uint8Array;
+      }
+
+      const rawEntries: RawZipEntry[] = [];
+      const rawByName = new Map<string, RawZipEntry>();
+
+      for (let i = 0; i < totalEntries && cdCursor + 46 <= src.length; i++) {
+        if (srcView.getUint32(cdCursor, true) !== 0x02014b50) break;
+        const versionMade = srcView.getUint16(cdCursor + 4, true);
+        const versionNeed = srcView.getUint16(cdCursor + 6, true);
+        const modTime = srcView.getUint16(cdCursor + 12, true);
+        const modDate = srcView.getUint16(cdCursor + 14, true);
+        const crc32 = srcView.getUint32(cdCursor + 16, true);
+        const usz = srcView.getUint32(cdCursor + 24, true);
+        const nameLen = srcView.getUint16(cdCursor + 28, true);
+        const extraLen = srcView.getUint16(cdCursor + 30, true);
+        const commentLen = srcView.getUint16(cdCursor + 32, true);
+        const intAttr = srcView.getUint16(cdCursor + 36, true);
+        const extAttr = srcView.getUint32(cdCursor + 38, true);
+        const localOff = srcView.getUint32(cdCursor + 42, true);
+
+        const nameBytes = src.subarray(cdCursor + 46, cdCursor + 46 + nameLen);
+        const name = dec.decode(nameBytes);
+        const lfhNameLen = srcView.getUint16(localOff + 26, true);
+        const lfhExtraLen = srcView.getUint16(localOff + 28, true);
+        const dataStart = localOff + 30 + lfhNameLen + lfhExtraLen;
+        if (dataStart + usz > src.length) {
+          return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+        }
+        const rawData = src.subarray(dataStart, dataStart + usz);
+
+        const entry: RawZipEntry = {
+          versionMade,
+          versionNeed,
+          modTime,
+          modDate,
+          crc32,
+          usz,
+          intAttr,
+          extAttr,
+          name,
+          nameBytes,
+          rawData,
+        };
+        rawEntries.push(entry);
+        rawByName.set(name, entry);
+        cdCursor += 46 + nameLen + extraLen + commentLen;
+      }
+
+      if (formatMainCohortSheetName) {
+        const workbookEntry = rawByName.get('xl/workbook.xml');
+        const relsEntry = rawByName.get('xl/_rels/workbook.xml.rels');
+        const stylesEntry = rawByName.get('xl/styles.xml');
+        const sstEntry = rawByName.get('xl/sharedStrings.xml');
+
+        if (workbookEntry && relsEntry && stylesEntry) {
+          const targetSheetPath = resolveSheetXmlPath(
+            dec.decode(workbookEntry.rawData),
+            dec.decode(relsEntry.rawData),
+            formatMainCohortSheetName
+          );
+          const targetSheetEntry = targetSheetPath ? rawByName.get(targetSheetPath) : undefined;
+          if (targetSheetEntry) {
+            const emptySstSet = sstEntry ? parseEmptySstIndices(dec.decode(sstEntry.rawData)) : new Set<string>();
+            const formatted = applyMainCohortOoxmlFormatting(
+              dec.decode(stylesEntry.rawData),
+              dec.decode(targetSheetEntry.rawData),
+              emptySstSet
+            );
+            const nextStylesBytes = enc.encode(formatted.stylesXml);
+            stylesEntry.rawData = nextStylesBytes;
+            stylesEntry.usz = nextStylesBytes.length;
+            stylesEntry.crc32 = computeCrc32(nextStylesBytes);
+
+            const nextSheetBytes = enc.encode(formatted.sheetXml);
+            targetSheetEntry.rawData = nextSheetBytes;
+            targetSheetEntry.usz = nextSheetBytes.length;
+            targetSheetEntry.crc32 = computeCrc32(nextSheetBytes);
+          }
+        }
+      }
+
+      const entries: Array<{
+        versionMade: number;
+        versionNeed: number;
+        modTime: number;
+        modDate: number;
+        crc32: number;
+        usz: number;
+        csz: number;
+        method: number;
+        intAttr: number;
+        extAttr: number;
+        nameBytes: Uint8Array;
+        comp: Uint8Array;
+        localOff: number;
+      }> = [];
+
+      for (let i = 0; i < rawEntries.length; i++) {
+        const re = rawEntries[i];
+        let comp = re.rawData;
+        let method = 0;
+        if (re.usz > 64) {
+          const deflated = await deflateRawNative(re.rawData);
+          if (deflated.length < re.usz) {
+            comp = deflated;
+            method = 8;
+          }
+        }
+        entries.push({
+          versionMade: re.versionMade,
+          versionNeed: re.versionNeed,
+          modTime: re.modTime,
+          modDate: re.modDate,
+          crc32: re.crc32,
+          usz: re.usz,
+          csz: comp.length,
+          method,
+          intAttr: re.intAttr,
+          extAttr: re.extAttr,
+          nameBytes: re.nameBytes,
+          comp,
+          localOff: 0,
+        });
+      }
+
+      let totalLen = 22;
+      for (const e of entries) totalLen += 30 + e.nameBytes.length + e.csz + 46 + e.nameBytes.length;
+
+      const out = new Uint8Array(totalLen);
+      const outView = new DataView(out.buffer);
+      let pos = 0;
+      for (const e of entries) {
+        e.localOff = pos;
+        outView.setUint32(pos, 0x04034b50, true);
+        outView.setUint16(pos + 4, e.versionNeed || 20, true);
+        outView.setUint16(pos + 6, 0, true);
+        outView.setUint16(pos + 8, e.method, true);
+        outView.setUint16(pos + 10, e.modTime, true);
+        outView.setUint16(pos + 12, e.modDate, true);
+        outView.setUint32(pos + 14, e.crc32, true);
+        outView.setUint32(pos + 18, e.csz, true);
+        outView.setUint32(pos + 22, e.usz, true);
+        outView.setUint16(pos + 26, e.nameBytes.length, true);
+        pos += 30;
+        out.set(e.nameBytes, pos);
+        pos += e.nameBytes.length;
+        out.set(e.comp, pos);
+        pos += e.csz;
+      }
+
+      const cdStart = pos;
+      for (const e of entries) {
+        outView.setUint32(pos, 0x02014b50, true);
+        outView.setUint16(pos + 4, e.versionMade || 20, true);
+        outView.setUint16(pos + 6, e.versionNeed || 20, true);
+        outView.setUint16(pos + 8, 0, true);
+        outView.setUint16(pos + 10, e.method, true);
+        outView.setUint16(pos + 12, e.modTime, true);
+        outView.setUint16(pos + 14, e.modDate, true);
+        outView.setUint32(pos + 16, e.crc32, true);
+        outView.setUint32(pos + 20, e.csz, true);
+        outView.setUint32(pos + 24, e.usz, true);
+        outView.setUint16(pos + 28, e.nameBytes.length, true);
+        outView.setUint16(pos + 36, e.intAttr, true);
+        outView.setUint32(pos + 38, e.extAttr, true);
+        outView.setUint32(pos + 42, e.localOff, true);
+        pos += 46;
+        out.set(e.nameBytes, pos);
+        pos += e.nameBytes.length;
+      }
+
+      outView.setUint32(pos, 0x06054b50, true);
+      outView.setUint16(pos + 8, entries.length, true);
+      outView.setUint16(pos + 10, entries.length, true);
+      outView.setUint32(pos + 12, pos - cdStart, true);
+      outView.setUint32(pos + 16, cdStart, true);
+      return out;
+    } catch {
+      return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
+    }
+  };
+
+  const triggerBlobDownload = (bytes: Uint8Array, fileName: string) => {
+    const blob = new Blob([new Uint8Array(bytes)], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const downloadMainCohortExcel = () => {
+    setNoticeMsg(null);
+    setErrorMsg(null);
+
+    if (!mainCohortFile?.mainCohortBuffer || !mainCohortFile.mainCohortSheetName) {
+      setNoticeMsg({
+        type: 'warning',
+        text: 'Please upload a "Main Cohort On..." Excel file containing a "main_cohort" tab first.'
+      });
+      return;
+    }
+
+    setIsLoading(true);
+    setLoadingProgress(`Enriching ${mainCohortFile.fileName} (AA–AD lookup & formatting)...`);
+    setTimeout(async () => {
+      try {
+        const wb = readWorkbookSafely(mainCohortFile.mainCohortBuffer!, true);
+        const sheetName = mainCohortFile.mainCohortSheetName!;
+        const ws = wb.Sheets[sheetName];
+        if (!ws) {
+          throw new Error(`Sheet "${sheetName}" not found in workbook.`);
+        }
+
+        const currentRange = XLSX.utils.decode_range(ws['!ref'] || 'A1');
+        let maxRow = currentRange.e.r;
+
+        for (let i = 0; i < mainCohortEnrichedRows.length; i++) {
+          const row = mainCohortEnrichedRows[i];
+          if (row.rowIndex > maxRow) maxRow = row.rowIndex;
+
+          const colAAddr = XLSX.utils.encode_cell({ r: row.rowIndex, c: 0 });
+          const colACell = ws[colAAddr] as XLSX.CellObject | undefined;
+          if (colACell && colACell.t === 'n' && typeof colACell.v === 'number' && Number.isInteger(colACell.v)) {
+            if (!colACell.z || colACell.z === 'General') {
+              colACell.z = '0';
+            }
+          }
+
+          const colValues: Array<[number, string]> = [
+            [26, row.aa], // AA
+            [27, row.ab], // AB
+            [28, row.ac], // AC
+            [29, row.ad], // AD
+          ];
+
+          for (let k = 0; k < colValues.length; k++) {
+            const [colIdx, val] = colValues[k];
+            const addr = XLSX.utils.encode_cell({ r: row.rowIndex, c: colIdx });
+            if (val) {
+              ws[addr] = { t: 's', v: val };
+            } else {
+              delete ws[addr];
+            }
+          }
+        }
+
+        currentRange.e.c = Math.max(currentRange.e.c, 29);
+        currentRange.e.r = maxRow;
+        ws['!ref'] = XLSX.utils.encode_range(currentRange);
+
+        const colCount = currentRange.e.c + 1;
+        ws['!cols'] = Array.from({ length: colCount }, () => ({ wch: 18 }));
+
+        setLoadingProgress('Applying formatting & compressing Main Cohort workbook...');
+        const xlsxBytes = await recompressWorkbookZip(wb, sheetName);
+        const exportFileName = mainCohortFile.fileName.toLowerCase().endsWith('.xlsx')
+          ? mainCohortFile.fileName
+          : `${mainCohortFile.fileName.replace(/\.[^/.]+$/, '')}.xlsx`;
+        triggerBlobDownload(xlsxBytes, exportFileName);
+      } catch (err: any) {
+        setErrorMsg('Main Cohort export failed: ' + err.message);
+      } finally {
+        setIsLoading(false);
+        setLoadingProgress('');
+      }
+    }, 20);
+  };
+
   const downloadFinalExcel = () => {
     setNoticeMsg(null);
     setErrorMsg(null);
@@ -1481,17 +2374,7 @@ export default function App() {
         ];
 
         const xlsxBytes = await buildFastXlsxBytes(headers, dndRows, acqRows, retRows, orderedRows);
-        const blob = new Blob([new Uint8Array(xlsxBytes)], {
-          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `TS_Cohort_Export_${todayYMD}.xlsx`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        triggerBlobDownload(xlsxBytes, `TS_Cohort_Export_${todayYMD}.xlsx`);
       } catch (err: any) {
         setErrorMsg('Export failed: ' + err.message);
       } finally {
@@ -1836,7 +2719,7 @@ export default function App() {
 
         {/* 5. Tabs, Filter Segment, and Export to XLSX in the same row */}
         <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
               className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
@@ -1860,9 +2743,23 @@ export default function App() {
               <FileSpreadsheet className="w-4 h-4" />
               <span>Filter Call Details ({filteredCohortRows.length.toLocaleString()})</span>
             </button>
+
+            {mainCohortFile && (
+              <button
+                onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
+                className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                  activePreviewTab === 'mainCohort'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>Main Cohort Lookup ({mainCohortDataRows.length.toLocaleString()})</span>
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <select
               value={segmentFilter}
               onChange={(e) => {
@@ -1878,6 +2775,17 @@ export default function App() {
                 <option key={seg.id} value={seg.label}>{seg.label}</option>
               ))}
             </select>
+
+            {mainCohortFile && (
+              <button
+                onClick={downloadMainCohortExcel}
+                disabled={isLoading}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition flex items-center gap-2"
+              >
+                <Download className="w-4 h-4" />
+                <span>Export Main Cohort</span>
+              </button>
+            )}
 
             <button
               onClick={downloadFinalExcel}
@@ -1903,6 +2811,14 @@ export default function App() {
                       <th className="px-5 py-3.5">Status</th>
                       <th className="px-5 py-3.5">Priority Order</th>
                     </>
+                  ) : activePreviewTab === 'mainCohort' ? (
+                    <>
+                      <th className="px-5 py-3.5">Col A (MSISDN)</th>
+                      <th className="px-5 py-3.5">AA: {cohortLookupLabels.allDndLabel}</th>
+                      <th className="px-5 py-3.5">AB: {cohortLookupLabels.acqLabel}</th>
+                      <th className="px-5 py-3.5">AC: {cohortLookupLabels.retLabel}</th>
+                      <th className="px-5 py-3.5">AD: {cohortLookupLabels.orderedLabel}</th>
+                    </>
                   ) : (
                     <>
                       <th className="px-5 py-3.5">Date</th>
@@ -1923,11 +2839,27 @@ export default function App() {
                         <td className="px-5 py-3 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
                         <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.col1}</td>
                         <td className="px-5 py-3">
-                          <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
-                            {row.col2}
-                          </span>
+                          {row.col2 ? (
+                            <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
+                              {row.col2}
+                            </span>
+                          ) : (
+                            <span className="text-slate-300 text-xs">—</span>
+                          )}
                         </td>
-                        <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col3}</td>
+                        <td className="px-5 py-3 text-xs font-medium text-slate-600">
+                          {activePreviewTab === 'mainCohort' ? (
+                            row.col3 ? (
+                              <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 rounded-md text-xs font-semibold">
+                                {row.col3}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 text-xs">—</span>
+                            )
+                          ) : (
+                            row.col3
+                          )}
+                        </td>
                         {activePreviewTab === 'cohort' && (
                           <>
                             <td className="px-5 py-3">
@@ -1936,6 +2868,28 @@ export default function App() {
                               </span>
                             </td>
                             <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col5}</td>
+                          </>
+                        )}
+                        {activePreviewTab === 'mainCohort' && (
+                          <>
+                            <td className="px-5 py-3">
+                              {row.col4 ? (
+                                <span className="px-2.5 py-0.5 bg-purple-50 text-purple-700 rounded-md text-xs font-semibold">
+                                  {row.col4}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3">
+                              {row.col5 ? (
+                                <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
+                                  {row.col5}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 text-xs">—</span>
+                              )}
+                            </td>
                           </>
                         )}
                       </tr>
