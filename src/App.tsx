@@ -2062,6 +2062,7 @@ export default function App() {
     const entries: Array<{
       versionMade: number;
       versionNeed: number;
+      flags: number;
       modTime: number;
       modDate: number;
       crc32: number;
@@ -2088,17 +2089,25 @@ export default function App() {
           method = 8;
         }
       }
+      let hasNonAsciiName = false;
+      for (let b = 0; b < re.nameBytes.length; b++) {
+        if (re.nameBytes[b] >= 0x80) {
+          hasNonAsciiName = true;
+          break;
+        }
+      }
       entries.push({
         versionMade: 20,
         versionNeed: 20,
+        flags: hasNonAsciiName ? 0x0800 : 0,
         modTime: re.modTime || 0,
-        modDate: re.modDate || 0,
+        modDate: re.modDate || 0x0021,
         crc32,
         usz,
         csz: comp.length,
         method,
-        intAttr: re.intAttr || 0,
-        extAttr: re.extAttr || 0,
+        intAttr: 0,
+        extAttr: 0,
         nameBytes: re.nameBytes,
         comp,
         localOff: 0,
@@ -2115,7 +2124,7 @@ export default function App() {
       e.localOff = pos;
       outView.setUint32(pos, 0x04034b50, true);
       outView.setUint16(pos + 4, e.versionNeed, true);
-      outView.setUint16(pos + 6, 0, true);
+      outView.setUint16(pos + 6, e.flags, true);
       outView.setUint16(pos + 8, e.method, true);
       outView.setUint16(pos + 10, e.modTime, true);
       outView.setUint16(pos + 12, e.modDate, true);
@@ -2135,7 +2144,7 @@ export default function App() {
       outView.setUint32(pos, 0x02014b50, true);
       outView.setUint16(pos + 4, e.versionMade, true);
       outView.setUint16(pos + 6, e.versionNeed, true);
-      outView.setUint16(pos + 8, 0, true);
+      outView.setUint16(pos + 8, e.flags, true);
       outView.setUint16(pos + 10, e.method, true);
       outView.setUint16(pos + 12, e.modTime, true);
       outView.setUint16(pos + 14, e.modDate, true);
@@ -2159,31 +2168,59 @@ export default function App() {
     return out;
   };
 
+  const getXmlElementsByLocalName = (root: Document | Element, localName: string): Element[] => {
+    const direct = root.getElementsByTagName(localName);
+    if (direct && direct.length > 0) return Array.from(direct);
+    if (typeof (root as any).getElementsByTagNameNS === 'function') {
+      const nsList = (root as any).getElementsByTagNameNS('*', localName);
+      if (nsList && nsList.length > 0) return Array.from(nsList);
+    }
+    return [];
+  };
+
+  const normalizeZipRelTarget = (baseDir: string, rawTarget: string): string | null => {
+    const cleaned = (rawTarget || '').trim().replace(/\\/g, '/');
+    if (!cleaned) return null;
+    if (cleaned.startsWith('/')) {
+      return cleaned.replace(/^\/+/, '');
+    }
+    const baseParts = baseDir ? baseDir.split('/').filter(Boolean) : [];
+    const relParts = cleaned.split('/');
+    for (const part of relParts) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (baseParts.length > 0) baseParts.pop();
+      } else {
+        baseParts.push(part);
+      }
+    }
+    return baseParts.join('/');
+  };
+
   const resolveSheetXmlPath = (workbookXml: string, relsXml: string, targetSheetName: string): string | null => {
     try {
       const parser = new DOMParser();
-      const wbDoc = parser.parseFromString(workbookXml, 'application/xml');
-      const sheets = wbDoc.getElementsByTagName('sheet');
+      const wbDoc = parser.parseFromString(workbookXml.replace(/^\uFEFF/, ''), 'application/xml');
+      const sheets = getXmlElementsByLocalName(wbDoc, 'sheet');
       let targetRid: string | null = null;
       for (let i = 0; i < sheets.length; i++) {
         const s = sheets[i];
         if (s.getAttribute('name') === targetSheetName) {
           targetRid =
             s.getAttribute('r:id') ||
-            s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+            s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+            s.getAttribute('id');
           break;
         }
       }
       if (!targetRid) return null;
 
-      const relsDoc = parser.parseFromString(relsXml, 'application/xml');
-      const rels = relsDoc.getElementsByTagName('Relationship');
+      const relsDoc = parser.parseFromString(relsXml.replace(/^\uFEFF/, ''), 'application/xml');
+      const rels = getXmlElementsByLocalName(relsDoc, 'Relationship');
       for (let i = 0; i < rels.length; i++) {
         const rel = rels[i];
         if (rel.getAttribute('Id') === targetRid) {
-          const target = (rel.getAttribute('Target') || '').replace(/^\/+/, '').replace(/^\.\.\//, '');
-          if (!target) return null;
-          return target.startsWith('xl/') ? target : `xl/${target}`;
+          return normalizeZipRelTarget('xl', rel.getAttribute('Target') || '');
         }
       }
       return null;
@@ -2199,6 +2236,11 @@ export default function App() {
     while (true) {
       const siStart = sharedStringsXml.indexOf('<si', pos);
       if (siStart < 0) break;
+      const nextCh = sharedStringsXml[siStart + 3];
+      if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
+        pos = siStart + 3;
+        continue;
+      }
       const siOpenEnd = sharedStringsXml.indexOf('>', siStart);
       if (siOpenEnd < 0) break;
       if (sharedStringsXml[siOpenEnd - 1] === '/') {
@@ -2215,6 +2257,11 @@ export default function App() {
       while (true) {
         const tStart = inner.indexOf('<t', tCursor);
         if (tStart < 0) break;
+        const tNext = inner[tStart + 2];
+        if (tNext !== '>' && tNext !== ' ' && tNext !== '/') {
+          tCursor = tStart + 2;
+          continue;
+        }
         const tOpenEnd = inner.indexOf('>', tStart);
         if (tOpenEnd < 0) break;
         if (inner[tOpenEnd - 1] === '/') {
@@ -2263,9 +2310,10 @@ export default function App() {
   };
 
   const appendSharedStringsXml = (
-    existingXml: string | null,
+    existingXmlRaw: string | null,
     stringsToAdd: string[]
   ): { xml: string; indices: number[]; emptySstSet: Set<string>; createdNew: boolean } => {
+    const existingXml = existingXmlRaw ? existingXmlRaw.replace(/^\uFEFF/, '') : null;
     const addedSiXml = stringsToAdd.map(s => `<si><t>${escapeXmlText(s)}</t></si>`).join('');
     if (!existingXml) {
       const indices = stringsToAdd.map((_, idx) => idx);
@@ -2321,16 +2369,18 @@ export default function App() {
         '</sst>' +
         existingXml.slice(openEnd + 1);
     } else {
+      const extIdx = existingXml.indexOf('<extLst', openEnd + 1);
       const closeIdx = existingXml.indexOf('</sst>', openEnd + 1);
-      if (closeIdx < 0) {
+      const insertAt = extIdx >= 0 && (closeIdx < 0 || extIdx < closeIdx) ? extIdx : closeIdx;
+      if (insertAt < 0) {
         updatedXml = existingXml;
       } else {
         updatedXml =
           existingXml.slice(0, openIdx) +
           openTag +
-          existingXml.slice(openEnd + 1, closeIdx) +
+          existingXml.slice(openEnd + 1, insertAt) +
           addedSiXml +
-          existingXml.slice(closeIdx);
+          existingXml.slice(insertAt);
       }
     }
 
@@ -2339,8 +2389,9 @@ export default function App() {
 
   const insertIntoXmlCollection = (xml: string, tagName: string, addedItemsXml: string, newCount: number): string => {
     if (!addedItemsXml) return xml;
-    const openMatch = new RegExp(`<${tagName}(?=[\\s>/])`).exec(xml);
+    const openMatch = new RegExp(`<((?:[A-Za-z0-9_]+:)?${tagName})(?=[\\s>/])`).exec(xml);
     if (!openMatch) return xml;
+    const actualTagName = openMatch[1];
     const openIdx = openMatch.index;
     const openEnd = xml.indexOf('>', openIdx);
     if (openEnd < 0) return xml;
@@ -2356,11 +2407,11 @@ export default function App() {
     }
 
     if (isSelfClosing) {
-      const expanded = openTag.slice(0, -2) + '>' + addedItemsXml + `</${tagName}>`;
+      const expanded = openTag.slice(0, -2) + '>' + addedItemsXml + `</${actualTagName}>`;
       return xml.slice(0, openIdx) + expanded + xml.slice(openEnd + 1);
     }
 
-    const closeTag = `</${tagName}>`;
+    const closeTag = `</${actualTagName}>`;
     const closeIdx = xml.indexOf(closeTag, openEnd + 1);
     if (closeIdx < 0) return xml;
     return xml.slice(0, openIdx) + openTag + xml.slice(openEnd + 1, closeIdx) + addedItemsXml + xml.slice(closeIdx);
@@ -2422,7 +2473,7 @@ export default function App() {
 
   const createStylesManager = (rawStylesXml: string | null): StylesManager => {
     const baseStylesXml =
-      rawStylesXml ||
+      (rawStylesXml ? rawStylesXml.replace(/^\uFEFF/, '') : null) ||
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
         '<fonts count="1"><font><sz val="10.5"/><name val="Calibri"/></font></fonts>' +
@@ -2434,10 +2485,10 @@ export default function App() {
 
     const parser = new DOMParser();
     const stylesDoc = parser.parseFromString(baseStylesXml, 'application/xml');
-    const fontsEl = stylesDoc.getElementsByTagName('fonts')[0];
-    const fillsEl = stylesDoc.getElementsByTagName('fills')[0];
-    const bordersEl = stylesDoc.getElementsByTagName('borders')[0];
-    const cellXfsEl = stylesDoc.getElementsByTagName('cellXfs')[0];
+    const fontsEl = getXmlElementsByLocalName(stylesDoc, 'fonts')[0];
+    const fillsEl = getXmlElementsByLocalName(stylesDoc, 'fills')[0];
+    const bordersEl = getXmlElementsByLocalName(stylesDoc, 'borders')[0];
+    const cellXfsEl = getXmlElementsByLocalName(stylesDoc, 'cellXfs')[0];
 
     if (!fontsEl || !fillsEl || !bordersEl || !cellXfsEl) {
       return {
@@ -2461,11 +2512,11 @@ export default function App() {
       };
     }
 
-    const baseFontCount = fontsEl.getElementsByTagName('font').length;
-    const baseFillCount = fillsEl.getElementsByTagName('fill').length;
-    const baseBorderCount = bordersEl.getElementsByTagName('border').length;
-    const cellStyleXfsEl = stylesDoc.getElementsByTagName('cellStyleXfs')[0];
-    const hasCellStyleXfs = Boolean(cellStyleXfsEl && cellStyleXfsEl.getElementsByTagName('xf').length > 0);
+    const baseFontCount = getXmlElementsByLocalName(fontsEl, 'font').length;
+    const baseFillCount = getXmlElementsByLocalName(fillsEl, 'fill').length;
+    const baseBorderCount = getXmlElementsByLocalName(bordersEl, 'border').length;
+    const cellStyleXfsEl = getXmlElementsByLocalName(stylesDoc, 'cellStyleXfs')[0];
+    const hasCellStyleXfs = Boolean(cellStyleXfsEl && getXmlElementsByLocalName(cellStyleXfsEl, 'xf').length > 0);
     const xfIdAttr = hasCellStyleXfs ? ' xfId="0"' : '';
 
     const origXfMeta: Array<{ numFmtId: number; fontId: number; fillId: number; alignmentXml: string }> = [];
@@ -3091,12 +3142,13 @@ export default function App() {
   };
 
   const patchMainCohortSheetXml = (
-    rawSheetXml: string,
+    rawSheetXmlInput: string,
     enrichedRows: MainCohortEnrichedRow[],
     sstIndices: [number, number, number, number],
     emptySstSet: Set<string>,
     stylesInfo: StylesManager
   ): string => {
+    const rawSheetXml = rawSheetXmlInput.replace(/^\uFEFF/, '');
     const sdStart = rawSheetXml.indexOf('<sheetData');
     if (sdStart < 0) return rawSheetXml;
     const sdOpenEnd = rawSheetXml.indexOf('>', sdStart);
@@ -3108,10 +3160,12 @@ export default function App() {
 
     const enrichedByRowNum = new Map<number, MainCohortEnrichedRow>();
     let maxRowNum = 1;
+    let explicitHeaderRowNum: number | null = null;
     for (let i = 0; i < enrichedRows.length; i++) {
       const r = enrichedRows[i];
       const rn = r.rowIndex + 1;
       enrichedByRowNum.set(rn, r);
+      if (r.isHeader && explicitHeaderRowNum === null) explicitHeaderRowNum = rn;
       if (rn > maxRowNum) maxRowNum = rn;
     }
 
@@ -3119,18 +3173,21 @@ export default function App() {
     if (isEmptySheetData) {
       prefix = prefix.slice(0, -2) + '>';
     }
-    const suffix = rawSheetXml.slice(sdEnd);
+    const suffix = rawSheetXml
+      .slice(sdEnd)
+      .replace(/<(?:[a-z0-9_]+:)?tableParts\b[^>]*\/>|<(?:[a-z0-9_]+:)?tableParts\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?tableParts>/gi, '');
 
-    const dimMatch = /<dimension\s+ref="([^"]+)"\s*\/>/.exec(prefix);
+    const dimRegex = /<dimension\b[^>]*?(?:\/>|><\/dimension>)/;
+    const dimMatch = /<dimension\b[^>]*\bref="([^"]+)"/.exec(prefix);
     if (dimMatch) {
       const parts = dimMatch[1].split(':');
       const endRef = parts[1] || parts[0] || 'A1';
-      const endRefMatch = /^([A-Z]+)(\d+)$/.exec(endRef);
-      const origEndCol = endRefMatch ? colLettersToIndex(endRefMatch[1]) : 0;
+      const endRefMatch = /^([A-Za-z]+)(\d+)$/.exec(endRef);
+      const origEndCol = endRefMatch ? colLettersToIndex(endRefMatch[1].toUpperCase()) : 0;
       const origEndRow = endRefMatch ? Number(endRefMatch[2]) : 1;
       const finalEndCol = indexToColLetters(Math.max(origEndCol, 29));
       const finalEndRow = Math.max(origEndRow, maxRowNum);
-      prefix = prefix.replace(dimMatch[0], `<dimension ref="A1:${finalEndCol}${finalEndRow}"/>`);
+      prefix = prefix.replace(dimRegex, `<dimension ref="A1:${finalEndCol}${finalEndRow}"/>`);
     }
 
     const freezeXml =
@@ -3141,23 +3198,26 @@ export default function App() {
     if (/<sheetViews\b[^>]*\/>|<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/.test(prefix)) {
       prefix = prefix.replace(/<sheetViews\b[^>]*\/>|<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/, freezeXml);
     } else {
-      const insertAt = prefix.indexOf('<sheetFormatPr');
-      const idx = insertAt >= 0 ? insertAt : prefix.indexOf('<cols') >= 0 ? prefix.indexOf('<cols') : prefix.indexOf('<sheetData');
-      prefix = prefix.slice(0, idx) + freezeXml + prefix.slice(idx);
+      const sfIdx = prefix.indexOf('<sheetFormatPr');
+      const colsIdx = prefix.indexOf('<cols');
+      const sdIdx = prefix.indexOf('<sheetData');
+      const candidates = [sfIdx, colsIdx, sdIdx].filter(i => i >= 0);
+      const insertAt = candidates.length > 0 ? Math.min(...candidates) : sdIdx;
+      prefix = prefix.slice(0, insertAt) + freezeXml + prefix.slice(insertAt);
     }
 
-    const aaAdColDefs: Array<{ min: number; xml: string }> = [
-      { min: 27, xml: '<col min="27" max="27" width="16" customWidth="1"/>' },
-      { min: 28, xml: '<col min="28" max="28" width="24" customWidth="1"/>' },
-      { min: 29, xml: '<col min="29" max="29" width="24" customWidth="1"/>' },
-      { min: 30, xml: '<col min="30" max="30" width="20" customWidth="1"/>' },
+    const aaAdColDefs: Array<{ min: number; max: number; attrs: string }> = [
+      { min: 27, max: 27, attrs: ' min="27" max="27" width="16" customWidth="1"' },
+      { min: 28, max: 28, attrs: ' min="28" max="28" width="24" customWidth="1"' },
+      { min: 29, max: 29, attrs: ' min="29" max="29" width="24" customWidth="1"' },
+      { min: 30, max: 30, attrs: ' min="30" max="30" width="20" customWidth="1"' },
     ];
     const colsRegex = /<cols\b[^>]*\/>|<cols\b[^>]*>[\s\S]*?<\/cols>/;
     if (colsRegex.test(prefix)) {
       prefix = prefix.replace(colsRegex, fullCols => {
         const innerMatch = /<cols\b[^>]*>([\s\S]*?)<\/cols>/.exec(fullCols);
         const innerCols = innerMatch ? innerMatch[1] : '';
-        const merged: Array<{ min: number; xml: string }> = [...aaAdColDefs];
+        const merged: Array<{ min: number; max: number; attrs: string }> = [...aaAdColDefs];
         const colTagRegex = /<col\b([^>]*?)(?:\/>|><\/col>)/g;
         let cm: RegExpExecArray | null;
         while ((cm = colTagRegex.exec(innerCols)) !== null) {
@@ -3167,40 +3227,51 @@ export default function App() {
           if (!minM || !maxM) continue;
           const cMin = Number(minM[1]);
           const cMax = Number(maxM[1]);
-          if (!Number.isFinite(cMin) || !Number.isFinite(cMax) || cMin > cMax) continue;
+          if (!Number.isFinite(cMin) || !Number.isFinite(cMax) || cMin < 1 || cMin > cMax) continue;
           if (cMax < 27 || cMin > 30) {
-            merged.push({ min: cMin, xml: `<col${attrs}/>` });
+            merged.push({ min: cMin, max: cMax, attrs });
           } else {
             if (cMin < 27) {
-              const leftAttrs = attrs.replace(/\bmax="\d+"/, 'max="26"');
-              merged.push({ min: cMin, xml: `<col${leftAttrs}/>` });
+              merged.push({ min: cMin, max: 26, attrs: attrs.replace(/\bmax="\d+"/, 'max="26"') });
             }
             if (cMax > 30) {
-              const rightAttrs = attrs.replace(/\bmin="\d+"/, 'min="31"');
-              merged.push({ min: 31, xml: `<col${rightAttrs}/>` });
+              merged.push({ min: 31, max: cMax, attrs: attrs.replace(/\bmin="\d+"/, 'min="31"') });
             }
           }
         }
-        merged.sort((a, b) => a.min - b.min);
-        return `<cols>${merged.map(m => m.xml).join('')}</cols>`;
+        merged.sort((a, b) => a.min - b.min || a.max - b.max);
+        const normalizedCols: string[] = [];
+        let prevMax = 0;
+        for (const item of merged) {
+          let nextMin = item.min;
+          if (nextMin <= prevMax) nextMin = prevMax + 1;
+          if (nextMin > item.max) continue;
+          let finalAttrs = item.attrs;
+          if (nextMin !== item.min) {
+            finalAttrs = finalAttrs.replace(/\bmin="\d+"/, `min="${nextMin}"`);
+          }
+          normalizedCols.push(`<col${finalAttrs}/>`);
+          prevMax = item.max;
+        }
+        return `<cols>${normalizedCols.join('')}</cols>`;
       });
     } else {
       const sdIdx = prefix.indexOf('<sheetData');
       prefix =
         prefix.slice(0, sdIdx) +
-        `<cols><col min="1" max="1" width="18" customWidth="1"/>${aaAdColDefs.map(c => c.xml).join('')}</cols>` +
+        `<cols><col min="1" max="1" width="18" customWidth="1"/>${aaAdColDefs.map(c => `<col${c.attrs}/>`).join('')}</cols>` +
         prefix.slice(sdIdx);
     }
 
     const outParts: string[] = [prefix];
     const [sstAA, sstAB, sstAC, sstAD] = sstIndices;
-    const headerAaAdXml =
-      `<c r="AA1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAA}</v></c>` +
-      `<c r="AB1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAB}</v></c>` +
-      `<c r="AC1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAC}</v></c>` +
-      `<c r="AD1" t="s" s="${stylesInfo.headerXfId}"><v>${sstAD}</v></c>`;
+    const buildHeaderAaAdXml = (rn: number) =>
+      `<c r="AA${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAA}</v></c>` +
+      `<c r="AB${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAB}</v></c>` +
+      `<c r="AC${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAC}</v></c>` +
+      `<c r="AD${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAD}</v></c>`;
 
-    let wroteRow1 = false;
+    let wroteHeaderRow = false;
     let headerMaxColBeforeAA = 0;
     let headerMaxColAfterAD = -1;
     let maxEmittedCol = 29;
@@ -3236,8 +3307,8 @@ export default function App() {
         const rInner = rawSheetXml.slice(rOpenEnd + 1, rClose);
         cursor = rClose + 6;
 
-        const enriched = rowNum === 1 ? undefined : enrichedByRowNum.get(rowNum);
-        const isRowHeader = rowNum === 1 || Boolean(enriched?.isHeader);
+        const enriched = enrichedByRowNum.get(rowNum);
+        const isRowHeader = explicitHeaderRowNum !== null ? rowNum === explicitHeaderRowNum : rowNum === 1;
         const hasDnd = Boolean(
           !isRowHeader &&
           enriched &&
@@ -3276,12 +3347,11 @@ export default function App() {
             cCursor = cClose + 4;
           }
 
-          if (!hasWorksheetCellData(openTag, inner, emptySstSet)) continue;
-
-          const refMatch = /\br="([A-Z]+)\d+"/.exec(openTag);
-          const colIdx = refMatch ? colLettersToIndex(refMatch[1]) : seqColIdx;
+          const refMatch = /\br="([A-Za-z]+)\d+"/i.exec(openTag);
+          const colIdx = refMatch ? colLettersToIndex(refMatch[1].toUpperCase()) : seqColIdx;
           seqColIdx = colIdx + 1;
 
+          if (!hasWorksheetCellData(openTag, inner, emptySstSet)) continue;
           if (colIdx >= 26 && colIdx <= 29) continue;
 
           rowHasAnyData = true;
@@ -3294,7 +3364,10 @@ export default function App() {
             }
           }
 
-          let finalOpenTag = openTag;
+          const cellCoord = `${indexToColLetters(colIdx)}${rowNum}`;
+          let finalOpenTag = /\br="[A-Za-z]+\d+"/i.test(openTag)
+            ? openTag.replace(/\br="[A-Za-z]+\d+"/i, `r="${cellCoord}"`)
+            : openTag.slice(0, -1) + ` r="${cellCoord}">`;
           const isNumeric =
             !finalOpenTag.includes('t="s"') &&
             !finalOpenTag.includes('t="str"') &&
@@ -3364,11 +3437,9 @@ export default function App() {
         }
 
         let aaAdXml = '';
-        if (rowNum === 1) {
-          wroteRow1 = true;
-          aaAdXml = headerAaAdXml;
-        } else if (enriched?.isHeader) {
-          aaAdXml = headerAaAdXml;
+        if (isRowHeader) {
+          wroteHeaderRow = true;
+          aaAdXml = buildHeaderAaAdXml(rowNum);
         } else if (hasDnd && enriched) {
           const hlXf = stylesInfo.highlightLookupXfId;
           aaAdXml =
@@ -3396,14 +3467,16 @@ export default function App() {
       if (chunk) outParts.push(chunk);
     }
 
-    if (!wroteRow1) {
-      outParts.splice(1, 0, `<row r="1">${headerAaAdXml}</row>`);
+    if (!wroteHeaderRow) {
+      outParts.splice(1, 0, `<row r="1">${buildHeaderAaAdXml(1)}</row>`);
     }
 
-    outParts[0] = outParts[0].replace(
-      /<dimension\s+ref="[^"]*"\s*\/>/,
-      `<dimension ref="A1:${indexToColLetters(Math.max(maxEmittedCol, 29))}${Math.max(maxEmittedRow, 1)}"/>`
-    );
+    if (dimRegex.test(outParts[0])) {
+      outParts[0] = outParts[0].replace(
+        dimRegex,
+        `<dimension ref="A1:${indexToColLetters(Math.max(maxEmittedCol, 29))}${Math.max(maxEmittedRow, 1)}"/>`
+      );
+    }
 
     outParts.push(isEmptySheetData ? '</sheetData>' + suffix : suffix);
     return outParts.join('');
@@ -3504,36 +3577,42 @@ export default function App() {
     const dec = new TextDecoder();
     const enc = new TextEncoder();
 
-    const byName = new Map<string, ZipEntryData>();
+    const byNameLower = new Map<string, ZipEntryData>();
     const filteredEntries: ZipEntryData[] = [];
     const removedPartPaths: string[] = [];
 
     for (const entry of zipEntries) {
-      const lower = entry.name.toLowerCase();
+      const normName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (normName !== entry.name) {
+        entry.name = normName;
+        entry.nameBytes = enc.encode(normName);
+      }
+      const lower = normName.toLowerCase();
       if (
         lower === 'xl/calcchain.xml' ||
         lower.startsWith('xl/printersettings/') ||
-        lower.startsWith('docprops/thumbnail.')
+        lower.startsWith('docprops/thumbnail.') ||
+        lower.startsWith('xl/tables/')
       ) {
-        removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
+        removedPartPaths.push('/' + normName);
         continue;
       }
-      byName.set(entry.name, entry);
+      byNameLower.set(lower, entry);
       filteredEntries.push(entry);
     }
 
-    const workbookEntry = byName.get('xl/workbook.xml');
-    const relsEntry = byName.get('xl/_rels/workbook.xml.rels');
-    const contentTypesEntry = byName.get('[Content_Types].xml');
+    const workbookEntry = byNameLower.get('xl/workbook.xml');
+    const relsEntry = byNameLower.get('xl/_rels/workbook.xml.rels');
+    const contentTypesEntry = byNameLower.get('[Content_Types].xml'.toLowerCase());
     if (!workbookEntry || !relsEntry || !contentTypesEntry) return null;
 
-    let workbookXml = dec.decode(workbookEntry.rawData);
-    let relsXml = dec.decode(relsEntry.rawData);
-    let contentTypesXml = dec.decode(contentTypesEntry.rawData);
+    let workbookXml = dec.decode(workbookEntry.rawData).replace(/^\uFEFF/, '');
+    let relsXml = dec.decode(relsEntry.rawData).replace(/^\uFEFF/, '');
+    let contentTypesXml = dec.decode(contentTypesEntry.rawData).replace(/^\uFEFF/, '');
 
     const parser = new DOMParser();
     const wbDoc = parser.parseFromString(workbookXml, 'application/xml');
-    const sheetEls = wbDoc.getElementsByTagName('sheet');
+    const sheetEls = getXmlElementsByLocalName(wbDoc, 'sheet');
 
     interface OrigSheetMeta {
       origIdx: number;
@@ -3553,6 +3632,7 @@ export default function App() {
       const rid =
         s.getAttribute('r:id') ||
         s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+        s.getAttribute('id') ||
         '';
       const numId = Number(sheetId) || 0;
       if (numId > maxSheetId) maxSheetId = numId;
@@ -3569,7 +3649,8 @@ export default function App() {
       origSheets.find(s => s.name === mainCohortSheetName) ||
       origSheets.find(s => s.name.trim().toLowerCase() === 'main_cohort') ||
       null;
-    if (!mainOrig || !mainOrig.path || !byName.has(mainOrig.path)) return null;
+    const mainEntry = mainOrig?.path ? byNameLower.get(mainOrig.path.toLowerCase()) : undefined;
+    if (!mainOrig || !mainOrig.path || !mainEntry) return null;
 
     const sbuCandidates = origSheets.filter(
       s => s.rid !== mainOrig.rid && s.name.trim().toLowerCase() !== 'dnd' && isSbuSummarySheetName(s.name)
@@ -3585,10 +3666,10 @@ export default function App() {
       null;
 
     const dndData = buildDndTabData();
-    const stylesEntry = byName.get('xl/styles.xml');
+    const stylesEntry = byNameLower.get('xl/styles.xml');
     const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
 
-    const sstEntry = byName.get('xl/sharedStrings.xml');
+    const sstEntry = byNameLower.get('xl/sharedstrings.xml');
     const sstResult = appendSharedStringsXml(
       sstEntry ? dec.decode(sstEntry.rawData) : null,
       dndData.headers
@@ -3600,14 +3681,14 @@ export default function App() {
         versionMade: 20,
         versionNeed: 20,
         modTime: 0,
-        modDate: 0,
+        modDate: 0x0021,
         intAttr: 0,
         extAttr: 0,
         name: 'xl/sharedStrings.xml',
         nameBytes: enc.encode('xl/sharedStrings.xml'),
         rawData: enc.encode(sstResult.xml),
       };
-      byName.set('xl/sharedStrings.xml', newSstEntry);
+      byNameLower.set('xl/sharedstrings.xml', newSstEntry);
       filteredEntries.push(newSstEntry);
     }
 
@@ -3620,11 +3701,11 @@ export default function App() {
 
     const allocateNewSheetSlot = () => {
       let sheetNum = 1;
-      while (byName.has(`xl/worksheets/sheet${sheetNum}.xml`)) sheetNum++;
+      while (byNameLower.has(`xl/worksheets/sheet${sheetNum}.xml`)) sheetNum++;
       const path = `xl/worksheets/sheet${sheetNum}.xml`;
 
       let ridNum = 1;
-      while (new RegExp(`\\bId="rId${ridNum}"`).test(relsXml)) ridNum++;
+      while (new RegExp(`\\bId\\s*=\\s*["']rId${ridNum}["']`, 'i').test(relsXml)) ridNum++;
       const rid = `rId${ridNum}`;
       maxSheetId += 1;
       const sheetId = String(maxSheetId);
@@ -3632,13 +3713,12 @@ export default function App() {
     };
 
     // 1. Patch main_cohort XML
-    const mainCohortEntry = byName.get(mainOrig.path)!;
     const cleanKeptSheetPr = (xml: string) =>
       xml.replace(/<pageSetup\b([^>]*)\br:id="[^"]*"([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
-    mainCohortEntry.rawData = enc.encode(
+    mainEntry.rawData = enc.encode(
       cleanKeptSheetPr(
         patchMainCohortSheetXml(
-          dec.decode(mainCohortEntry.rawData),
+          dec.decode(mainEntry.rawData),
           enrichedRows,
           sstTuple,
           sstResult.emptySstSet,
@@ -3652,7 +3732,7 @@ export default function App() {
     let sbuRid: string;
     let sbuPath: string;
     const sbuBytes = buildSbuYearSummarySheetXml(enrichedRows, stylesManager);
-    const sbuOrigEntry = sbuOrig?.path ? byName.get(sbuOrig.path) : undefined;
+    const sbuOrigEntry = sbuOrig?.path ? byNameLower.get(sbuOrig.path.toLowerCase()) : undefined;
     if (sbuOrig && sbuOrig.path && sbuOrigEntry) {
       sbuSheetId = sbuOrig.sheetId;
       sbuRid = sbuOrig.rid;
@@ -3678,23 +3758,25 @@ export default function App() {
         versionMade: 20,
         versionNeed: 20,
         modTime: 0,
-        modDate: 0,
+        modDate: 0x0021,
         intAttr: 0,
         extAttr: 0,
         name: sbuPath,
         nameBytes: enc.encode(sbuPath),
         rawData: sbuBytes,
       };
-      byName.set(sbuPath, sbuEntry);
+      byNameLower.set(sbuPath.toLowerCase(), sbuEntry);
       filteredEntries.push(sbuEntry);
       relsXml = relsXml.replace(
         '</Relationships>',
         `<Relationship Id="${sbuRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/></Relationships>`
       );
-      contentTypesXml = contentTypesXml.replace(
-        '</Types>',
-        `<Override PartName="/${sbuPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
-      );
+      if (!contentTypesXml.toLowerCase().includes('/' + sbuPath.toLowerCase())) {
+        contentTypesXml = contentTypesXml.replace(
+          '</Types>',
+          `<Override PartName="/${sbuPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
+        );
+      }
     }
 
     // 3. Build or overwrite Dnd tab XML
@@ -3710,7 +3792,7 @@ export default function App() {
     let dndSheetId: string;
     let dndRid: string;
     let dndPath: string;
-    const dndOrigEntry = dndOrig?.path ? byName.get(dndOrig.path) : undefined;
+    const dndOrigEntry = dndOrig?.path ? byNameLower.get(dndOrig.path.toLowerCase()) : undefined;
     if (dndOrig && dndOrig.path && dndOrigEntry) {
       dndSheetId = dndOrig.sheetId;
       dndRid = dndOrig.rid;
@@ -3736,23 +3818,25 @@ export default function App() {
         versionMade: 20,
         versionNeed: 20,
         modTime: 0,
-        modDate: 0,
+        modDate: 0x0021,
         intAttr: 0,
         extAttr: 0,
         name: dndPath,
         nameBytes: enc.encode(dndPath),
         rawData: dndBytes,
       };
-      byName.set(dndPath, dndEntry);
+      byNameLower.set(dndPath.toLowerCase(), dndEntry);
       filteredEntries.push(dndEntry);
       relsXml = relsXml.replace(
         '</Relationships>',
         `<Relationship Id="${dndRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/></Relationships>`
       );
-      contentTypesXml = contentTypesXml.replace(
-        '</Types>',
-        `<Override PartName="/${dndPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
-      );
+      if (!contentTypesXml.toLowerCase().includes('/' + dndPath.toLowerCase())) {
+        contentTypesXml = contentTypesXml.replace(
+          '</Types>',
+          `<Override PartName="/${dndPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
+        );
+      }
     }
 
     // Finalize styles.xml AFTER all sheets (including highlight & bordered XFs) have been processed
@@ -3764,14 +3848,14 @@ export default function App() {
         versionMade: 20,
         versionNeed: 20,
         modTime: 0,
-        modDate: 0,
+        modDate: 0x0021,
         intAttr: 0,
         extAttr: 0,
         name: 'xl/styles.xml',
         nameBytes: enc.encode('xl/styles.xml'),
         rawData: enc.encode(finalizedStylesXml),
       };
-      byName.set('xl/styles.xml', newStyles);
+      byNameLower.set('xl/styles.xml', newStyles);
       filteredEntries.push(newStyles);
     }
 
@@ -3833,20 +3917,28 @@ export default function App() {
       if (lower.startsWith('xl/worksheets/_rels/') && lower.endsWith('.rels')) {
         const cleanedRel = dec
           .decode(entry.rawData)
+          .replace(/^\uFEFF/, '')
           .replace(/<Relationship\b[^>]*printerSettings[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
           .replace(/<Relationship\b[^>]*pivotTable[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
           .replace(/<Relationship\b[^>]*slicer[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
-          .replace(/<Relationship\b[^>]*timeline[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+          .replace(/<Relationship\b[^>]*timeline[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*relationships\/table"[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+        if (!/<Relationship\b/i.test(cleanedRel)) {
+          removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
+          continue;
+        }
         entry.rawData = enc.encode(cleanedRel);
       }
       finalEntries.push(entry);
     }
 
     // Ensure xmlns:r is declared on <workbook> since <sheets> uses r:id
-    if (!/\bxmlns:r=/.test(workbookXml)) {
+    const wbTagMatch = /<([A-Za-z0-9_]+:)?workbook\b/.exec(workbookXml);
+    const wbPfx = wbTagMatch && wbTagMatch[1] ? wbTagMatch[1] : '';
+    if (!/\bxmlns:r=/.test(workbookXml) && wbTagMatch) {
       workbookXml = workbookXml.replace(
-        /<workbook\b/,
-        '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        /<(?:[A-Za-z0-9_]+:)?workbook\b/,
+        `<${wbPfx}workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`
       );
     }
 
@@ -3858,28 +3950,29 @@ export default function App() {
 
     // Enforce exact 3-tab <sheets> order: main_cohort, SBU Year Summary, Dnd
     const exactSheetsXml =
-      '<sheets>' +
-      `<sheet name="main_cohort" sheetId="${mainOrig.sheetId}" r:id="${mainOrig.rid}"/>` +
-      `<sheet name="SBU Year Summary" sheetId="${sbuSheetId}" r:id="${sbuRid}"/>` +
-      `<sheet name="Dnd" sheetId="${dndSheetId}" r:id="${dndRid}"/>` +
-      '</sheets>';
-    workbookXml = workbookXml.replace(/<sheets>[\s\S]*?<\/sheets>/, exactSheetsXml);
+      `<${wbPfx}sheets>` +
+      `<${wbPfx}sheet name="main_cohort" sheetId="${mainOrig.sheetId}" r:id="${mainOrig.rid}"/>` +
+      `<${wbPfx}sheet name="SBU Year Summary" sheetId="${sbuSheetId}" r:id="${sbuRid}"/>` +
+      `<${wbPfx}sheet name="Dnd" sheetId="${dndSheetId}" r:id="${dndRid}"/>` +
+      `</${wbPfx}sheets>`;
+    workbookXml = workbookXml.replace(/<(?:[A-Za-z0-9_]+:)?sheets\b[^>]*>[\s\S]*?<\/(?:[A-Za-z0-9_]+:)?sheets>/, exactSheetsXml);
 
     // Reset activeTab="0" so workbook opens cleanly on main_cohort
-    workbookXml = workbookXml.replace(/<workbookView\b([^>]*)\/>/g, (_, attrs: string) => {
+    workbookXml = workbookXml.replace(/<((?:[A-Za-z0-9_]+:)?workbookView)\b([^>]*?)(?:\/>|><\/(?:[A-Za-z0-9_]+:)?workbookView>)/g, (_, tagName: string, attrs: string) => {
       let next = attrs.replace(/\bactiveTab="\d+"/g, 'activeTab="0"').replace(/\bfirstSheet="\d+"/g, 'firstSheet="0"');
       if (!/\bactiveTab="/.test(next)) next += ' activeTab="0"';
-      return `<workbookView${next}/>`;
+      return `<${tagName}${next}/>`;
     });
 
     // Clean or remap <definedNames> for removed/reordered sheets
-    workbookXml = workbookXml.replace(/<definedNames>([\s\S]*?)<\/definedNames>/g, (_, innerDns: string) => {
+    workbookXml = workbookXml.replace(/<((?:[A-Za-z0-9_]+:)?definedNames)\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?definedNames>/g, (_, dnsTag: string, innerDns: string) => {
       const keptDns: string[] = [];
-      const dnRegex = /<definedName\b([^>]*)>([\s\S]*?)<\/definedName>/g;
+      const dnRegex = /<((?:[A-Za-z0-9_]+:)?definedName)\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?definedName>/g;
       let m: RegExpExecArray | null;
       while ((m = dnRegex.exec(innerDns)) !== null) {
-        let attrs = m[1];
-        const body = m[2];
+        const dnTag = m[1];
+        let attrs = m[2];
+        const body = m[3];
         const localMatch = /\blocalSheetId="(\d+)"/.exec(attrs);
         if (localMatch) {
           const oldIdx = Number(localMatch[1]);
@@ -3893,22 +3986,22 @@ export default function App() {
           return new RegExp(`(?:'${esc}'|\\b${esc})!`, 'i').test(body);
         });
         if (refsDropped) continue;
-        keptDns.push(`<definedName${attrs}>${body}</definedName>`);
+        keptDns.push(`<${dnTag}${attrs}>${body}</${dnTag}>`);
       }
-      return keptDns.length > 0 ? `<definedNames>${keptDns.join('')}</definedNames>` : '';
+      return keptDns.length > 0 ? `<${dnsTag}>${keptDns.join('')}</${dnsTag}>` : '';
     });
 
     // Register sharedStrings.xml if it was newly created
     if (sstResult.createdNew) {
       if (!relsXml.includes('relationships/sharedStrings')) {
         let ridNum = 1;
-        while (new RegExp(`\\bId="rId${ridNum}"`).test(relsXml)) ridNum++;
+        while (new RegExp(`\\bId\\s*=\\s*["']rId${ridNum}["']`, 'i').test(relsXml)) ridNum++;
         relsXml = relsXml.replace(
           '</Relationships>',
           `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`
         );
       }
-      if (!contentTypesXml.includes('/xl/sharedStrings.xml')) {
+      if (!contentTypesXml.toLowerCase().includes('/xl/sharedstrings.xml')) {
         contentTypesXml = contentTypesXml.replace(
           '</Types>',
           '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'
@@ -3917,15 +4010,17 @@ export default function App() {
     }
 
     // Ensure fullCalcOnLoad="1" so SBU Year Summary formulas recalculate automatically on open
-    if (/<calcPr\b[^>]*\/>/.test(workbookXml)) {
-      workbookXml = workbookXml.replace(/<calcPr\b([^>]*)\/>/, (_, attrs: string) => {
+    if (/<(?:[A-Za-z0-9_]+:)?calcPr\b[^>]*?(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/.test(workbookXml)) {
+      workbookXml = workbookXml.replace(/<((?:[A-Za-z0-9_]+:)?calcPr)\b([^>]*?)(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/, (_, calcTag: string, attrs: string) => {
         if (/\bfullCalcOnLoad="/.test(attrs)) {
-          return `<calcPr${attrs.replace(/\bfullCalcOnLoad="[^"]*"/, 'fullCalcOnLoad="1"')}/>`;
+          return `<${calcTag}${attrs.replace(/\bfullCalcOnLoad="[^"]*"/, 'fullCalcOnLoad="1"')}/>`;
         }
-        return `<calcPr${attrs} fullCalcOnLoad="1"/>`;
+        return `<${calcTag}${attrs} fullCalcOnLoad="1"/>`;
       });
-    } else if (workbookXml.includes('</workbook>')) {
-      workbookXml = workbookXml.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>');
+    } else if (new RegExp(`<${wbPfx}extLst\\b`).test(workbookXml)) {
+      workbookXml = workbookXml.replace(new RegExp(`<${wbPfx}extLst\\b`), `<${wbPfx}calcPr fullCalcOnLoad="1"/><${wbPfx}extLst`);
+    } else if (workbookXml.includes(`</${wbPfx}workbook>`)) {
+      workbookXml = workbookXml.replace(`</${wbPfx}workbook>`, `<${wbPfx}calcPr fullCalcOnLoad="1"/></${wbPfx}workbook>`);
     }
 
     // Clean removed part overrides from [Content_Types].xml
@@ -3962,23 +4057,59 @@ export default function App() {
 
       const dec = new TextDecoder();
       const enc = new TextEncoder();
-      const byName = new Map<string, ZipEntryData>();
-      for (const entry of rawEntries) byName.set(entry.name, entry);
+      const byNameLower = new Map<string, ZipEntryData>();
+      for (const entry of rawEntries) byNameLower.set(entry.name.toLowerCase(), entry);
 
-      const workbookEntry = byName.get('xl/workbook.xml');
-      const relsEntry = byName.get('xl/_rels/workbook.xml.rels');
-      const stylesEntry = byName.get('xl/styles.xml');
-      const sstEntry = byName.get('xl/sharedStrings.xml');
+      const workbookEntry = byNameLower.get('xl/workbook.xml');
+      const relsEntry = byNameLower.get('xl/_rels/workbook.xml.rels');
+      const contentTypesEntry = byNameLower.get('[content_types].xml');
+      const stylesEntry = byNameLower.get('xl/styles.xml');
+      const sstEntry = byNameLower.get('xl/sharedstrings.xml');
 
       if (workbookEntry && relsEntry) {
         const workbookXml = dec.decode(workbookEntry.rawData);
-        const relsXml = dec.decode(relsEntry.rawData);
+        let relsXml = dec.decode(relsEntry.rawData);
         const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
 
         let sstResult: { xml: string; indices: number[]; emptySstSet: Set<string>; createdNew: boolean } | null = null;
         if (enrichedMainCohortRows && aaAdHeaders) {
           sstResult = appendSharedStringsXml(sstEntry ? dec.decode(sstEntry.rawData) : null, aaAdHeaders);
-          if (sstEntry) sstEntry.rawData = enc.encode(sstResult.xml);
+          if (sstEntry) {
+            sstEntry.rawData = enc.encode(sstResult.xml);
+          } else {
+            const newSst: ZipEntryData = {
+              versionMade: 20,
+              versionNeed: 20,
+              modTime: 0,
+              modDate: 0x0021,
+              intAttr: 0,
+              extAttr: 0,
+              name: 'xl/sharedStrings.xml',
+              nameBytes: enc.encode('xl/sharedStrings.xml'),
+              rawData: enc.encode(sstResult.xml),
+            };
+            byNameLower.set('xl/sharedstrings.xml', newSst);
+            rawEntries.push(newSst);
+            if (!relsXml.includes('relationships/sharedStrings')) {
+              let ridNum = 1;
+              while (new RegExp(`\\bId="rId${ridNum}"`).test(relsXml)) ridNum++;
+              relsXml = relsXml.replace(
+                '</Relationships>',
+                `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`
+              );
+              relsEntry.rawData = enc.encode(relsXml);
+            }
+            if (contentTypesEntry) {
+              let ctXml = dec.decode(contentTypesEntry.rawData);
+              if (!ctXml.toLowerCase().includes('/xl/sharedstrings.xml')) {
+                ctXml = ctXml.replace(
+                  '</Types>',
+                  '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'
+                );
+                contentTypesEntry.rawData = enc.encode(ctXml);
+              }
+            }
+          }
         }
         const emptySstSet = sstResult
           ? sstResult.emptySstSet
@@ -3988,7 +4119,7 @@ export default function App() {
 
         for (const sName of wb.SheetNames) {
           const sPath = resolveSheetXmlPath(workbookXml, relsXml, sName);
-          const sEntry = sPath ? byName.get(sPath) : undefined;
+          const sEntry = sPath ? byNameLower.get(sPath.toLowerCase()) : undefined;
           if (!sEntry) continue;
           if (formatMainCohortSheetName && sName === formatMainCohortSheetName) {
             if (enrichedMainCohortRows && sstResult) {
@@ -4008,6 +4139,17 @@ export default function App() {
             }
           } else if (isSbuSummarySheetName(sName) && enrichedMainCohortRows) {
             sEntry.rawData = buildSbuYearSummarySheetXml(enrichedMainCohortRows, stylesManager);
+          } else if (sName.trim().toLowerCase() === 'dnd' && enrichedMainCohortRows) {
+            const dndData = buildDndTabData();
+            sEntry.rawData = await buildDndSheetXml(
+              dndData.headers,
+              dndData.dndRows,
+              dndData.acqRows,
+              dndData.retRows,
+              dndData.orderedRows,
+              stylesManager.headerXfId,
+              stylesManager.intDataXfId
+            );
           } else if (isSbuSummarySheetName(sName) || sName.trim().toLowerCase() === 'dnd') {
             sEntry.rawData = enc.encode(
               processSbuSummarySheetXml(dec.decode(sEntry.rawData), emptySstSet, stylesManager)
