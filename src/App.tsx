@@ -42,6 +42,11 @@ interface MainCohortRow {
   rowIndex: number;
   msisdn: string;
   clmMapping: string;
+  lastServedYear: number | null;
+  isFemale: boolean;
+  hasSecondSbu: boolean;
+  hasThirdSbu: boolean;
+  hasFourthSbu: boolean;
   isHeader: boolean;
 }
 
@@ -49,6 +54,11 @@ interface MainCohortEnrichedRow {
   rowIndex: number;
   msisdn: string;
   clmMapping: string;
+  lastServedYear: number | null;
+  isFemale: boolean;
+  hasSecondSbu: boolean;
+  hasThirdSbu: boolean;
+  hasFourthSbu: boolean;
   isHeader: boolean;
   aa: string;
   ab: string;
@@ -179,6 +189,7 @@ export default function App() {
   const [newPriority, setNewPriority] = useState<number>(6);
 
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
 
   useEffect(() => {
@@ -749,21 +760,84 @@ export default function App() {
     const rows: MainCohortRow[] = [];
 
     let clmColIdx = -1;
+    let yearColIdx = -1;
+    let genderColIdx = -1;
+    let genderHeaderIsFemaleFlag = false;
+    let secondSbuColIdx = -1;
+    let thirdSbuColIdx = -1;
+    let fourthSbuColIdx = -1;
     let headerRowIdx = -1;
+
     const headerScanEnd = Math.min(range.e.r, range.s.r + 5);
     for (let r = range.s.r; r <= headerScanEnd; r++) {
+      let rowClm = -1;
+      let rowYear = -1;
+      let rowGender = -1;
+      let rowGenderFemaleFlag = false;
+      let rowSecond = -1;
+      let rowThird = -1;
+      let rowFourth = -1;
+      let hits = 0;
+
       for (let c = range.s.c; c <= range.e.c; c++) {
         const cellText = extractExactCellText(worksheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined);
         if (!cellText) continue;
         const norm = cellText.toLowerCase().replace(/[\s_-]+/g, '');
-        if (norm === 'clmmapping' || (norm.includes('clm') && norm.includes('mapping'))) {
-          clmColIdx = c;
-          headerRowIdx = r;
-          break;
+        if (rowClm < 0 && (norm === 'clmmapping' || (norm.includes('clm') && norm.includes('mapping')))) {
+          rowClm = c;
+          hits++;
+        } else if (rowYear < 0 && (norm === 'lastservedyear' || (norm.includes('last') && norm.includes('served') && norm.includes('year')))) {
+          rowYear = c;
+          hits++;
+        } else if (rowGender < 0 && (norm === 'gender' || norm === 'sex' || norm === 'female')) {
+          rowGender = c;
+          rowGenderFemaleFlag = norm === 'female';
+          hits++;
+        } else if (rowSecond < 0 && (norm === 'secondmainsbu' || norm === '2ndmainsbu' || (norm.includes('second') && norm.includes('sbu')))) {
+          rowSecond = c;
+          hits++;
+        } else if (rowThird < 0 && (norm === 'thirdmainsbu' || norm === '3rdmainsbu' || (norm.includes('third') && norm.includes('sbu')))) {
+          rowThird = c;
+          hits++;
+        } else if (rowFourth < 0 && (norm === 'fourthmainsbu' || norm === '4thmainsbu' || (norm.includes('fourth') && norm.includes('sbu')))) {
+          rowFourth = c;
+          hits++;
         }
       }
-      if (clmColIdx >= 0) break;
+
+      if (hits > 0 && (rowClm >= 0 || rowYear >= 0 || headerRowIdx < 0)) {
+        clmColIdx = rowClm;
+        yearColIdx = rowYear;
+        genderColIdx = rowGender;
+        genderHeaderIsFemaleFlag = rowGenderFemaleFlag;
+        secondSbuColIdx = rowSecond;
+        thirdSbuColIdx = rowThird;
+        fourthSbuColIdx = rowFourth;
+        headerRowIdx = r;
+        if (rowClm >= 0 && rowYear >= 0) break;
+      }
     }
+
+    const parseYearCell = (cell: XLSX.CellObject | undefined): number | null => {
+      if (!cell || cell.v === undefined || cell.v === null) return null;
+      if (typeof cell.v === 'number') {
+        if (cell.v >= 1900 && cell.v <= 2199) return Math.trunc(cell.v);
+        if (cell.v > 20000 && cell.v < 90000) {
+          const d = XLSX.SSF.parse_date_code(cell.v);
+          if (d && d.y >= 1900 && d.y <= 2199) return d.y;
+        }
+      }
+      const str = extractExactCellText(cell);
+      if (!str) return null;
+      if (/^(19|20|21)\d{2}$/.test(str)) return Number(str);
+      const m = /(19|20|21)\d{2}/.exec(str);
+      return m ? Number(m[0]) : null;
+    };
+
+    const hasSbuVal = (cell: XLSX.CellObject | undefined): boolean => {
+      const t = extractExactCellText(cell).toLowerCase();
+      return t !== '' && t !== '0' && t !== 'null' && t !== 'n/a' && t !== 'na' && t !== 'none' && t !== '-' && t !== 'false' && t !== 'no';
+    };
 
     let checkedHeader = false;
     for (let r = range.s.r; r <= range.e.r; r++) {
@@ -785,11 +859,41 @@ export default function App() {
         clmColIdx >= 0
           ? extractExactCellText(worksheet[XLSX.utils.encode_cell({ r, c: clmColIdx })] as XLSX.CellObject | undefined)
           : '';
+      const lastServedYear =
+        !isHeader && yearColIdx >= 0
+          ? parseYearCell(worksheet[XLSX.utils.encode_cell({ r, c: yearColIdx })] as XLSX.CellObject | undefined)
+          : null;
+
+      let isFemale = false;
+      if (!isHeader && genderColIdx >= 0) {
+        const gText = extractExactCellText(worksheet[XLSX.utils.encode_cell({ r, c: genderColIdx })] as XLSX.CellObject | undefined).toLowerCase();
+        isFemale = genderHeaderIsFemaleFlag
+          ? gText === 'female' || gText === 'f' || gText === '1' || gText === 'yes' || gText === 'y' || gText === 'true'
+          : gText === 'female' || gText === 'f';
+      }
+
+      const hasSecondSbu =
+        !isHeader && secondSbuColIdx >= 0
+          ? hasSbuVal(worksheet[XLSX.utils.encode_cell({ r, c: secondSbuColIdx })] as XLSX.CellObject | undefined)
+          : false;
+      const hasThirdSbu =
+        !isHeader && thirdSbuColIdx >= 0
+          ? hasSbuVal(worksheet[XLSX.utils.encode_cell({ r, c: thirdSbuColIdx })] as XLSX.CellObject | undefined)
+          : false;
+      const hasFourthSbu =
+        !isHeader && fourthSbuColIdx >= 0
+          ? hasSbuVal(worksheet[XLSX.utils.encode_cell({ r, c: fourthSbuColIdx })] as XLSX.CellObject | undefined)
+          : false;
 
       rows.push({
         rowIndex: r,
         msisdn: text,
         clmMapping,
+        lastServedYear,
+        isFemale,
+        hasSecondSbu,
+        hasThirdSbu,
+        hasFourthSbu,
         isHeader,
       });
     }
@@ -925,6 +1029,7 @@ export default function App() {
 
   const clearAllFiles = () => {
     setUploadedFilesMap(new Map());
+    setPendingFiles([]);
     setNoticeMsg(null);
     setErrorMsg(null);
     if (activePreviewTab === 'mainCohort') {
@@ -933,9 +1038,47 @@ export default function App() {
     }
   };
 
-  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+  const stageSelectedFiles = (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList || fileList.length === 0) return;
+    const incoming = Array.from(fileList);
+    setErrorMsg(null);
+    setPendingFiles(prev => {
+      const next = [...prev];
+      const byNameLower = new Map<string, number>();
+      for (let i = 0; i < next.length; i++) {
+        byNameLower.set(next[i].name.toLowerCase(), i);
+      }
+      for (let i = 0; i < incoming.length; i++) {
+        const f = incoming[i];
+        const key = f.name.toLowerCase();
+        const existingIdx = byNameLower.get(key);
+        if (existingIdx !== undefined) {
+          next[existingIdx] = f;
+        } else {
+          byNameLower.set(key, next.length);
+          next.push(f);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    stageSelectedFiles(e.target.files);
+    e.target.value = '';
+  };
+
+  const removePendingFile = (idx: number) => {
+    setPendingFiles(prev => prev.filter((_, i) => i !== idx));
+  };
+
+  const clearPendingFiles = () => {
+    setPendingFiles([]);
+  };
+
+  const processPendingUpload = async () => {
+    if (pendingFiles.length === 0) return;
+    const files = pendingFiles;
 
     setIsLoading(true);
     setErrorMsg(null);
@@ -1024,6 +1167,7 @@ export default function App() {
       }
 
       setUploadedFilesMap(newMap);
+      setPendingFiles([]);
       if (hasMainCohortFile) {
         setActivePreviewTab('mainCohort');
         setCurrentPage(1);
@@ -1329,6 +1473,11 @@ export default function App() {
           rowIndex: row.rowIndex,
           msisdn: row.msisdn,
           clmMapping: row.clmMapping,
+          lastServedYear: null,
+          isFemale: false,
+          hasSecondSbu: false,
+          hasThirdSbu: false,
+          hasFourthSbu: false,
           isHeader: true,
           aa: allDndLabel,
           ab: acqLabel,
@@ -1357,6 +1506,11 @@ export default function App() {
         rowIndex: row.rowIndex,
         msisdn: row.msisdn,
         clmMapping: row.clmMapping,
+        lastServedYear: row.lastServedYear,
+        isFemale: row.isFemale,
+        hasSecondSbu: row.hasSecondSbu,
+        hasThirdSbu: row.hasThirdSbu,
+        hasFourthSbu: row.hasFourthSbu,
         isHeader: false,
         aa: matched.aa,
         ab: matched.ab,
@@ -1935,8 +2089,8 @@ export default function App() {
         }
       }
       entries.push({
-        versionMade: re.versionMade || 20,
-        versionNeed: re.versionNeed || 20,
+        versionMade: 20,
+        versionNeed: 20,
         modTime: re.modTime || 0,
         modDate: re.modDate || 0,
         crc32,
@@ -2185,8 +2339,9 @@ export default function App() {
 
   const insertIntoXmlCollection = (xml: string, tagName: string, addedItemsXml: string, newCount: number): string => {
     if (!addedItemsXml) return xml;
-    const openIdx = xml.indexOf(`<${tagName}`);
-    if (openIdx < 0) return xml;
+    const openMatch = new RegExp(`<${tagName}(?=[\\s>/])`).exec(xml);
+    if (!openMatch) return xml;
+    const openIdx = openMatch.index;
     const openEnd = xml.indexOf('>', openIdx);
     if (openEnd < 0) return xml;
 
@@ -2254,7 +2409,14 @@ export default function App() {
     summaryNumXfId: number;
     summaryTotalXfId: number;
     highlightLookupXfId: number;
+    summaryYearXfId: number;
+    summaryPctXfId: number;
+    summarySubtotalXfId: number;
+    summaryTotalNumCommaXfId: number;
+    summaryTotalNumPlainXfId: number;
+    summaryTotalPctXfId: number;
     getHighlightXf: (origXfId: number, forceIntFmt: boolean) => number;
+    getBorderedXf: (origXfId: number, forceIntFmt: boolean) => number;
     finalize: () => string;
   }
 
@@ -2287,7 +2449,14 @@ export default function App() {
         summaryNumXfId: 0,
         summaryTotalXfId: 0,
         highlightLookupXfId: 0,
+        summaryYearXfId: 0,
+        summaryPctXfId: 0,
+        summarySubtotalXfId: 0,
+        summaryTotalNumCommaXfId: 0,
+        summaryTotalNumPlainXfId: 0,
+        summaryTotalPctXfId: 0,
         getHighlightXf: () => 0,
+        getBorderedXf: () => 0,
         finalize: () => baseStylesXml,
       };
     }
@@ -2295,8 +2464,11 @@ export default function App() {
     const baseFontCount = fontsEl.getElementsByTagName('font').length;
     const baseFillCount = fillsEl.getElementsByTagName('fill').length;
     const baseBorderCount = bordersEl.getElementsByTagName('border').length;
+    const cellStyleXfsEl = stylesDoc.getElementsByTagName('cellStyleXfs')[0];
+    const hasCellStyleXfs = Boolean(cellStyleXfsEl && cellStyleXfsEl.getElementsByTagName('xf').length > 0);
+    const xfIdAttr = hasCellStyleXfs ? ' xfId="0"' : '';
 
-    const origXfMeta: Array<{ numFmtId: number; fontId: number; alignmentXml: string }> = [];
+    const origXfMeta: Array<{ numFmtId: number; fontId: number; fillId: number; alignmentXml: string }> = [];
     const xfChildren = Array.from(cellXfsEl.children).filter(
       el => el.localName === 'xf' || el.tagName === 'xf'
     );
@@ -2304,6 +2476,7 @@ export default function App() {
       const xfEl = xfChildren[i];
       const numFmtId = Number(xfEl.getAttribute('numFmtId') || '0') || 0;
       const fontId = Number(xfEl.getAttribute('fontId') || '0') || 0;
+      const fillId = Number(xfEl.getAttribute('fillId') || '0') || 0;
       let alignmentXml = '';
       const alignEl = Array.from(xfEl.children).find(
         c => c.localName === 'alignment' || c.tagName === 'alignment'
@@ -2316,7 +2489,7 @@ export default function App() {
         }
         alignmentXml = attrs.length > 0 ? `<alignment ${attrs.join(' ')}/>` : '<alignment/>';
       }
-      origXfMeta.push({ numFmtId, fontId, alignmentXml });
+      origXfMeta.push({ numFmtId, fontId, fillId, alignmentXml });
     }
 
     const baseXfCount = origXfMeta.length;
@@ -2331,12 +2504,12 @@ export default function App() {
     const thinBorderId = baseBorderCount;
 
     const appendedFonts =
-      '<font><sz val="10.5"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>' +
+      '<font><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>' +
       '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>' +
-      '<font><b/><sz val="10.5"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>';
+      '<font><b/><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>';
     const appendedFills =
-      '<fill><patternFill patternType="solid"><fgColor rgb="FF351C75"/><bgColor indexed="64"/></patternFill></fill>' +
-      '<fill><patternFill patternType="solid"><fgColor rgb="FFEDE9FE"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FF26105B"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>' +
       '<fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/><bgColor indexed="64"/></patternFill></fill>';
     const appendedBorders =
       '<border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border>';
@@ -2348,37 +2521,75 @@ export default function App() {
     const summaryNumXfId = baseXfCount + 4;
     const summaryTotalXfId = baseXfCount + 5;
     const highlightLookupXfId = baseXfCount + 6;
+    const summaryYearXfId = baseXfCount + 7;
+    const summaryPctXfId = baseXfCount + 8;
+    const summarySubtotalXfId = baseXfCount + 9;
+    const summaryTotalNumCommaXfId = baseXfCount + 10;
+    const summaryTotalNumPlainXfId = baseXfCount + 11;
+    const summaryTotalPctXfId = baseXfCount + 12;
 
+    const STATIC_XF_COUNT = 13;
     const appendedStaticXfs =
-      `<xf numFmtId="0" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
-      `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>` +
-      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyBorder="1"/>` +
-      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
-      `<xf numFmtId="3" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>` +
-      `<xf numFmtId="0" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
-      `<xf numFmtId="0" fontId="${dataFontId}" fillId="${highlightFillId}" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>`;
+      `<xf numFmtId="0" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="0"${xfIdAttr} applyNumberFormat="1" applyFont="1"/>` +
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyBorder="1"/>` +
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>` +
+      `<xf numFmtId="3" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="0" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="0" fontId="${dataFontId}" fillId="${highlightFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1"/>` +
+      `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="9" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="0" fontId="${totalFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>` +
+      `<xf numFmtId="3" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="1" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="9" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`;
 
-    const dynamicHighlightXfs: string[] = [];
+    const dynamicXfs: string[] = [];
     const highlightXfCache = new Map<string, number>();
     highlightXfCache.set(`0|${dataFontId}|`, highlightLookupXfId);
 
+    const borderedXfCache = new Map<string, number>();
+    borderedXfCache.set(`0|${dataFontId}|0|`, lookupCellXfId);
+
     const getHighlightXf = (origXfId: number, forceIntFmt: boolean): number => {
-      const meta = origXfMeta[origXfId] || { numFmtId: 0, fontId: dataFontId, alignmentXml: '' };
+      const meta = origXfMeta[origXfId] || { numFmtId: 0, fontId: dataFontId, fillId: 0, alignmentXml: '' };
       const numFmtId = forceIntFmt && meta.numFmtId === 0 ? 1 : meta.numFmtId;
       const fontId = origXfId > 0 && meta.fontId < baseFontCount ? meta.fontId : dataFontId;
       const cacheKey = `${numFmtId}|${fontId}|${meta.alignmentXml}`;
       const existing = highlightXfCache.get(cacheKey);
       if (existing !== undefined) return existing;
 
-      const newXfId = baseXfCount + 7 + dynamicHighlightXfs.length;
+      const newXfId = baseXfCount + STATIC_XF_COUNT + dynamicXfs.length;
       const numFmtAttr = numFmtId !== 0 ? ' applyNumberFormat="1"' : '';
       const alignAttr = meta.alignmentXml ? ' applyAlignment="1"' : '';
       const xfXml = meta.alignmentXml
-        ? `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}" xfId="0"${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"${alignAttr}>${meta.alignmentXml}</xf>`
-        : `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}" xfId="0"${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"/>`;
+        ? `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}"${xfIdAttr}${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"${alignAttr}>${meta.alignmentXml}</xf>`
+        : `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}"${xfIdAttr}${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"/>`;
 
-      dynamicHighlightXfs.push(xfXml);
+      dynamicXfs.push(xfXml);
       highlightXfCache.set(cacheKey, newXfId);
+      return newXfId;
+    };
+
+    const getBorderedXf = (origXfId: number, forceIntFmt: boolean): number => {
+      const meta = origXfMeta[origXfId] || { numFmtId: 0, fontId: dataFontId, fillId: 0, alignmentXml: '' };
+      const numFmtId = forceIntFmt && meta.numFmtId === 0 ? 1 : meta.numFmtId;
+      const fontId = origXfId > 0 && meta.fontId < baseFontCount ? meta.fontId : dataFontId;
+      const fillId = origXfId > 0 && meta.fillId > 1 && meta.fillId < baseFillCount ? meta.fillId : 0;
+      const cacheKey = `${numFmtId}|${fontId}|${fillId}|${meta.alignmentXml}`;
+      const existing = borderedXfCache.get(cacheKey);
+      if (existing !== undefined) return existing;
+
+      const newXfId = baseXfCount + STATIC_XF_COUNT + dynamicXfs.length;
+      const numFmtAttr = numFmtId !== 0 ? ' applyNumberFormat="1"' : '';
+      const fillAttr = fillId !== 0 ? ' applyFill="1"' : '';
+      const alignAttr = meta.alignmentXml ? ' applyAlignment="1"' : '';
+      const xfXml = meta.alignmentXml
+        ? `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${thinBorderId}"${xfIdAttr}${numFmtAttr} applyFont="1"${fillAttr} applyBorder="1"${alignAttr}>${meta.alignmentXml}</xf>`
+        : `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${thinBorderId}"${xfIdAttr}${numFmtAttr} applyFont="1"${fillAttr} applyBorder="1"/>`;
+
+      dynamicXfs.push(xfXml);
+      borderedXfCache.set(cacheKey, newXfId);
       return newXfId;
     };
 
@@ -2390,8 +2601,8 @@ export default function App() {
       nextStylesXml = insertIntoXmlCollection(
         nextStylesXml,
         'cellXfs',
-        appendedStaticXfs + dynamicHighlightXfs.join(''),
-        baseXfCount + 7 + dynamicHighlightXfs.length
+        appendedStaticXfs + dynamicXfs.join(''),
+        baseXfCount + STATIC_XF_COUNT + dynamicXfs.length
       );
       return nextStylesXml;
     };
@@ -2405,7 +2616,14 @@ export default function App() {
       summaryNumXfId,
       summaryTotalXfId,
       highlightLookupXfId,
+      summaryYearXfId,
+      summaryPctXfId,
+      summarySubtotalXfId,
+      summaryTotalNumCommaXfId,
+      summaryTotalNumPlainXfId,
+      summaryTotalPctXfId,
       getHighlightXf,
+      getBorderedXf,
       finalize,
     };
   };
@@ -2629,59 +2847,120 @@ export default function App() {
   };
 
   const computeSbuYearSummaryData = (enrichedRows: MainCohortEnrichedRow[]) => {
-    let totalLeads = 0;
-    let allDndCount = 0;
-    let acqDndCount = 0;
-    let retDndCount = 0;
-    let orderedCount = 0;
-    let highlightedCount = 0;
+    const YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017] as const;
+    const SBU_CLM_ROWS = [
+      'ac_lead',
+      'appliance_lead',
+      'cleaning_lead',
+      'glow_by_sheba_lead',
+      'other_sbu_lead',
+      'shifting_renovation_vehicle_healthcare',
+    ] as const;
 
-    const byClm = new Map<
-      string,
-      { label: string; total: number; allDnd: number; acq: number; ret: number; ordered: number; highlighted: number }
+    const yearBuckets = new Map<
+      number,
+      { year: number; cohort: number; female: number; secondSbu: number; thirdSbu: number; fourthSbu: number }
     >();
+    for (const y of YEARS) {
+      yearBuckets.set(y, { year: y, cohort: 0, female: 0, secondSbu: 0, thirdSbu: 0, fourthSbu: 0 });
+    }
+
+    const sbuClmMap = new Map<string, { label: string; y1721: number; y2226: number }>();
+    for (const label of SBU_CLM_ROWS) {
+      sbuClmMap.set(label, { label, y1721: 0, y2226: 0 });
+    }
+    const otherClmMap = new Map<string, { label: string; y1721: number; y2226: number }>();
 
     for (let i = 0; i < enrichedRows.length; i++) {
       const r = enrichedRows[i];
       if (r.isHeader) continue;
-      totalLeads++;
-      const hasAllDnd = Boolean(r.aa);
-      const hasAcq = Boolean(r.ab);
-      const hasRet = Boolean(r.ac);
-      const hasOrd = Boolean(r.ad);
-      const hasAny = hasAllDnd || hasAcq || hasRet || hasOrd;
+      // Exclude any row that matched any DND column (AA, AB, AC, AD)
+      if (r.aa || r.ab || r.ac || r.ad) continue;
 
-      if (hasAllDnd) allDndCount++;
-      if (hasAcq) acqDndCount++;
-      if (hasRet) retDndCount++;
-      if (hasOrd) orderedCount++;
-      if (hasAny) highlightedCount++;
+      const yr = r.lastServedYear;
+      if (yr !== null) {
+        const yb = yearBuckets.get(yr);
+        if (yb) {
+          yb.cohort++;
+          if (r.isFemale) yb.female++;
+          if (r.hasSecondSbu) yb.secondSbu++;
+          if (r.hasThirdSbu) yb.thirdSbu++;
+          if (r.hasFourthSbu) yb.fourthSbu++;
+        }
 
-      const clmLabel = r.clmMapping.trim() || '(Blank)';
-      const key = clmLabel.toLowerCase();
-      let bucket = byClm.get(key);
-      if (!bucket) {
-        bucket = { label: clmLabel, total: 0, allDnd: 0, acq: 0, ret: 0, ordered: 0, highlighted: 0 };
-        byClm.set(key, bucket);
+        const is1721 = yr >= 2017 && yr <= 2021;
+        const is2226 = yr >= 2022 && yr <= 2026;
+        if (is1721 || is2226) {
+          const rawClm = r.clmMapping.trim();
+          const clmKey = rawClm.toLowerCase().replace(/\s+/g, ' ');
+          const fixed = sbuClmMap.get(clmKey);
+          if (fixed) {
+            if (is1721) fixed.y1721++;
+            else fixed.y2226++;
+          } else if (rawClm) {
+            let extra = otherClmMap.get(clmKey);
+            if (!extra) {
+              extra = { label: rawClm, y1721: 0, y2226: 0 };
+              otherClmMap.set(clmKey, extra);
+            }
+            if (is1721) extra.y1721++;
+            else extra.y2226++;
+          }
+        }
       }
-      bucket.total++;
-      if (hasAllDnd) bucket.allDnd++;
-      if (hasAcq) bucket.acq++;
-      if (hasRet) bucket.ret++;
-      if (hasOrd) bucket.ordered++;
-      if (hasAny) bucket.highlighted++;
     }
 
-    const clmRows = Array.from(byClm.values()).sort((a, b) => b.total - a.total || a.label.localeCompare(b.label));
+    const yearRows = YEARS.map(y => yearBuckets.get(y)!);
+    let totalCohort = 0;
+    let totalFemale = 0;
+    let totalSecondSbu = 0;
+    let totalThirdSbu = 0;
+    let totalFourthSbu = 0;
+    let sub2226 = 0;
+    let sub1721 = 0;
+
+    for (const row of yearRows) {
+      totalCohort += row.cohort;
+      totalFemale += row.female;
+      totalSecondSbu += row.secondSbu;
+      totalThirdSbu += row.thirdSbu;
+      totalFourthSbu += row.fourthSbu;
+      if (row.year >= 2022) sub2226 += row.cohort;
+      else sub1721 += row.cohort;
+    }
+
+    const pct2226 = totalCohort > 0 ? Math.round((sub2226 / totalCohort) * 100) : 0;
+    const pct1721 = totalCohort > 0 ? 100 - pct2226 : 0;
+
+    const fixedClmRows = SBU_CLM_ROWS.map(k => sbuClmMap.get(k)!);
+    const hasAnyFixedClm = fixedClmRows.some(c => c.y1721 > 0 || c.y2226 > 0);
+    const clmRows =
+      hasAnyFixedClm || otherClmMap.size === 0
+        ? fixedClmRows
+        : Array.from(otherClmMap.values()).sort((a, b) => a.label.localeCompare(b.label));
+
+    let clmTotal1721 = 0;
+    let clmTotal2226 = 0;
+    for (const c of clmRows) {
+      clmTotal1721 += c.y1721;
+      clmTotal2226 += c.y2226;
+    }
+
     return {
-      totalLeads,
-      allDndCount,
-      acqDndCount,
-      retDndCount,
-      orderedCount,
-      highlightedCount,
-      dialableCount: totalLeads - highlightedCount,
+      yearRows,
+      totalCohort,
+      totalFemale,
+      totalSecondSbu,
+      totalThirdSbu,
+      totalFourthSbu,
+      sub2226,
+      pct2226,
+      sub1721,
+      pct1721,
       clmRows,
+      clmTotal1721,
+      clmTotal2226,
+      clmGrandTotal: clmTotal1721 + clmTotal2226,
     };
   };
 
@@ -2689,99 +2968,125 @@ export default function App() {
     enrichedRows: MainCohortEnrichedRow[],
     stylesInfo: StylesManager
   ): Uint8Array => {
-    const summary = computeSbuYearSummaryData(enrichedRows);
+    const s = computeSbuYearSummaryData(enrichedRows);
     const enc = new TextEncoder();
-    const inlineStr = (col: string, r: number, val: string, xf: number) =>
+    const strCell = (col: string, r: number, val: string, xf: number) =>
       `<c r="${col}${r}" t="inlineStr" s="${xf}"><is><t>${escapeXmlText(val)}</t></is></c>`;
+    const emptyCell = (col: string, r: number, xf: number) =>
+      `<c r="${col}${r}" s="${xf}"/>`;
     const numCell = (col: string, r: number, val: number, xf: number) =>
       `<c r="${col}${r}" s="${xf}"><v>${val}</v></c>`;
 
     const rowsXml: string[] = [];
-    rowsXml.push(
-      `<row r="1">${inlineStr('A', 1, 'SBU Year Summary', stylesInfo.headerXfId)}${inlineStr('B', 1, 'Count', stylesInfo.headerXfId)}</row>`
-    );
 
-    const overview: Array<[string, number]> = [
-      ['Total Leads', summary.totalLeads],
-      ['All DND', summary.allDndCount],
-      ['Acquisition DND', summary.acqDndCount],
-      ['Retention DND', summary.retDndCount],
-      ['Ordered Customer', summary.orderedCount],
-      ['Highlighted Rows (Any DND)', summary.highlightedCount],
-    ];
-    for (let i = 0; i < overview.length; i++) {
-      const r = i + 2;
-      rowsXml.push(
-        `<row r="${r}">${inlineStr('A', r, overview[i][0], stylesInfo.summaryDataXfId)}${numCell('B', r, overview[i][1], stylesInfo.summaryNumXfId)}</row>`
-      );
-    }
-    rowsXml.push(
-      `<row r="8">${inlineStr('A', 8, 'Net Dialable Leads', stylesInfo.summaryTotalXfId)}${numCell('B', 8, summary.dialableCount, stylesInfo.summaryTotalXfId)}</row>`
-    );
-
-    const hdrRow = 10;
-    const clmHeaders = [
-      'CLM_Mapping',
-      'Total Leads',
-      'All DND',
-      'Acquisition DND',
-      'Retention DND',
-      'Ordered Customer',
-      'Highlighted (Any DND)',
-      'Net Dialable',
+    // Table 1: Last_Served_Year Summary (A1:H12)
+    const t1Headers = [
+      'Last_Served_Year',
+      'Cohort',
+      'Ratio',
+      'Subtotal',
+      'Female',
+      'Second_Main_SBU',
+      'Third_Main_SBU',
+      'Fourth_Main_SBU',
     ];
     rowsXml.push(
-      `<row r="${hdrRow}">${clmHeaders
-        .map((h, idx) => inlineStr(indexToColLetters(idx), hdrRow, h, stylesInfo.headerXfId))
+      `<row r="1" ht="21" customHeight="1">${t1Headers
+        .map((h, idx) => strCell(indexToColLetters(idx), 1, h, stylesInfo.headerXfId))
         .join('')}</row>`
     );
 
-    let cursorRow = hdrRow + 1;
-    for (const item of summary.clmRows) {
-      const dialable = item.total - item.highlighted;
+    const sub2226Text = `${s.sub2226.toLocaleString('en-US')}\n(${s.pct2226}%)`;
+    const sub1721Text = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
+
+    for (let i = 0; i < s.yearRows.length; i++) {
+      const r = i + 2;
+      const item = s.yearRows[i];
+      const ratio = s.totalCohort > 0 ? item.cohort / s.totalCohort : 0;
+      const colDXml =
+        r === 2
+          ? strCell('D', r, sub2226Text, stylesInfo.summarySubtotalXfId)
+          : r === 7
+            ? strCell('D', r, sub1721Text, stylesInfo.summarySubtotalXfId)
+            : emptyCell('D', r, stylesInfo.summarySubtotalXfId);
+
       rowsXml.push(
-        `<row r="${cursorRow}">` +
-          inlineStr('A', cursorRow, item.label, stylesInfo.summaryDataXfId) +
-          numCell('B', cursorRow, item.total, stylesInfo.summaryNumXfId) +
-          numCell('C', cursorRow, item.allDnd, stylesInfo.summaryNumXfId) +
-          numCell('D', cursorRow, item.acq, stylesInfo.summaryNumXfId) +
-          numCell('E', cursorRow, item.ret, stylesInfo.summaryNumXfId) +
-          numCell('F', cursorRow, item.ordered, stylesInfo.summaryNumXfId) +
-          numCell('G', cursorRow, item.highlighted, stylesInfo.summaryNumXfId) +
-          numCell('H', cursorRow, dialable, stylesInfo.summaryNumXfId) +
+        `<row r="${r}" ht="20" customHeight="1">` +
+          numCell('A', r, item.year, stylesInfo.summaryYearXfId) +
+          numCell('B', r, item.cohort, stylesInfo.summaryNumXfId) +
+          numCell('C', r, Number(ratio.toFixed(6)), stylesInfo.summaryPctXfId) +
+          colDXml +
+          numCell('E', r, item.female, stylesInfo.summaryNumXfId) +
+          numCell('F', r, item.secondSbu, stylesInfo.summaryNumXfId) +
+          numCell('G', r, item.thirdSbu, stylesInfo.summaryNumXfId) +
+          numCell('H', r, item.fourthSbu, stylesInfo.summaryNumXfId) +
+          '</row>'
+      );
+    }
+
+    // Row 12: Grand Total (A12:H12)
+    rowsXml.push(
+      `<row r="12" ht="21" customHeight="1">` +
+        strCell('A', 12, 'Grand Total', stylesInfo.summaryTotalXfId) +
+        numCell('B', 12, s.totalCohort, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('C', 12, s.totalCohort > 0 ? 1 : 0, stylesInfo.summaryTotalPctXfId) +
+        emptyCell('D', 12, stylesInfo.summaryTotalXfId) +
+        numCell('E', 12, s.totalFemale, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('F', 12, s.totalSecondSbu, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('G', 12, s.totalThirdSbu, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('H', 12, s.totalFourthSbu, stylesInfo.summaryTotalNumCommaXfId) +
+        '</row>'
+    );
+
+    // Table 2: CLM_Mapping Summary (A14:D21)
+    const t2HdrRow = 14;
+    const t2Headers = ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Grand Total'];
+    rowsXml.push(
+      `<row r="${t2HdrRow}" ht="21" customHeight="1">${t2Headers
+        .map((h, idx) => strCell(indexToColLetters(idx), t2HdrRow, h, stylesInfo.summaryTotalXfId))
+        .join('')}</row>`
+    );
+
+    let cursorRow = t2HdrRow + 1;
+    for (const clm of s.clmRows) {
+      const rowTotal = clm.y1721 + clm.y2226;
+      rowsXml.push(
+        `<row r="${cursorRow}" ht="20" customHeight="1">` +
+          strCell('A', cursorRow, clm.label, stylesInfo.summaryDataXfId) +
+          numCell('B', cursorRow, clm.y1721, stylesInfo.summaryYearXfId) +
+          numCell('C', cursorRow, clm.y2226, stylesInfo.summaryYearXfId) +
+          numCell('D', cursorRow, rowTotal, stylesInfo.summaryYearXfId) +
           '</row>'
       );
       cursorRow++;
     }
 
     rowsXml.push(
-      `<row r="${cursorRow}">` +
-        inlineStr('A', cursorRow, 'Total', stylesInfo.summaryTotalXfId) +
-        numCell('B', cursorRow, summary.totalLeads, stylesInfo.summaryTotalXfId) +
-        numCell('C', cursorRow, summary.allDndCount, stylesInfo.summaryTotalXfId) +
-        numCell('D', cursorRow, summary.acqDndCount, stylesInfo.summaryTotalXfId) +
-        numCell('E', cursorRow, summary.retDndCount, stylesInfo.summaryTotalXfId) +
-        numCell('F', cursorRow, summary.orderedCount, stylesInfo.summaryTotalXfId) +
-        numCell('G', cursorRow, summary.highlightedCount, stylesInfo.summaryTotalXfId) +
-        numCell('H', cursorRow, summary.dialableCount, stylesInfo.summaryTotalXfId) +
+      `<row r="${cursorRow}" ht="21" customHeight="1">` +
+        strCell('A', cursorRow, 'Grand Total', stylesInfo.summaryTotalXfId) +
+        numCell('B', cursorRow, s.clmTotal1721, stylesInfo.summaryTotalNumPlainXfId) +
+        numCell('C', cursorRow, s.clmTotal2226, stylesInfo.summaryTotalNumPlainXfId) +
+        numCell('D', cursorRow, s.clmGrandTotal, stylesInfo.summaryTotalNumPlainXfId) +
         '</row>'
     );
 
     const xml =
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:H${cursorRow}"/>` +
-      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      '<sheetViews><sheetView showGridLines="1" workbookViewId="0"/></sheetViews>' +
       '<cols>' +
-      '<col min="1" max="1" width="36" customWidth="1"/>' +
-      '<col min="2" max="2" width="15" customWidth="1"/>' +
+      '<col min="1" max="1" width="38" customWidth="1"/>' +
+      '<col min="2" max="2" width="14" customWidth="1"/>' +
       '<col min="3" max="3" width="14" customWidth="1"/>' +
-      '<col min="4" max="4" width="18" customWidth="1"/>' +
-      '<col min="5" max="5" width="18" customWidth="1"/>' +
-      '<col min="6" max="6" width="18" customWidth="1"/>' +
-      '<col min="7" max="7" width="22" customWidth="1"/>' +
-      '<col min="8" max="8" width="15" customWidth="1"/>' +
+      '<col min="4" max="4" width="16" customWidth="1"/>' +
+      '<col min="5" max="5" width="12" customWidth="1"/>' +
+      '<col min="6" max="6" width="19" customWidth="1"/>' +
+      '<col min="7" max="7" width="18" customWidth="1"/>' +
+      '<col min="8" max="8" width="18" customWidth="1"/>' +
       '</cols>' +
-      `<sheetData>${rowsXml.join('')}</sheetData></worksheet>`;
+      `<sheetData>${rowsXml.join('')}</sheetData>` +
+      '<mergeCells count="2"><mergeCell ref="D2:D6"/><mergeCell ref="D7:D11"/></mergeCells>' +
+      '</worksheet>';
     return enc.encode(xml);
   };
 
@@ -2833,27 +3138,58 @@ export default function App() {
       '<pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>' +
       '<selection pane="bottomRight" activeCell="B2" sqref="B2"/>' +
       '</sheetView></sheetViews>';
-    if (/<sheetViews\/>|<sheetViews>[\s\S]*?<\/sheetViews>/.test(prefix)) {
-      prefix = prefix.replace(/<sheetViews\/>|<sheetViews>[\s\S]*?<\/sheetViews>/, freezeXml);
+    if (/<sheetViews\b[^>]*\/>|<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/.test(prefix)) {
+      prefix = prefix.replace(/<sheetViews\b[^>]*\/>|<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/, freezeXml);
     } else {
       const insertAt = prefix.indexOf('<sheetFormatPr');
       const idx = insertAt >= 0 ? insertAt : prefix.indexOf('<cols') >= 0 ? prefix.indexOf('<cols') : prefix.indexOf('<sheetData');
       prefix = prefix.slice(0, idx) + freezeXml + prefix.slice(idx);
     }
 
-    const aaAdColsXml =
-      '<col min="27" max="27" width="16" customWidth="1"/>' +
-      '<col min="28" max="28" width="24" customWidth="1"/>' +
-      '<col min="29" max="29" width="24" customWidth="1"/>' +
-      '<col min="30" max="30" width="20" customWidth="1"/>';
-    if (/<cols>[\s\S]*?<\/cols>/.test(prefix)) {
-      prefix = prefix.replace(/<cols>([\s\S]*?)<\/cols>/, (_, innerCols: string) => {
-        const cleaned = innerCols.replace(/<col[^>]*\bmin="(2[7-9]|30)"[^>]*\/>/g, '');
-        return `<cols>${cleaned}${aaAdColsXml}</cols>`;
+    const aaAdColDefs: Array<{ min: number; xml: string }> = [
+      { min: 27, xml: '<col min="27" max="27" width="16" customWidth="1"/>' },
+      { min: 28, xml: '<col min="28" max="28" width="24" customWidth="1"/>' },
+      { min: 29, xml: '<col min="29" max="29" width="24" customWidth="1"/>' },
+      { min: 30, xml: '<col min="30" max="30" width="20" customWidth="1"/>' },
+    ];
+    const colsRegex = /<cols\b[^>]*\/>|<cols\b[^>]*>[\s\S]*?<\/cols>/;
+    if (colsRegex.test(prefix)) {
+      prefix = prefix.replace(colsRegex, fullCols => {
+        const innerMatch = /<cols\b[^>]*>([\s\S]*?)<\/cols>/.exec(fullCols);
+        const innerCols = innerMatch ? innerMatch[1] : '';
+        const merged: Array<{ min: number; xml: string }> = [...aaAdColDefs];
+        const colTagRegex = /<col\b([^>]*?)(?:\/>|><\/col>)/g;
+        let cm: RegExpExecArray | null;
+        while ((cm = colTagRegex.exec(innerCols)) !== null) {
+          const attrs = cm[1];
+          const minM = /\bmin="(\d+)"/.exec(attrs);
+          const maxM = /\bmax="(\d+)"/.exec(attrs);
+          if (!minM || !maxM) continue;
+          const cMin = Number(minM[1]);
+          const cMax = Number(maxM[1]);
+          if (!Number.isFinite(cMin) || !Number.isFinite(cMax) || cMin > cMax) continue;
+          if (cMax < 27 || cMin > 30) {
+            merged.push({ min: cMin, xml: `<col${attrs}/>` });
+          } else {
+            if (cMin < 27) {
+              const leftAttrs = attrs.replace(/\bmax="\d+"/, 'max="26"');
+              merged.push({ min: cMin, xml: `<col${leftAttrs}/>` });
+            }
+            if (cMax > 30) {
+              const rightAttrs = attrs.replace(/\bmin="\d+"/, 'min="31"');
+              merged.push({ min: 31, xml: `<col${rightAttrs}/>` });
+            }
+          }
+        }
+        merged.sort((a, b) => a.min - b.min);
+        return `<cols>${merged.map(m => m.xml).join('')}</cols>`;
       });
     } else {
       const sdIdx = prefix.indexOf('<sheetData');
-      prefix = prefix.slice(0, sdIdx) + `<cols><col min="1" max="1" width="18" customWidth="1"/>${aaAdColsXml}</cols>` + prefix.slice(sdIdx);
+      prefix =
+        prefix.slice(0, sdIdx) +
+        `<cols><col min="1" max="1" width="18" customWidth="1"/>${aaAdColDefs.map(c => c.xml).join('')}</cols>` +
+        prefix.slice(sdIdx);
     }
 
     const outParts: string[] = [prefix];
@@ -2866,6 +3202,9 @@ export default function App() {
 
     let wroteRow1 = false;
     let headerMaxColBeforeAA = 0;
+    let headerMaxColAfterAD = -1;
+    let maxEmittedCol = 29;
+    let maxEmittedRow = maxRowNum;
 
     if (!isEmptySheetData) {
       let cursor = sdOpenEnd + 1;
@@ -2905,10 +3244,11 @@ export default function App() {
           (enriched.aa || enriched.ab || enriched.ac || enriched.ad)
         );
 
-        let beforeAA = '';
-        let afterAD = '';
-        const highlightedColsBeforeAA = hasDnd ? new Map<number, string>() : null;
+        const colsBeforeAA = new Map<number, string>();
+        const colsAfterAD = new Map<number, string>();
         let rowMaxColBeforeAA = headerMaxColBeforeAA;
+        let rowMaxColAfterAD = headerMaxColAfterAD;
+        let rowHasAnyData = false;
         let cCursor = 0;
         let seqColIdx = 0;
 
@@ -2944,8 +3284,14 @@ export default function App() {
 
           if (colIdx >= 26 && colIdx <= 29) continue;
 
-          if (isRowHeader && colIdx < 26 && colIdx > headerMaxColBeforeAA) {
-            headerMaxColBeforeAA = colIdx;
+          rowHasAnyData = true;
+
+          if (isRowHeader) {
+            if (colIdx < 26 && colIdx > headerMaxColBeforeAA) {
+              headerMaxColBeforeAA = colIdx;
+            } else if (colIdx >= 30 && colIdx > headerMaxColAfterAD) {
+              headerMaxColAfterAD = colIdx;
+            }
           }
 
           let finalOpenTag = openTag;
@@ -2954,68 +3300,92 @@ export default function App() {
             !finalOpenTag.includes('t="str"') &&
             !finalOpenTag.includes('t="inlineStr"') &&
             !finalOpenTag.includes('t="b"');
+          const sMatch = /\bs="(\d+)"/.exec(finalOpenTag);
+          const origS = sMatch ? Number(sMatch[1]) : 0;
 
-          if (rowNum === 1) {
+          if (isRowHeader) {
             finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.headerXfId);
           } else if (hasDnd) {
-            const sMatch = /\bs="(\d+)"/.exec(finalOpenTag);
-            const origS = sMatch ? Number(sMatch[1]) : 0;
             const hlXf = stylesInfo.getHighlightXf(origS, colIdx === 0 && isNumeric);
             finalOpenTag = setCellStyleAttr(finalOpenTag, hlXf);
-          } else if (colIdx === 0 && isNumeric) {
-            const sMatch = /\bs="(\d+)"/.exec(finalOpenTag);
-            if (!sMatch || sMatch[1] === '0') {
-              finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.intDataXfId);
-            }
+          } else {
+            const borderedXf = stylesInfo.getBorderedXf(origS, colIdx === 0 && isNumeric);
+            finalOpenTag = setCellStyleAttr(finalOpenTag, borderedXf);
           }
 
           const cellXml = finalOpenTag + inner + '</c>';
           if (colIdx < 26) {
-            if (highlightedColsBeforeAA) {
-              highlightedColsBeforeAA.set(colIdx, cellXml);
-              if (colIdx > rowMaxColBeforeAA) rowMaxColBeforeAA = colIdx;
-            } else {
-              beforeAA += cellXml;
-            }
+            colsBeforeAA.set(colIdx, cellXml);
+            if (colIdx > rowMaxColBeforeAA) rowMaxColBeforeAA = colIdx;
           } else {
-            afterAD += cellXml;
+            colsAfterAD.set(colIdx, cellXml);
+            if (colIdx > rowMaxColAfterAD) rowMaxColAfterAD = colIdx;
           }
         }
 
-        if (highlightedColsBeforeAA) {
-          const fillEndCol = Math.max(headerMaxColBeforeAA, rowMaxColBeforeAA);
-          const parts: string[] = [];
-          for (let c = 0; c <= fillEndCol; c++) {
-            const existingCell = highlightedColsBeforeAA.get(c);
+        if (!isRowHeader && !hasDnd && !rowHasAnyData) {
+          continue;
+        }
+
+        if (rowNum > maxEmittedRow) maxEmittedRow = rowNum;
+
+        const blankXf = isRowHeader
+          ? stylesInfo.headerXfId
+          : hasDnd
+            ? stylesInfo.highlightLookupXfId
+            : stylesInfo.lookupCellXfId;
+
+        const fillEndCol = Math.max(headerMaxColBeforeAA, rowMaxColBeforeAA);
+        const beforeParts: string[] = [];
+        for (let c = 0; c <= fillEndCol; c++) {
+          const existingCell = colsBeforeAA.get(c);
+          if (existingCell) {
+            beforeParts.push(existingCell);
+          } else {
+            beforeParts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${blankXf}"/>`);
+          }
+        }
+        const beforeAA = beforeParts.join('');
+
+        let afterAD = '';
+        const fillEndAfterAD = Math.max(headerMaxColAfterAD, rowMaxColAfterAD);
+        if (fillEndAfterAD >= 30) {
+          if (fillEndAfterAD > maxEmittedCol) maxEmittedCol = fillEndAfterAD;
+          const afterParts: string[] = [];
+          for (let c = 30; c <= fillEndAfterAD; c++) {
+            const existingCell = colsAfterAD.get(c);
             if (existingCell) {
-              parts.push(existingCell);
+              afterParts.push(existingCell);
             } else {
-              parts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${stylesInfo.highlightLookupXfId}"/>`);
+              afterParts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${blankXf}"/>`);
             }
           }
-          beforeAA = parts.join('');
+          afterAD = afterParts.join('');
         }
 
         let aaAdXml = '';
         if (rowNum === 1) {
           wroteRow1 = true;
           aaAdXml = headerAaAdXml;
-        } else if (enriched) {
-          if (enriched.isHeader) {
-            aaAdXml = headerAaAdXml;
-          } else if (hasDnd) {
-            const hlXf = stylesInfo.highlightLookupXfId;
-            aaAdXml =
-              (enriched.aa ? `<c r="AA${rowNum}" t="s" s="${hlXf}"><v>${sstAA}</v></c>` : `<c r="AA${rowNum}" s="${hlXf}"/>`) +
-              (enriched.ab ? `<c r="AB${rowNum}" t="s" s="${hlXf}"><v>${sstAB}</v></c>` : `<c r="AB${rowNum}" s="${hlXf}"/>`) +
-              (enriched.ac ? `<c r="AC${rowNum}" t="s" s="${hlXf}"><v>${sstAC}</v></c>` : `<c r="AC${rowNum}" s="${hlXf}"/>`) +
-              (enriched.ad ? `<c r="AD${rowNum}" t="s" s="${hlXf}"><v>${sstAD}</v></c>` : `<c r="AD${rowNum}" s="${hlXf}"/>`);
-          }
+        } else if (enriched?.isHeader) {
+          aaAdXml = headerAaAdXml;
+        } else if (hasDnd && enriched) {
+          const hlXf = stylesInfo.highlightLookupXfId;
+          aaAdXml =
+            (enriched.aa ? `<c r="AA${rowNum}" t="s" s="${hlXf}"><v>${sstAA}</v></c>` : `<c r="AA${rowNum}" s="${hlXf}"/>`) +
+            (enriched.ab ? `<c r="AB${rowNum}" t="s" s="${hlXf}"><v>${sstAB}</v></c>` : `<c r="AB${rowNum}" s="${hlXf}"/>`) +
+            (enriched.ac ? `<c r="AC${rowNum}" t="s" s="${hlXf}"><v>${sstAC}</v></c>` : `<c r="AC${rowNum}" s="${hlXf}"/>`) +
+            (enriched.ad ? `<c r="AD${rowNum}" t="s" s="${hlXf}"><v>${sstAD}</v></c>` : `<c r="AD${rowNum}" s="${hlXf}"/>`);
+        } else {
+          const bXf = stylesInfo.lookupCellXfId;
+          aaAdXml =
+            `<c r="AA${rowNum}" s="${bXf}"/>` +
+            `<c r="AB${rowNum}" s="${bXf}"/>` +
+            `<c r="AC${rowNum}" s="${bXf}"/>` +
+            `<c r="AD${rowNum}" s="${bXf}"/>`;
         }
 
-        if (beforeAA || aaAdXml || afterAD) {
-          chunk += `<row r="${rowNum}">${beforeAA}${aaAdXml}${afterAD}</row>`;
-        }
+        chunk += `<row r="${rowNum}">${beforeAA}${aaAdXml}${afterAD}</row>`;
 
         if (chunk.length >= 65536) {
           outParts.push(chunk);
@@ -3029,6 +3399,11 @@ export default function App() {
     if (!wroteRow1) {
       outParts.splice(1, 0, `<row r="1">${headerAaAdXml}</row>`);
     }
+
+    outParts[0] = outParts[0].replace(
+      /<dimension\s+ref="[^"]*"\s*\/>/,
+      `<dimension ref="A1:${indexToColLetters(Math.max(maxEmittedCol, 29))}${Math.max(maxEmittedRow, 1)}"/>`
+    );
 
     outParts.push(isEmptySheetData ? '</sheetData>' + suffix : suffix);
     return outParts.join('');
@@ -3259,7 +3634,7 @@ export default function App() {
     // 1. Patch main_cohort XML
     const mainCohortEntry = byName.get(mainOrig.path)!;
     const cleanKeptSheetPr = (xml: string) =>
-      xml.replace(/<pageSetup\b([^>]*)\br:id="[^"]*"([^>]*)\/?>/g, '<pageSetup$1$2/>');
+      xml.replace(/<pageSetup\b([^>]*)\br:id="[^"]*"([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
     mainCohortEntry.rawData = enc.encode(
       cleanKeptSheetPr(
         patchMainCohortSheetXml(
@@ -3272,20 +3647,28 @@ export default function App() {
       )
     );
 
-    // 2. Preserve/format or create SBU Year Summary
+    // 2. Build fresh SBU Year Summary after DND removal (matching A1:H12 + A14:D21 design)
     let sbuSheetId: string;
     let sbuRid: string;
     let sbuPath: string;
+    const sbuBytes = buildSbuYearSummarySheetXml(enrichedRows, stylesManager);
     const sbuOrigEntry = sbuOrig?.path ? byName.get(sbuOrig.path) : undefined;
     if (sbuOrig && sbuOrig.path && sbuOrigEntry) {
       sbuSheetId = sbuOrig.sheetId;
       sbuRid = sbuOrig.rid;
       sbuPath = sbuOrig.path;
-      sbuOrigEntry.rawData = enc.encode(
-        cleanKeptSheetPr(
-          processSbuSummarySheetXml(dec.decode(sbuOrigEntry.rawData), sstResult.emptySstSet, stylesManager)
-        )
-      );
+      sbuOrigEntry.rawData = sbuBytes;
+      const sbuFileName = sbuPath.split('/').pop() || '';
+      if (sbuFileName) {
+        const sbuRels = `xl/worksheets/_rels/${sbuFileName}.rels`;
+        const sbuRelsLower = sbuRels.toLowerCase();
+        for (let i = filteredEntries.length - 1; i >= 0; i--) {
+          if (filteredEntries[i].name.toLowerCase() === sbuRelsLower) {
+            filteredEntries.splice(i, 1);
+            removedPartPaths.push('/' + sbuRels);
+          }
+        }
+      }
     } else {
       const slot = allocateNewSheetSlot();
       sbuSheetId = slot.sheetId;
@@ -3300,7 +3683,7 @@ export default function App() {
         extAttr: 0,
         name: sbuPath,
         nameBytes: enc.encode(sbuPath),
-        rawData: buildSbuYearSummarySheetXml(enrichedRows, stylesManager),
+        rawData: sbuBytes,
       };
       byName.set(sbuPath, sbuEntry);
       filteredEntries.push(sbuEntry);
@@ -3333,6 +3716,17 @@ export default function App() {
       dndRid = dndOrig.rid;
       dndPath = dndOrig.path;
       dndOrigEntry.rawData = dndBytes;
+      const dndFileName = dndPath.split('/').pop() || '';
+      if (dndFileName) {
+        const dndRels = `xl/worksheets/_rels/${dndFileName}.rels`;
+        const dndRelsLower = dndRels.toLowerCase();
+        for (let i = filteredEntries.length - 1; i >= 0; i--) {
+          if (filteredEntries[i].name.toLowerCase() === dndRelsLower) {
+            filteredEntries.splice(i, 1);
+            removedPartPaths.push('/' + dndRels);
+          }
+        }
+      }
     } else {
       const slot = allocateNewSheetSlot();
       dndSheetId = slot.sheetId;
@@ -3361,7 +3755,7 @@ export default function App() {
       );
     }
 
-    // Finalize styles.xml AFTER all sheets (including highlight XFs) have been processed
+    // Finalize styles.xml AFTER all sheets (including highlight & bordered XFs) have been processed
     const finalizedStylesXml = stylesManager.finalize();
     if (stylesEntry) {
       stylesEntry.rawData = enc.encode(finalizedStylesXml);
@@ -3386,10 +3780,10 @@ export default function App() {
     const keptPathsLower = new Set([mainOrig.path.toLowerCase(), sbuPath.toLowerCase(), dndPath.toLowerCase()]);
     const oldToNewIdx = new Map<number, number>();
     oldToNewIdx.set(mainOrig.origIdx, 0);
-    if (sbuOrig) oldToNewIdx.set(sbuOrig.origIdx, 1);
-    if (dndOrig) oldToNewIdx.set(dndOrig.origIdx, 2);
 
     const droppedNames: string[] = [];
+    if (sbuOrig && sbuOrig.name) droppedNames.push(sbuOrig.name);
+    if (dndOrig && dndOrig.name) droppedNames.push(dndOrig.name);
     const droppedZipPathsLower = new Set<string>();
 
     for (const s of origSheets) {
@@ -3397,7 +3791,10 @@ export default function App() {
       droppedNames.push(s.name);
       if (s.rid) {
         const escapedRid = s.rid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        relsXml = relsXml.replace(new RegExp(`<Relationship\\b[^>]*\\bId="${escapedRid}"[^>]*\\/>`, 'gi'), '');
+        relsXml = relsXml.replace(
+          new RegExp(`<Relationship\\b[^>]*\\bId="${escapedRid}"[^>]*?(?:\\/>|>\\s*<\\/Relationship>)`, 'gi'),
+          ''
+        );
       }
       if (s.path && !keptPathsLower.has(s.path.toLowerCase())) {
         const pLower = s.path.toLowerCase();
@@ -3412,18 +3809,52 @@ export default function App() {
       }
     }
 
+    // Remove dangling pivotCacheDefinition / slicerCache / timelineCache relationships from workbook.xml.rels
+    relsXml = relsXml
+      .replace(/<Relationship\b[^>]*pivotCacheDefinition[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+      .replace(/<Relationship\b[^>]*slicerCache[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+      .replace(/<Relationship\b[^>]*timelineCache[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+
     const finalEntries: ZipEntryData[] = [];
     for (const entry of filteredEntries) {
       const lower = entry.name.toLowerCase();
-      if (droppedZipPathsLower.has(lower)) continue;
+      if (
+        droppedZipPathsLower.has(lower) ||
+        lower.startsWith('xl/pivottables/') ||
+        lower.startsWith('xl/pivotcache/') ||
+        lower.startsWith('xl/slicers/') ||
+        lower.startsWith('xl/slicercaches/') ||
+        lower.startsWith('xl/timelines/') ||
+        lower.startsWith('xl/timelinecaches/')
+      ) {
+        removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
+        continue;
+      }
       if (lower.startsWith('xl/worksheets/_rels/') && lower.endsWith('.rels')) {
         const cleanedRel = dec
           .decode(entry.rawData)
-          .replace(/<Relationship\b[^>]*printerSettings[^>]*\/>/gi, '');
+          .replace(/<Relationship\b[^>]*printerSettings[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*pivotTable[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*slicer[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*timeline[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
         entry.rawData = enc.encode(cleanedRel);
       }
       finalEntries.push(entry);
     }
+
+    // Ensure xmlns:r is declared on <workbook> since <sheets> uses r:id
+    if (!/\bxmlns:r=/.test(workbookXml)) {
+      workbookXml = workbookXml.replace(
+        /<workbook\b/,
+        '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+      );
+    }
+
+    // Remove dangling <pivotCaches> and slicer/timeline caches from workbook.xml
+    workbookXml = workbookXml
+      .replace(/<(?:[a-z0-9_]+:)?pivotCaches\b[^>]*\/>|<(?:[a-z0-9_]+:)?pivotCaches\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?pivotCaches>/gi, '')
+      .replace(/<(?:[a-z0-9_]+:)?slicerCaches\b[^>]*\/>|<(?:[a-z0-9_]+:)?slicerCaches\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?slicerCaches>/gi, '')
+      .replace(/<(?:[a-z0-9_]+:)?timelineCaches\b[^>]*\/>|<(?:[a-z0-9_]+:)?timelineCaches\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?timelineCaches>/gi, '');
 
     // Enforce exact 3-tab <sheets> order: main_cohort, SBU Year Summary, Dnd
     const exactSheetsXml =
@@ -3501,7 +3932,7 @@ export default function App() {
     for (const partPath of removedPartPaths) {
       const escapedPart = partPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       contentTypesXml = contentTypesXml.replace(
-        new RegExp(`<Override\\b[^>]*\\bPartName="${escapedPart}"[^>]*\\/>`, 'gi'),
+        new RegExp(`<Override\\b[^>]*\\bPartName="${escapedPart}"[^>]*?(?:\\/>|>\\s*<\\/Override>)`, 'gi'),
         ''
       );
     }
@@ -3575,6 +4006,8 @@ export default function App() {
                 processSbuSummarySheetXml(dec.decode(sEntry.rawData), emptySstSet, stylesManager)
               );
             }
+          } else if (isSbuSummarySheetName(sName) && enrichedMainCohortRows) {
+            sEntry.rawData = buildSbuYearSummarySheetXml(enrichedMainCohortRows, stylesManager);
           } else if (isSbuSummarySheetName(sName) || sName.trim().toLowerCase() === 'dnd') {
             sEntry.rawData = enc.encode(
               processSbuSummarySheetXml(dec.decode(sEntry.rawData), emptySstSet, stylesManager)
@@ -3683,40 +4116,42 @@ export default function App() {
         const colCount = currentRange.e.c + 1;
         ws['!cols'] = Array.from({ length: colCount }, () => ({ wch: 18 }));
 
-        const existingSbuName =
-          wb.SheetNames.find(n => n.trim().toLowerCase() === 'sbu year summary') ||
-          wb.SheetNames.find(n => n.trim().toLowerCase() === 'sbu wise summary') ||
-          wb.SheetNames.find(n => n !== sheetName && isSbuSummarySheetName(n));
-
-        let sbuWs = existingSbuName ? wb.Sheets[existingSbuName] : undefined;
-        if (!sbuWs) {
-          const s = computeSbuYearSummaryData(mainCohortEnrichedRows);
-          const sbuAoa: any[][] = [
-            ['SBU Year Summary', 'Count'],
-            ['Total Leads', s.totalLeads],
-            ['All DND', s.allDndCount],
-            ['Acquisition DND', s.acqDndCount],
-            ['Retention DND', s.retDndCount],
-            ['Ordered Customer', s.orderedCount],
-            ['Highlighted Rows (Any DND)', s.highlightedCount],
-            ['Net Dialable Leads', s.dialableCount],
-            [],
-            ['CLM_Mapping', 'Total Leads', 'All DND', 'Acquisition DND', 'Retention DND', 'Ordered Customer', 'Highlighted (Any DND)', 'Net Dialable'],
-            ...s.clmRows.map(item => [
-              item.label,
-              item.total,
-              item.allDnd,
-              item.acq,
-              item.ret,
-              item.ordered,
-              item.highlighted,
-              item.total - item.highlighted,
-            ]),
-            ['Total', s.totalLeads, s.allDndCount, s.acqDndCount, s.retDndCount, s.orderedCount, s.highlightedCount, s.dialableCount],
-          ];
-          sbuWs = XLSX.utils.aoa_to_sheet(sbuAoa);
-          sbuWs['!cols'] = [{ wch: 36 }, { wch: 15 }, { wch: 14 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 22 }, { wch: 15 }];
-        }
+        const s = computeSbuYearSummaryData(mainCohortEnrichedRows);
+        const sub2226Label = `${s.sub2226.toLocaleString('en-US')}\n(${s.pct2226}%)`;
+        const sub1721Label = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
+        const sbuAoa: any[][] = [
+          ['Last_Served_Year', 'Cohort', 'Ratio', 'Subtotal', 'Female', 'Second_Main_SBU', 'Third_Main_SBU', 'Fourth_Main_SBU'],
+          ...s.yearRows.map(yr => [
+            yr.year,
+            yr.cohort,
+            s.totalCohort > 0 ? Number((yr.cohort / s.totalCohort).toFixed(4)) : 0,
+            yr.year === 2026 ? sub2226Label : yr.year === 2021 ? sub1721Label : undefined,
+            yr.female,
+            yr.secondSbu,
+            yr.thirdSbu,
+            yr.fourthSbu,
+          ]),
+          ['Grand Total', s.totalCohort, s.totalCohort > 0 ? 1 : 0, undefined, s.totalFemale, s.totalSecondSbu, s.totalThirdSbu, s.totalFourthSbu],
+          [],
+          ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Grand Total'],
+          ...s.clmRows.map(clm => [clm.label, clm.y1721, clm.y2226, clm.y1721 + clm.y2226]),
+          ['Grand Total', s.clmTotal1721, s.clmTotal2226, s.clmGrandTotal],
+        ];
+        const sbuWs = XLSX.utils.aoa_to_sheet(sbuAoa);
+        sbuWs['!merges'] = [
+          { s: { r: 1, c: 3 }, e: { r: 5, c: 3 } },
+          { s: { r: 6, c: 3 }, e: { r: 10, c: 3 } },
+        ];
+        sbuWs['!cols'] = [
+          { wch: 38 },
+          { wch: 14 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 12 },
+          { wch: 19 },
+          { wch: 18 },
+          { wch: 18 },
+        ];
 
         const dndData = buildDndTabData();
         const maxDndRows = Math.max(
@@ -3903,7 +4338,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Compact File Upload */}
+        {/* Compact Two-Step File Select & Upload */}
         <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
           <div
             className="border border-dashed border-slate-300 rounded-xl px-4 py-3 hover:border-indigo-500 transition cursor-pointer bg-slate-50/50 flex flex-wrap items-center justify-between gap-3"
@@ -3912,23 +4347,22 @@ export default function App() {
             onDrop={(e) => {
               e.preventDefault();
               if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                const event = { target: { files: e.dataTransfer.files } } as any;
-                handleFilesSelected(event);
+                stageSelectedFiles(e.dataTransfer.files);
               }
             }}
           >
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 bg-indigo-100 text-indigo-600 rounded-lg flex items-center justify-center">
-                <Upload className="w-4 h-4" />
+                <FolderOpen className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-sm font-semibold text-slate-800">Upload Excel / CSV Files</p>
-                <p className="text-xs text-slate-500">Call Details For TS Cohort & Standard List Files</p>
+                <p className="text-sm font-semibold text-slate-800">Select Excel / CSV Files</p>
+                <p className="text-xs text-slate-500">Select multiple files from one or more folders, then click Upload</p>
               </div>
             </div>
             <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition">
               <FolderOpen className="w-3.5 h-3.5" />
-              <span>Select Files</span>
+              <span>{pendingFiles.length > 0 ? 'Add More Files' : 'Select Files'}</span>
             </span>
           </div>
 
@@ -3941,9 +4375,57 @@ export default function App() {
             className="hidden"
           />
 
+          {pendingFiles.length > 0 && (
+            <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-indigo-900">
+                  Selected Files ({pendingFiles.length}) — Ready to Upload
+                </span>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={clearPendingFiles}
+                    disabled={isLoading}
+                    className="text-xs text-slate-600 hover:text-rose-600 font-semibold disabled:opacity-50"
+                  >
+                    Clear Selection
+                  </button>
+                  <button
+                    type="button"
+                    onClick={processPendingUpload}
+                    disabled={isLoading}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition shadow-xs"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Upload ({pendingFiles.length})</span>
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {pendingFiles.map((file, idx) => (
+                  <div
+                    key={`${file.name}-${idx}`}
+                    className="bg-white border border-indigo-200 rounded-lg px-2.5 py-1 flex items-center gap-2 text-xs"
+                  >
+                    <span className="font-medium text-slate-700">{file.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => removePendingFile(idx)}
+                      className="text-slate-400 hover:text-rose-600 transition"
+                      title="Remove from selection"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {uploadedFilesMap.size > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-500">Uploaded:</span>
                 {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => (
                   <div key={key} className="bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1 flex items-center gap-2 text-xs">
                     <span className="font-medium text-slate-700">{stored.fileName}</span>
