@@ -641,8 +641,9 @@ export default function App() {
   const [newStatus, setNewStatus] = useState<string>('');
   const [newPriority, setNewPriority] = useState<number>(8);
 
-  const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
+  const [activeStep, setActiveStep] = useState<1 | 2>(1);
   const [hasSubmitted, setHasSubmitted] = useState<boolean>(false);
+  const [hasCalculatedFilters, setHasCalculatedFilters] = useState<boolean>(false);
 
   const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
   const [pathConfig, setPathConfig] = useState<PathMappingConfig>(() => hydratePathConfig(DEFAULT_TARGET_DATE_YMD));
@@ -1720,6 +1721,7 @@ export default function App() {
     setUploadedFilesMap(newMap);
     if (newMap.size === 0) {
       setHasSubmitted(false);
+      setHasCalculatedFilters(false);
       setShowExportDropdown(false);
       if (activePreviewTab === 'uploadedFiles') {
         setActivePreviewTab('main');
@@ -1774,6 +1776,7 @@ export default function App() {
     setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
     resetQueueProgressState();
     setHasSubmitted(false);
+    setHasCalculatedFilters(false);
     setShowExportDropdown(false);
     setPreviewModalTarget(null);
     setSegmentFilter('ALL');
@@ -2498,6 +2501,7 @@ export default function App() {
     }
 
     resetQueueProgressState();
+    setHasCalculatedFilters(false);
     setErrorMsg(null);
     setNoticeMsg({
       type: matchedLocalCount === SEGMENT_LOCAL_SPECS.length ? 'success' : 'info',
@@ -2563,6 +2567,7 @@ export default function App() {
     const nextConfig: PathMappingConfig = { ...pathConfig, targetDateYMD: nextYMD };
     setPathConfig(nextConfig);
     resetQueueProgressState();
+    setHasCalculatedFilters(false);
 
     if (cachedFolderFiles.length > 0 && !nextConfig.overrides.main_cohort) {
       const mcSpec = SEGMENT_LOCAL_SPECS[0];
@@ -3395,6 +3400,7 @@ export default function App() {
       setUploadedFilesMap(nextMap);
       setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
       setHasSubmitted(true);
+      setHasCalculatedFilters(false);
 
       const finalElapsed = Math.round(performance.now() - startedAt);
       const finalOverallPct =
@@ -3417,7 +3423,7 @@ export default function App() {
       } else {
         setNoticeMsg({
           type: 'success',
-          text: `Processed ${totalCount} source${totalCount === 1 ? '' : 's'} in ${(finalElapsed / 1000).toFixed(1)}s. Review results in 2. DND & Ready MSISDN and 3. Ready Lead Lists.`,
+          text: `Processed ${totalCount} source${totalCount === 1 ? '' : 's'} in ${(finalElapsed / 1000).toFixed(1)}s. Review results in DND & Exclude Call Details.`,
         });
       }
     } catch (err: any) {
@@ -4092,6 +4098,7 @@ export default function App() {
       localStorage.setItem('ts_cohort_submitted_segments', JSON.stringify(committed));
       setCurrentPage(1);
       setHasSubmitted(true);
+      setHasCalculatedFilters(true);
 
       const diag = getCohortMatchDiagnostic(cohortRows, committed, todayYMD, masterMsisdnSet);
       if (diag) {
@@ -4099,14 +4106,13 @@ export default function App() {
       } else {
         setNoticeMsg({
           type: 'success',
-          text: 'Date filters applied. Ready to review and export.'
+          text: 'Date filters applied. Export is now available.',
         });
       }
 
       setCalcProgress(100);
       setCalcStatus('Calculation complete');
       await new Promise<void>(r => setTimeout(r, 260));
-      setActiveStep(3);
     } finally {
       setIsCalculating(false);
       setCalcProgress(0);
@@ -9876,9 +9882,8 @@ export default function App() {
   }, [uploadedFilesMap]);
 
   const stepsMeta = [
-    { step: 1 as const, label: '1. Processing & Paths' },
-    { step: 2 as const, label: '2. DND & Ready MSISDN' },
-    { step: 3 as const, label: '3. Ready Lead Lists' },
+    { step: 1 as const, label: 'Import Data' },
+    { step: 2 as const, label: 'DND & Exclude Call Details' },
   ];
 
   const selectedFolderBadgeName = folderScanMeta
@@ -10048,7 +10053,7 @@ export default function App() {
           </div>
         )}
 
-        {/* STEP 1: 1. Processing & Paths */}
+        {/* Import Data */}
         {activeStep === 1 && (
           <div className="space-y-4">
             {/* Page 1 Action Bar: Select Folder, Counter (0 out of 15 · 1 Auto), Process */}
@@ -10323,14 +10328,14 @@ export default function App() {
           </div>
         )}
 
-        {/* STEP 2: 2. DND & Ready MSISDN */}
+        {/* DND & Exclude Call Details */}
         {activeStep === 2 && (
           <div className="space-y-4">
-            {/* 1. Acquisition & 2. Retention Date Filters + Submit Button */}
+            {/* Acquisition & Retention Date Filters + Calculate & Export */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
               <div className="flex flex-col lg:flex-row lg:items-start gap-5 xl:gap-8">
                 <div className="space-y-1.5 shrink-0">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">1. Acquisition</h2>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">Acquisition</h2>
                   <div className="space-y-1.5">
                     {acquisitionSegments.map(seg => (
                       <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
@@ -10369,7 +10374,7 @@ export default function App() {
                 </div>
 
                 <div className="space-y-1.5 shrink-0">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">2. Retention</h2>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">Retention</h2>
                   <div className="space-y-1.5">
                     {retentionSegments.map(seg => (
                       <div key={seg.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
@@ -10435,21 +10440,10 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>Back to Processing &amp; Paths</span>
+                  <span>Back to Import Data</span>
                 </button>
 
                 <div className="flex flex-wrap items-center gap-2.5">
-                  {hasSubmitted && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveStep(3)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 border border-blue-300 text-blue-700 hover:bg-blue-50 rounded-lg text-xs font-semibold transition"
-                    >
-                      <span>View Ready Lead Lists</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     onClick={handleGlobalSubmit}
@@ -10458,30 +10452,105 @@ export default function App() {
                   >
                     {isCalculating ? `Calculating (${calcProgress}%)...` : 'Apply Date Filters & Calculate'}
                   </button>
+
+                  {hasCalculatedFilters && (
+                    <div className="relative" ref={exportMenuRef}>
+                      <button
+                        type="button"
+                        onClick={() => setShowExportDropdown(prev => !prev)}
+                        disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                        aria-expanded={showExportDropdown}
+                        aria-haspopup="menu"
+                        className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow-xs"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>Export Excel (.xlsx)</span>
+                        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
+                      </button>
+
+                      {showExportDropdown && uploadedFilesMap.size > 0 && (
+                        <div role="menu" className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40">
+                          <div className="px-3.5 py-1.5 border-b border-slate-100">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Select Workbook</p>
+                          </div>
+                          {mainCohortPerFile.length === 0 ? (
+                            <div className="px-3.5 py-2.5 text-xs text-slate-400">No Main Cohort workbook loaded yet.</div>
+                          ) : (
+                            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                              {mainCohortPerFile.length > 1 && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={isLoading}
+                                  onClick={() => {
+                                    setShowExportDropdown(false);
+                                    downloadMainCohortExcel();
+                                  }}
+                                  className="w-full px-3.5 py-2.5 text-left bg-emerald-50/60 hover:bg-emerald-100/70 transition flex items-start gap-2.5"
+                                >
+                                  <Download className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-emerald-900 truncate">Export All Main Cohort ({mainCohortPerFile.length})</p>
+                                    <p className="text-[11px] text-emerald-700">Download all enriched workbooks</p>
+                                  </div>
+                                </button>
+                              )}
+                              {mainCohortPerFile.map((item, idx) => (
+                                <button
+                                  key={`${item.file.fileName}-${idx}`}
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={isLoading}
+                                  onClick={() => {
+                                    setShowExportDropdown(false);
+                                    downloadMainCohortExcel(idx);
+                                  }}
+                                  className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 transition flex items-start gap-2.5"
+                                >
+                                  <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-slate-800 truncate">{item.file.fileName}</p>
+                                    <p className="text-[11px] text-slate-500">main_cohort, SBU Year Summary &amp; Dnd</p>
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                            onClick={() => {
+                              setShowExportDropdown(false);
+                              downloadFinalExcel();
+                            }}
+                            className="w-full px-3.5 py-2.5 text-left hover:bg-blue-50 disabled:opacity-40 transition flex items-start gap-2.5 border-t border-slate-100"
+                          >
+                            <FileSpreadsheet className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-slate-800 truncate">DND Summary Workbook</p>
+                              <p className="text-[11px] text-slate-500 truncate">{`TS_Cohort_Export_${todayYMD}.xlsx`}</p>
+                            </div>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* 5 KPI Summary Cards + 3. Summary Table */}
+            {/* KPI Summary Cards + Summary Table */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5">
               <div className="flex flex-col xl:flex-row xl:items-start gap-5 xl:gap-8">
                 <div className="flex-1 min-w-0 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h2 className="text-sm font-bold text-slate-900">DND &amp; Ready MSISDN Summary</h2>
+                      <h2 className="text-sm font-bold text-slate-900">DND &amp; Exclude Call Details Summary</h2>
                       <p className="text-xs text-slate-500">
                         Priority-deduplicated exclusion sets and filtered telesales call activity.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={downloadFinalExcel}
-                      disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold transition"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Export DND (.xlsx)</span>
-                    </button>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
@@ -10523,9 +10592,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 3. Summary Table */}
+                {/* Summary Table */}
                 <div className="space-y-1.5 w-full xl:w-[320px] shrink-0">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">3. Summary</h2>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">Summary</h2>
                   <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50/70">
                     <table className="w-full text-left border-collapse">
                       <thead>
@@ -10596,14 +10665,14 @@ export default function App() {
               </div>
             </div>
 
-            {/* Step 2 Preview Tabs: Master Priority List & Filter Call Details */}
+            {/* Preview Tabs: Master Priority List, Filter Call Details & Main Cohort */}
             <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
                   className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
-                    activePreviewTab !== 'cohort'
+                    activePreviewTab === 'main' || (activePreviewTab !== 'cohort' && activePreviewTab !== 'mainCohort' && activePreviewTab !== 'sbuSummary')
                       ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
@@ -10623,251 +10692,13 @@ export default function App() {
                   <FileSpreadsheet className="w-3.5 h-3.5" />
                   <span>Filter Call Details ({filteredCohortRows.length.toLocaleString()})</span>
                 </button>
-              </div>
-
-              <select
-                value={segmentFilter}
-                onChange={(e) => {
-                  setSegmentFilter(e.target.value);
-                  setActivePreviewTab('cohort');
-                  setCurrentPage(1);
-                }}
-                aria-label="Filter Segment"
-                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:outline-none focus:ring-2 focus:ring-blue-500"
-              >
-                <option value="ALL">Filter Segment: All</option>
-                {submittedCohortSegments.map(seg => (
-                  <option key={seg.id} value={seg.label}>{seg.label}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                      <th className="px-5 py-3 w-14 text-center">#</th>
-                      {activePreviewTab === 'cohort' ? (
-                        <>
-                          <th className="px-5 py-3">Date</th>
-                          <th className="px-5 py-3">MSISDN</th>
-                          <th className="px-5 py-3">Status</th>
-                          <th className="px-5 py-3">Matched Segment</th>
-                          <th className="px-5 py-3">Sheet Source</th>
-                        </>
-                      ) : (
-                        <>
-                          <th className="px-5 py-3">MSISDN</th>
-                          <th className="px-5 py-3">Status</th>
-                          <th className="px-5 py-3">Priority Order</th>
-                        </>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
-                    {(() => {
-                      const list = activePreviewTab === 'cohort'
-                        ? visibleCohortRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map(r => ({
-                            col1: r.dateStr, col2: r.msisdn, col3: r.status, col4: r.matchedSegment, col5: r.sheetSource,
-                          }))
-                        : visibleMainRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map(r => ({
-                            col1: r.msisdn, col2: r.status, col3: `Priority ${r.priority}`, col4: '', col5: '',
-                          }));
-                      if (list.length === 0) {
-                        return (
-                          <tr>
-                            <td colSpan={activePreviewTab === 'cohort' ? 6 : 4} className="px-5 py-10 text-center text-sm text-slate-400">
-                              No records processed yet. Select Folder and click Process in Tab 1.
-                            </td>
-                          </tr>
-                        );
-                      }
-                      return list.map((row, idx) => {
-                        const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
-                        return (
-                          <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
-                            <td className="px-5 py-2.5 text-center text-xs font-semibold text-slate-400 tabular-nums">{globalIdx}</td>
-                            <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{row.col1}</td>
-                            <td className="px-5 py-2.5">
-                              {row.col2 ? (
-                                <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 rounded-md text-xs font-semibold">
-                                  {row.col2}
-                                </span>
-                              ) : (
-                                <span className="text-slate-300 text-xs">—</span>
-                              )}
-                            </td>
-                            <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.col3}</td>
-                            {activePreviewTab === 'cohort' && (
-                              <>
-                                <td className="px-5 py-2.5">
-                                  <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
-                                    {row.col4}
-                                  </span>
-                                </td>
-                                <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.col5}</td>
-                              </>
-                            )}
-                          </tr>
-                        );
-                      });
-                    })()}
-                  </tbody>
-                </table>
-              </div>
-              {(() => {
-                const count = activePreviewTab === 'cohort' ? visibleCohortRows.length : visibleMainRows.length;
-                const pages = Math.ceil(count / rowsPerPage) || 1;
-                if (pages <= 1) return null;
-                return (
-                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-                    <span className="text-xs text-slate-500 tabular-nums">
-                      Page {currentPage} of {pages} ({count.toLocaleString()} records)
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-                        disabled={currentPage === 1}
-                        className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
-                      >
-                        <ChevronLeft className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCurrentPage(p => Math.min(p + 1, pages))}
-                        disabled={currentPage === pages}
-                        className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
-                      >
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })()}
-            </div>
-          </div>
-        )}
-
-        {/* STEP 3: 3. Ready Lead Lists */}
-        {activeStep === 3 && (
-          <div className="space-y-4">
-            {/* Segment 2 Acquisition Ready Lead Lists Summary */}
-            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">Ready Lead Lists (Main Cohort)</h2>
-                  <p className="text-xs text-slate-500">
-                    Export enriched Main Cohort workbooks and DND Summary workbooks.
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setActiveStep(2)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Back to DND &amp; Ready MSISDN</span>
-                  </button>
-
-                  <div className="relative" ref={exportMenuRef}>
-                    <button
-                      type="button"
-                      onClick={() => setShowExportDropdown(prev => !prev)}
-                      disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
-                      aria-expanded={showExportDropdown}
-                      aria-haspopup="menu"
-                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow-xs"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Export Excel (.xlsx)</span>
-                      <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
-                    </button>
-
-                    {showExportDropdown && uploadedFilesMap.size > 0 && (
-                      <div role="menu" className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40">
-                        <div className="px-3.5 py-1.5 border-b border-slate-100">
-                          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Select Workbook</p>
-                        </div>
-                        {mainCohortPerFile.length === 0 ? (
-                          <div className="px-3.5 py-2.5 text-xs text-slate-400">No Main Cohort workbook loaded yet.</div>
-                        ) : (
-                          <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
-                            {mainCohortPerFile.length > 1 && (
-                              <button
-                                type="button"
-                                role="menuitem"
-                                disabled={isLoading}
-                                onClick={() => {
-                                  setShowExportDropdown(false);
-                                  downloadMainCohortExcel();
-                                }}
-                                className="w-full px-3.5 py-2.5 text-left bg-emerald-50/60 hover:bg-emerald-100/70 transition flex items-start gap-2.5"
-                              >
-                                <Download className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                                <div className="min-w-0">
-                                  <p className="text-xs font-bold text-emerald-900 truncate">Export All Main Cohort ({mainCohortPerFile.length})</p>
-                                  <p className="text-[11px] text-emerald-700">Download all enriched workbooks</p>
-                                </div>
-                              </button>
-                            )}
-                            {mainCohortPerFile.map((item, idx) => (
-                              <button
-                                key={`${item.file.fileName}-${idx}`}
-                                type="button"
-                                role="menuitem"
-                                disabled={isLoading}
-                                onClick={() => {
-                                  setShowExportDropdown(false);
-                                  downloadMainCohortExcel(idx);
-                                }}
-                                className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 transition flex items-start gap-2.5"
-                              >
-                                <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                                <div className="min-w-0">
-                                  <p className="text-xs font-semibold text-slate-800 truncate">{item.file.fileName}</p>
-                                  <p className="text-[11px] text-slate-500">main_cohort, SBU Year Summary &amp; Dnd</p>
-                                </div>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
-                          onClick={() => {
-                            setShowExportDropdown(false);
-                            downloadFinalExcel();
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left hover:bg-blue-50 disabled:opacity-40 transition flex items-start gap-2.5 border-t border-slate-100"
-                        >
-                          <FileSpreadsheet className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-800 truncate">DND Summary Workbook</p>
-                            <p className="text-[11px] text-slate-500 truncate">{`TS_Cohort_Export_${todayYMD}.xlsx`}</p>
-                          </div>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Retention Main Cohort & Inspector Tabs */}
-            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
                 {mainCohortFile && (
                   <>
                     <button
                       type="button"
                       onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
                       className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
-                        activePreviewTab === 'mainCohort' || (activePreviewTab !== 'sbuSummary' && activePreviewTab !== 'uploadedFiles')
+                        activePreviewTab === 'mainCohort'
                           ? 'bg-blue-600 text-white'
                           : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
@@ -10889,116 +10720,26 @@ export default function App() {
                     </button>
                   </>
                 )}
-
-                {uploadedFilesMap.size > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => { setActivePreviewTab('uploadedFiles'); setCurrentPage(1); }}
-                    className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
-                      activePreviewTab === 'uploadedFiles' || (!mainCohortFile && activePreviewTab !== 'sbuSummary')
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>Uploaded Files ({uploadedFilesMap.size})</span>
-                  </button>
-                )}
               </div>
 
-              {mainCohortFile && (
-                <button
-                  type="button"
-                  onClick={() => downloadMainCohortExcel()}
-                  disabled={isLoading}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download Enriched Main Cohort (.xlsx)</span>
-                </button>
-              )}
+              <select
+                value={segmentFilter}
+                onChange={(e) => {
+                  setSegmentFilter(e.target.value);
+                  setActivePreviewTab('cohort');
+                  setCurrentPage(1);
+                }}
+                aria-label="Filter Segment"
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="ALL">Filter Segment: All</option>
+                {submittedCohortSegments.map(seg => (
+                  <option key={seg.id} value={seg.label}>{seg.label}</option>
+                ))}
+              </select>
             </div>
 
-            {activePreviewTab === 'uploadedFiles' || (!mainCohortFile && activePreviewTab !== 'sbuSummary') ? (
-              <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">Loaded File Inspector</h3>
-                    <p className="text-xs text-slate-500">Select any loaded source file to inspect its sheets and first 100 rows.</p>
-                  </div>
-                  {previewState.rows.length > 0 && (
-                    <span className="text-xs font-medium text-slate-500 tabular-nums">
-                      Showing {previewState.rows.length} rows{previewState.truncated ? ' (first 100)' : ''}
-                    </span>
-                  )}
-                </div>
-
-                {uploadedFilesMap.size === 0 ? (
-                  <p className="text-xs text-slate-400 py-6 text-center">No files processed yet.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => {
-                      const slotLabel = stored.isMainCohort ? 'Retention' : stored.isAcquisitionLead ? 'Acquisition' : stored.isCohort ? 'Call Details' : 'Exclude';
-                      const active = key === selectedRawPreviewKey;
-                      const fileSize = (stored.rawFileObj ?? stored.mainCohortFileObj)?.size;
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => {
-                            setSelectedRawPreviewKey(key);
-                            setActivePreviewTab('uploadedFiles');
-                            void loadFilePreviewData({ file: stored.rawFileObj ?? stored.mainCohortFileObj, stored });
-                          }}
-                          className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition flex items-center gap-2 ${
-                            active
-                              ? 'bg-blue-50 border-blue-500 text-blue-900'
-                              : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold uppercase text-slate-600">
-                            {slotLabel}
-                          </span>
-                          <span className="max-w-[220px] truncate">{stored.fileName}</span>
-                          {fileSize ? <span className="text-[10px] text-slate-400 tabular-nums">{formatFileSize(fileSize)}</span> : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {previewState.rows.length > 0 && (
-                  <div className="overflow-auto max-h-[480px] border border-slate-200 rounded-xl">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead className="sticky top-0 bg-slate-100 z-10">
-                        <tr className="border-b border-slate-200 text-slate-600 font-bold">
-                          <th className="px-3 py-2 w-12 text-center border-r border-slate-200 bg-slate-100">#</th>
-                          {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
-                            <th key={cIdx} className="px-3 py-2 whitespace-nowrap border-r border-slate-200 last:border-r-0">
-                              {indexToColLetters(cIdx)}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 text-slate-700">
-                        {previewState.rows.map((row, rIdx) => (
-                          <tr key={rIdx} className={rIdx === 0 ? 'bg-blue-50/50 font-semibold text-slate-900' : 'hover:bg-slate-50'}>
-                            <td className="px-3 py-1.5 text-center text-[11px] font-semibold text-slate-400 border-r border-slate-100 bg-slate-50/70 tabular-nums">
-                              {rIdx + 1}
-                            </td>
-                            {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
-                              <td key={cIdx} className="px-3 py-1.5 whitespace-nowrap border-r border-slate-100 last:border-r-0 max-w-[260px] truncate" title={row[cIdx] || ''}>
-                                {row[cIdx] || ''}
-                              </td>
-                            ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            ) : activePreviewTab === 'sbuSummary' && mainCohortFile ? (
+            {activePreviewTab === 'sbuSummary' && mainCohortFile ? (
               <div className="bg-white rounded-xl border border-slate-200 p-6 overflow-x-auto">
                 <div className="inline-block min-w-max space-y-5">
                   <div className="text-[15px] font-bold text-[#1E1B4B] tracking-tight">
@@ -11084,13 +10825,12 @@ export default function App() {
                   </table>
                 </div>
               </div>
-            ) : (
+            ) : activePreviewTab === 'mainCohort' && mainCohortFile ? (
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                        <th className="px-5 py-3 w-14 text-center">#</th>
                         <th className="px-5 py-3">Col A (MSISDN)</th>
                         <th className="px-5 py-3">CLM_Mapping</th>
                       </tr>
@@ -11098,21 +10838,17 @@ export default function App() {
                     <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
                       {mainCohortDataRows.length === 0 ? (
                         <tr>
-                          <td colSpan={3} className="px-5 py-10 text-center text-sm text-slate-400">
+                          <td colSpan={2} className="px-5 py-10 text-center text-sm text-slate-400">
                             No Retention Main Cohort rows available.
                           </td>
                         </tr>
                       ) : (
-                        mainCohortDataRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map((row, idx) => {
-                          const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
-                          return (
-                            <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
-                              <td className="px-5 py-2.5 text-center text-xs font-semibold text-slate-400 tabular-nums">{globalIdx}</td>
-                              <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{row.msisdn}</td>
-                              <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.clmMapping || '—'}</td>
-                            </tr>
-                          );
-                        })
+                        mainCohortDataRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map((row, idx) => (
+                          <tr key={`${row.msisdn}-${idx}`} className="hover:bg-slate-50/80 transition">
+                            <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{row.msisdn}</td>
+                            <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.clmMapping || '—'}</td>
+                          </tr>
+                        ))
                       )}
                     </tbody>
                   </table>
@@ -11142,6 +10878,107 @@ export default function App() {
                     </div>
                   </div>
                 )}
+              </div>
+            ) : (
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                        {activePreviewTab === 'cohort' ? (
+                          <>
+                            <th className="px-5 py-3">Date</th>
+                            <th className="px-5 py-3">MSISDN</th>
+                            <th className="px-5 py-3">Status</th>
+                            <th className="px-5 py-3">Matched Segment</th>
+                            <th className="px-5 py-3">Sheet Source</th>
+                          </>
+                        ) : (
+                          <>
+                            <th className="px-5 py-3">MSISDN</th>
+                            <th className="px-5 py-3">Status</th>
+                            <th className="px-5 py-3">Priority Order</th>
+                          </>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
+                      {(() => {
+                        const list = activePreviewTab === 'cohort'
+                          ? visibleCohortRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map(r => ({
+                              col1: r.dateStr, col2: r.msisdn, col3: r.status, col4: r.matchedSegment, col5: r.sheetSource,
+                            }))
+                          : visibleMainRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map(r => ({
+                              col1: r.msisdn, col2: r.status, col3: `Priority ${r.priority}`, col4: '', col5: '',
+                            }));
+                        if (list.length === 0) {
+                          return (
+                            <tr>
+                              <td colSpan={activePreviewTab === 'cohort' ? 5 : 3} className="px-5 py-10 text-center text-sm text-slate-400">
+                                No records processed yet. Select Folder and click Process in Import Data.
+                              </td>
+                            </tr>
+                          );
+                        }
+                        return list.map((row, idx) => (
+                          <tr key={`${row.col1}-${idx}`} className="hover:bg-slate-50/80 transition">
+                            <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{row.col1}</td>
+                            <td className="px-5 py-2.5">
+                              {row.col2 ? (
+                                <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 rounded-md text-xs font-semibold">
+                                  {row.col2}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.col3}</td>
+                            {activePreviewTab === 'cohort' && (
+                              <>
+                                <td className="px-5 py-2.5">
+                                  <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
+                                    {row.col4}
+                                  </span>
+                                </td>
+                                <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.col5}</td>
+                              </>
+                            )}
+                          </tr>
+                        ));
+                      })()}
+                    </tbody>
+                  </table>
+                </div>
+                {(() => {
+                  const count = activePreviewTab === 'cohort' ? visibleCohortRows.length : visibleMainRows.length;
+                  const pages = Math.ceil(count / rowsPerPage) || 1;
+                  if (pages <= 1) return null;
+                  return (
+                    <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                      <span className="text-xs text-slate-500 tabular-nums">
+                        Page {currentPage} of {pages} ({count.toLocaleString()} records)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
+                          disabled={currentPage === 1}
+                          className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCurrentPage(p => Math.min(p + 1, pages))}
+                          disabled={currentPage === pages}
+                          className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -11582,7 +11419,6 @@ export default function App() {
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="sticky top-0 bg-slate-100 z-10">
                       <tr className="border-b border-slate-200 text-slate-600 font-bold">
-                        <th className="px-3 py-2 w-12 text-center border-r border-slate-200 bg-slate-100">#</th>
                         {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
                           <th key={cIdx} className="px-3 py-2 whitespace-nowrap border-r border-slate-200 last:border-r-0">
                             {indexToColLetters(cIdx)}
@@ -11593,9 +11429,6 @@ export default function App() {
                     <tbody className="divide-y divide-slate-100 text-slate-700">
                       {previewState.rows.map((row, rIdx) => (
                         <tr key={rIdx} className={rIdx === 0 ? 'bg-indigo-50/50 font-semibold text-slate-900' : 'hover:bg-slate-50'}>
-                          <td className="px-3 py-1.5 text-center text-[11px] font-semibold text-slate-400 border-r border-slate-100 bg-slate-50/70 tabular-nums">
-                            {rIdx + 1}
-                          </td>
                           {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
                             <td key={cIdx} className="px-3 py-1.5 whitespace-nowrap border-r border-slate-100 last:border-r-0 max-w-[280px] truncate" title={row[cIdx] || ''}>
                               {row[cIdx] || ''}
