@@ -233,7 +233,7 @@ export default function App() {
     );
   }, [todayYMD]);
 
-  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort'>('main');
+  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort' | 'sbuSummary'>('main');
   const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [rowsPerPage] = useState<number>(25);
@@ -1026,7 +1026,7 @@ export default function App() {
     const removed = newMap.get(key);
     newMap.delete(key);
     setUploadedFilesMap(newMap);
-    if (removed?.isMainCohort && activePreviewTab === 'mainCohort') {
+    if (removed?.isMainCohort && (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary')) {
       setActivePreviewTab('main');
       setCurrentPage(1);
     }
@@ -1037,7 +1037,7 @@ export default function App() {
     setPendingFiles([]);
     setNoticeMsg(null);
     setErrorMsg(null);
-    if (activePreviewTab === 'mainCohort') {
+    if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary') {
       setActivePreviewTab('main');
       setCurrentPage(1);
     }
@@ -1438,6 +1438,53 @@ export default function App() {
     };
   }, [submittedCohortSegments]);
 
+  const mainCohortReportDateLabel = useMemo(() => {
+    if (mainCohortFile?.fileName) {
+      const base = mainCohortFile.fileName
+        .replace(/\.[^/.]+$/, '')
+        .replace(/\s*\(\d+\)\s*$/, '')
+        .replace(/\s*-\s*copy(?:\s*\(\d+\))?\s*$/i, '')
+        .trim();
+      const m = /^main[\s_]+cohort[\s_]+on[\s_:-]*(.+)$/i.exec(base);
+      if (m && m[1]) {
+        let candidate = m[1].trim();
+        if (
+          (candidate.startsWith('(') && candidate.endsWith(')')) ||
+          (candidate.startsWith('[') && candidate.endsWith(']'))
+        ) {
+          candidate = candidate.slice(1, -1).trim();
+        }
+        if (/\d/.test(candidate)) {
+          return candidate;
+        }
+      }
+    }
+
+    let latestEndYmd = todayYMD;
+    let maxUtc = -1;
+    for (let i = 0; i < submittedCohortSegments.length; i++) {
+      const seg = submittedCohortSegments[i];
+      const endYmd = seg.useCustomDates ? seg.endDate : todayYMD;
+      const utc = ymdToUTC(endYmd);
+      if (utc > maxUtc) {
+        maxUtc = utc;
+        latestEndYmd = endYmd;
+      }
+    }
+    const parts = latestEndYmd.split('-');
+    if (parts.length === 3) {
+      const monthNames = [
+        'January', 'February', 'March', 'April', 'May', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December',
+      ];
+      const mIdx = Number(parts[1]) - 1;
+      if (mIdx >= 0 && mIdx < 12) {
+        return `${parts[2]}-${monthNames[mIdx]}-${parts[0]}`;
+      }
+    }
+    return latestEndYmd;
+  }, [mainCohortFile, submittedCohortSegments, todayYMD]);
+
   const getClmDndScope = (clmMapping: string): { acq: boolean; ret: boolean; ordered: boolean } => {
     const norm = clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
     if (!norm) {
@@ -1592,18 +1639,20 @@ export default function App() {
         col3: `Priority ${r.priority}`,
         col4: '',
         col5: '',
-        col6: ''
+        col6: '',
+        isDndMatched: false,
       }));
     }
     if (activePreviewTab === 'mainCohort') {
       return mainCohortDataRows.map((r, idx) => ({
         id: idx + 1,
         col1: r.msisdn,
-        col2: r.aa,
-        col3: r.ab,
-        col4: r.ac,
-        col5: r.ad,
-        col6: r.clmMapping
+        col2: r.clmMapping,
+        col3: '',
+        col4: '',
+        col5: '',
+        col6: '',
+        isDndMatched: Boolean(r.aa || r.ab || r.ac || r.ad),
       }));
     }
     return visibleCohortRows.map((r, idx) => ({
@@ -1613,7 +1662,8 @@ export default function App() {
       col3: r.status,
       col4: r.matchedSegment,
       col5: r.sheetSource,
-      col6: ''
+      col6: '',
+      isDndMatched: false,
     }));
   }, [activePreviewTab, visibleMainRows, mainCohortDataRows, visibleCohortRows]);
 
@@ -2493,6 +2543,72 @@ export default function App() {
     return emptySet;
   };
 
+  const parseSstValues = (sharedStringsXml: string | null): string[] => {
+    if (!sharedStringsXml) return [];
+    const vals: string[] = [];
+    let pos = 0;
+    while (true) {
+      const siStart = sharedStringsXml.indexOf('<si', pos);
+      if (siStart < 0) break;
+      const nextCh = sharedStringsXml[siStart + 3];
+      if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
+        pos = siStart + 3;
+        continue;
+      }
+      const siOpenEnd = sharedStringsXml.indexOf('>', siStart);
+      if (siOpenEnd < 0) break;
+      if (sharedStringsXml[siOpenEnd - 1] === '/') {
+        vals.push('');
+        pos = siOpenEnd + 1;
+        continue;
+      }
+      const siEnd = sharedStringsXml.indexOf('</si>', siOpenEnd + 1);
+      if (siEnd < 0) break;
+      const inner = sharedStringsXml.slice(siOpenEnd + 1, siEnd);
+      let text = '';
+      let tCursor = 0;
+      while (true) {
+        const tStart = inner.indexOf('<t', tCursor);
+        if (tStart < 0) break;
+        const tNext = inner[tStart + 2];
+        if (tNext !== '>' && tNext !== ' ' && tNext !== '/') {
+          tCursor = tStart + 2;
+          continue;
+        }
+        const tOpenEnd = inner.indexOf('>', tStart);
+        if (tOpenEnd < 0) break;
+        if (inner[tOpenEnd - 1] === '/') {
+          tCursor = tOpenEnd + 1;
+          continue;
+        }
+        const tClose = inner.indexOf('</t>', tOpenEnd + 1);
+        if (tClose < 0) break;
+        text += inner.slice(tOpenEnd + 1, tClose);
+        tCursor = tClose + 4;
+      }
+      vals.push(
+        text
+          .replace(/&amp;/g, '&')
+          .replace(/&lt;/g, '<')
+          .replace(/&gt;/g, '>')
+          .replace(/&quot;/g, '"')
+          .replace(/&apos;/g, "'")
+      );
+      pos = siEnd + 5;
+    }
+    return vals;
+  };
+
+  const isUnnecessaryMainCohortColHeader = (rawText: string): boolean => {
+    const norm = rawText.trim().toLowerCase().replace(/\s+/g, ' ');
+    return (
+      norm === 'all dnd' ||
+      norm === 'ordered customer' ||
+      /^acquisition\s*\[\s*\d+\s*d\s*&\s*\d+\s*d\s*\]$/i.test(norm) ||
+      /^retention\s*\[\s*\d+\s*d\s*&\s*\d+\s*d\s*\]$/i.test(norm)
+    );
+  };
+
   const countSstEntries = (sharedStringsXml: string): number => {
     let pos = 0;
     let count = 0;
@@ -2674,6 +2790,7 @@ export default function App() {
     summaryTotalNumCommaXfId: number;
     summaryTotalNumPlainXfId: number;
     summaryTotalPctXfId: number;
+    summaryTitleXfId: number;
     getHighlightXf: (origXfId: number, forceIntFmt: boolean) => number;
     getBorderedXf: (origXfId: number, forceIntFmt: boolean) => number;
     finalize: () => string;
@@ -2714,6 +2831,7 @@ export default function App() {
         summaryTotalNumCommaXfId: 0,
         summaryTotalNumPlainXfId: 0,
         summaryTotalPctXfId: 0,
+        summaryTitleXfId: 0,
         getHighlightXf: () => 0,
         getBorderedXf: () => 0,
         finalize: () => baseStylesXml,
@@ -2757,6 +2875,7 @@ export default function App() {
     const dataFontId = baseFontCount;
     const headerFontId = baseFontCount + 1;
     const totalFontId = baseFontCount + 2;
+    const titleFontId = baseFontCount + 3;
     const headerFillId = baseFillCount;
     const totalFillId = baseFillCount + 1;
     const highlightFillId = baseFillCount + 2;
@@ -2765,7 +2884,8 @@ export default function App() {
     const appendedFonts =
       '<font><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>' +
       '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>' +
-      '<font><b/><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>';
+      '<font><b/><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>' +
+      '<font><b/><sz val="11"/><color rgb="FF1E1B4B"/><name val="Calibri"/><family val="2"/></font>';
     const appendedFills =
       '<fill><patternFill patternType="solid"><fgColor rgb="FF26105B"/><bgColor indexed="64"/></patternFill></fill>' +
       '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>' +
@@ -2786,8 +2906,9 @@ export default function App() {
     const summaryTotalNumCommaXfId = baseXfCount + 10;
     const summaryTotalNumPlainXfId = baseXfCount + 11;
     const summaryTotalPctXfId = baseXfCount + 12;
+    const summaryTitleXfId = baseXfCount + 13;
 
-    const STATIC_XF_COUNT = 13;
+    const STATIC_XF_COUNT = 14;
     const appendedStaticXfs =
       `<xf numFmtId="0" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="0"${xfIdAttr} applyNumberFormat="1" applyFont="1"/>` +
@@ -2801,7 +2922,8 @@ export default function App() {
       `<xf numFmtId="0" fontId="${totalFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>` +
       `<xf numFmtId="3" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="1" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
-      `<xf numFmtId="9" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`;
+      `<xf numFmtId="9" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
+      `<xf numFmtId="0" fontId="${titleFontId}" fillId="0" borderId="0"${xfIdAttr} applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>`;
 
     const dynamicXfs: string[] = [];
     const highlightXfCache = new Map<string, number>();
@@ -2854,7 +2976,7 @@ export default function App() {
 
     const finalize = (): string => {
       let nextStylesXml = baseStylesXml;
-      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fonts', appendedFonts, baseFontCount + 3);
+      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fonts', appendedFonts, baseFontCount + 4);
       nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fills', appendedFills, baseFillCount + 3);
       nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'borders', appendedBorders, baseBorderCount + 1);
       nextStylesXml = insertIntoXmlCollection(
@@ -2881,6 +3003,7 @@ export default function App() {
       summaryTotalNumCommaXfId,
       summaryTotalNumPlainXfId,
       summaryTotalPctXfId,
+      summaryTitleXfId,
       getHighlightXf,
       getBorderedXf,
       finalize,
@@ -3223,9 +3346,85 @@ export default function App() {
     };
   };
 
+  const sbuYearSummaryData = useMemo(
+    () => computeSbuYearSummaryData(mainCohortEnrichedRows),
+    [mainCohortEnrichedRows]
+  );
+
+  const computeSbuYearSummaryColWidths = (
+    s: ReturnType<typeof computeSbuYearSummaryData>,
+    dateHeaderText: string
+  ): number[] => {
+    const maxLen = (vals: Array<string | number>, minW: number, pad = 4): number => {
+      let m = 0;
+      for (const v of vals) {
+        const lines = String(v ?? '').split('\n');
+        for (const line of lines) {
+          if (line.length > m) m = line.length;
+        }
+      }
+      return Math.min(60, Math.max(minW, m + pad));
+    };
+
+    const sub2226Text = `${s.sub2226.toLocaleString('en-US')}\n(${s.pct2226}%)`;
+    const sub1721Text = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
+
+    const col1 = maxLen(
+      ['Last_Served_Year', 'CLM_Mapping', 'Total', ...s.yearRows.map(r => r.year), ...s.clmRows.map(c => c.label)],
+      16,
+      4
+    );
+    const col2 = maxLen(
+      [
+        'Cohort',
+        '2017 - 2021',
+        s.totalCohort.toLocaleString('en-US'),
+        s.clmTotal1721,
+        ...s.yearRows.map(r => r.cohort.toLocaleString('en-US')),
+        ...s.clmRows.map(c => c.y1721),
+      ],
+      12,
+      4
+    );
+    const col3 = maxLen(
+      ['Ratio', '2022 - 2026', '100%', s.clmTotal2226, ...s.clmRows.map(c => c.y2226)],
+      12,
+      4
+    );
+    const col4 = maxLen(
+      ['Subtotal', 'Total', sub2226Text, sub1721Text, s.clmGrandTotal, ...s.clmRows.map(c => c.y1721 + c.y2226)],
+      12,
+      4
+    );
+    const col5 = maxLen(
+      ['Female', s.totalFemale.toLocaleString('en-US'), ...s.yearRows.map(r => r.female.toLocaleString('en-US'))],
+      10,
+      4
+    );
+    const col6 = maxLen(
+      ['Second_Main_SBU', s.totalSecondSbu.toLocaleString('en-US'), ...s.yearRows.map(r => r.secondSbu.toLocaleString('en-US'))],
+      14,
+      4
+    );
+    const col7 = maxLen(
+      ['Third_Main_SBU', s.totalThirdSbu.toLocaleString('en-US'), ...s.yearRows.map(r => r.thirdSbu.toLocaleString('en-US'))],
+      14,
+      4
+    );
+    const col8 = maxLen(
+      ['Fourth_Main_SBU', s.totalFourthSbu.toLocaleString('en-US'), ...s.yearRows.map(r => r.fourthSbu.toLocaleString('en-US'))],
+      14,
+      4
+    );
+
+    void dateHeaderText;
+    return [col1, col2, col3, col4, col5, col6, col7, col8];
+  };
+
   const buildSbuYearSummarySheetXml = (
     enrichedRows: MainCohortEnrichedRow[],
-    stylesInfo: StylesManager
+    stylesInfo: StylesManager,
+    reportDateLabel: string
   ): Uint8Array => {
     const s = computeSbuYearSummaryData(enrichedRows);
     const enc = new TextEncoder();
@@ -3236,9 +3435,26 @@ export default function App() {
     const numCell = (col: string, r: number, val: number, xf: number) =>
       `<c r="${col}${r}" s="${xf}"><v>${val}</v></c>`;
 
+    const dateHeaderText = `Report Date: ${reportDateLabel}`;
+    const colWidths = computeSbuYearSummaryColWidths(s, dateHeaderText);
     const rowsXml: string[] = [];
 
-    // Table 1: Last_Served_Year Summary (A1:H12)
+    // Row 1: Active Report/Filter Date Header (A1:H1 merged)
+    rowsXml.push(
+      `<row r="1" ht="22" customHeight="1">` +
+        strCell('A', 1, dateHeaderText, stylesInfo.summaryTitleXfId) +
+        emptyCell('B', 1, stylesInfo.summaryTitleXfId) +
+        emptyCell('C', 1, stylesInfo.summaryTitleXfId) +
+        emptyCell('D', 1, stylesInfo.summaryTitleXfId) +
+        emptyCell('E', 1, stylesInfo.summaryTitleXfId) +
+        emptyCell('F', 1, stylesInfo.summaryTitleXfId) +
+        emptyCell('G', 1, stylesInfo.summaryTitleXfId) +
+        emptyCell('H', 1, stylesInfo.summaryTitleXfId) +
+        '</row>'
+    );
+
+    // Table 1: Last_Served_Year Summary (A3:H14)
+    const t1HdrRow = 3;
     const t1Headers = [
       'Last_Served_Year',
       'Cohort',
@@ -3250,8 +3466,8 @@ export default function App() {
       'Fourth_Main_SBU',
     ];
     rowsXml.push(
-      `<row r="1" ht="21" customHeight="1">${t1Headers
-        .map((h, idx) => strCell(indexToColLetters(idx), 1, h, stylesInfo.headerXfId))
+      `<row r="${t1HdrRow}" ht="21" customHeight="1">${t1Headers
+        .map((h, idx) => strCell(indexToColLetters(idx), t1HdrRow, h, stylesInfo.headerXfId))
         .join('')}</row>`
     );
 
@@ -3259,13 +3475,13 @@ export default function App() {
     const sub1721Text = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
 
     for (let i = 0; i < s.yearRows.length; i++) {
-      const r = i + 2;
+      const r = t1HdrRow + 1 + i;
       const item = s.yearRows[i];
       const ratio = s.totalCohort > 0 ? item.cohort / s.totalCohort : 0;
       const colDXml =
-        r === 2
+        i === 0
           ? strCell('D', r, sub2226Text, stylesInfo.summarySubtotalXfId)
-          : r === 7
+          : i === 5
             ? strCell('D', r, sub1721Text, stylesInfo.summarySubtotalXfId)
             : emptyCell('D', r, stylesInfo.summarySubtotalXfId);
 
@@ -3283,23 +3499,24 @@ export default function App() {
       );
     }
 
-    // Row 12: Grand Total (A12:H12)
+    // Row 14: Total (A14:H14)
+    const t1TotalRow = t1HdrRow + 1 + s.yearRows.length;
     rowsXml.push(
-      `<row r="12" ht="21" customHeight="1">` +
-        strCell('A', 12, 'Grand Total', stylesInfo.summaryTotalXfId) +
-        numCell('B', 12, s.totalCohort, stylesInfo.summaryTotalNumCommaXfId) +
-        numCell('C', 12, s.totalCohort > 0 ? 1 : 0, stylesInfo.summaryTotalPctXfId) +
-        emptyCell('D', 12, stylesInfo.summaryTotalXfId) +
-        numCell('E', 12, s.totalFemale, stylesInfo.summaryTotalNumCommaXfId) +
-        numCell('F', 12, s.totalSecondSbu, stylesInfo.summaryTotalNumCommaXfId) +
-        numCell('G', 12, s.totalThirdSbu, stylesInfo.summaryTotalNumCommaXfId) +
-        numCell('H', 12, s.totalFourthSbu, stylesInfo.summaryTotalNumCommaXfId) +
+      `<row r="${t1TotalRow}" ht="21" customHeight="1">` +
+        strCell('A', t1TotalRow, 'Total', stylesInfo.summaryTotalXfId) +
+        numCell('B', t1TotalRow, s.totalCohort, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('C', t1TotalRow, s.totalCohort > 0 ? 1 : 0, stylesInfo.summaryTotalPctXfId) +
+        emptyCell('D', t1TotalRow, stylesInfo.summaryTotalXfId) +
+        numCell('E', t1TotalRow, s.totalFemale, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('F', t1TotalRow, s.totalSecondSbu, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('G', t1TotalRow, s.totalThirdSbu, stylesInfo.summaryTotalNumCommaXfId) +
+        numCell('H', t1TotalRow, s.totalFourthSbu, stylesInfo.summaryTotalNumCommaXfId) +
         '</row>'
     );
 
-    // Table 2: CLM_Mapping Summary (A14:D21)
-    const t2HdrRow = 14;
-    const t2Headers = ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Grand Total'];
+    // Table 2: CLM_Mapping Summary (A16:D23)
+    const t2HdrRow = t1TotalRow + 2;
+    const t2Headers = ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Total'];
     rowsXml.push(
       `<row r="${t2HdrRow}" ht="21" customHeight="1">${t2Headers
         .map((h, idx) => strCell(indexToColLetters(idx), t2HdrRow, h, stylesInfo.summaryTotalXfId))
@@ -3322,29 +3539,24 @@ export default function App() {
 
     rowsXml.push(
       `<row r="${cursorRow}" ht="21" customHeight="1">` +
-        strCell('A', cursorRow, 'Grand Total', stylesInfo.summaryTotalXfId) +
+        strCell('A', cursorRow, 'Total', stylesInfo.summaryTotalXfId) +
         numCell('B', cursorRow, s.clmTotal1721, stylesInfo.summaryTotalNumPlainXfId) +
         numCell('C', cursorRow, s.clmTotal2226, stylesInfo.summaryTotalNumPlainXfId) +
         numCell('D', cursorRow, s.clmGrandTotal, stylesInfo.summaryTotalNumPlainXfId) +
         '</row>'
     );
 
+    const colsXml = colWidths
+      .map((w, idx) => `<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"/>`)
+      .join('');
+
     const xml =
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:H${cursorRow}"/>` +
-      '<sheetViews><sheetView showGridLines="1" workbookViewId="0"/></sheetViews>' +
-      '<cols>' +
-      '<col min="1" max="1" width="38" customWidth="1"/>' +
-      '<col min="2" max="2" width="14" customWidth="1"/>' +
-      '<col min="3" max="3" width="14" customWidth="1"/>' +
-      '<col min="4" max="4" width="16" customWidth="1"/>' +
-      '<col min="5" max="5" width="12" customWidth="1"/>' +
-      '<col min="6" max="6" width="19" customWidth="1"/>' +
-      '<col min="7" max="7" width="18" customWidth="1"/>' +
-      '<col min="8" max="8" width="18" customWidth="1"/>' +
-      '</cols>' +
+      '<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>' +
+      `<cols>${colsXml}</cols>` +
       `<sheetData>${rowsXml.join('')}</sheetData>` +
-      '<mergeCells count="2"><mergeCell ref="D2:D6"/><mergeCell ref="D7:D11"/></mergeCells>' +
+      '<mergeCells count="3"><mergeCell ref="A1:H1"/><mergeCell ref="D4:D8"/><mergeCell ref="D9:D13"/></mergeCells>' +
       '</worksheet>';
     return enc.encode(xml);
   };
@@ -3352,9 +3564,8 @@ export default function App() {
   const patchMainCohortSheetXml = (
     rawSheetXmlInput: string,
     enrichedRows: MainCohortEnrichedRow[],
-    sstIndices: [number, number, number, number],
-    emptySstSet: Set<string>,
-    stylesInfo: StylesManager
+    stylesInfo: StylesManager,
+    sharedStringsXml: string | null
   ): string => {
     const rawSheetXml = rawSheetXmlInput.replace(/^\uFEFF/, '');
     const sdStart = rawSheetXml.indexOf('<sheetData');
@@ -3365,6 +3576,10 @@ export default function App() {
     const isEmptySheetData = rawSheetXml[sdOpenEnd - 1] === '/';
     const sdEnd = isEmptySheetData ? sdOpenEnd + 1 : rawSheetXml.indexOf('</sheetData>', sdOpenEnd + 1);
     if (sdEnd < 0) return rawSheetXml;
+
+    const cleanSstXml = sharedStringsXml ? sharedStringsXml.replace(/^\uFEFF/, '') : null;
+    const emptySstSet = cleanSstXml ? parseEmptySstIndices(cleanSstXml) : new Set<string>();
+    const sstValues = cleanSstXml ? parseSstValues(cleanSstXml) : [];
 
     const enrichedByRowNum = new Map<number, MainCohortEnrichedRow>();
     let maxRowNum = 1;
@@ -3394,7 +3609,7 @@ export default function App() {
       const endRefMatch = /^([A-Za-z]+)(\d+)$/.exec(endRef);
       const origEndCol = endRefMatch ? colLettersToIndex(endRefMatch[1].toUpperCase()) : 0;
       const origEndRow = endRefMatch ? Number(endRefMatch[2]) : 1;
-      const finalEndCol = indexToColLetters(Math.max(origEndCol, 29));
+      const finalEndCol = indexToColLetters(origEndCol);
       const finalEndRow = Math.max(origEndRow, maxRowNum);
       prefix = prefix.replace(dimRegex, `<dimension ref="A1:${finalEndCol}${finalEndRow}"/>`);
     }
@@ -3415,76 +3630,31 @@ export default function App() {
       prefix = prefix.slice(0, insertAt) + freezeXml + prefix.slice(insertAt);
     }
 
-    const aaAdColDefs: Array<{ min: number; max: number; attrs: string }> = [
-      { min: 27, max: 27, attrs: ' min="27" max="27" width="16" customWidth="1"' },
-      { min: 28, max: 28, attrs: ' min="28" max="28" width="24" customWidth="1"' },
-      { min: 29, max: 29, attrs: ' min="29" max="29" width="24" customWidth="1"' },
-      { min: 30, max: 30, attrs: ' min="30" max="30" width="20" customWidth="1"' },
-    ];
     const colsRegex = /<cols\b[^>]*\/>|<cols\b[^>]*>[\s\S]*?<\/cols>/;
-    if (colsRegex.test(prefix)) {
-      prefix = prefix.replace(colsRegex, fullCols => {
-        const innerMatch = /<cols\b[^>]*>([\s\S]*?)<\/cols>/.exec(fullCols);
-        const innerCols = innerMatch ? innerMatch[1] : '';
-        const merged: Array<{ min: number; max: number; attrs: string }> = [...aaAdColDefs];
-        const colTagRegex = /<col\b([^>]*?)(?:\/>|><\/col>)/g;
-        let cm: RegExpExecArray | null;
-        while ((cm = colTagRegex.exec(innerCols)) !== null) {
-          const attrs = cm[1];
-          const minM = /\bmin="(\d+)"/.exec(attrs);
-          const maxM = /\bmax="(\d+)"/.exec(attrs);
-          if (!minM || !maxM) continue;
-          const cMin = Number(minM[1]);
-          const cMax = Number(maxM[1]);
-          if (!Number.isFinite(cMin) || !Number.isFinite(cMax) || cMin < 1 || cMin > cMax) continue;
-          if (cMax < 27 || cMin > 30) {
-            merged.push({ min: cMin, max: cMax, attrs });
-          } else {
-            if (cMin < 27) {
-              merged.push({ min: cMin, max: 26, attrs: attrs.replace(/\bmax="\d+"/, 'max="26"') });
-            }
-            if (cMax > 30) {
-              merged.push({ min: 31, max: cMax, attrs: attrs.replace(/\bmin="\d+"/, 'min="31"') });
-            }
-          }
-        }
-        merged.sort((a, b) => a.min - b.min || a.max - b.max);
-        const normalizedCols: string[] = [];
-        let prevMax = 0;
-        for (const item of merged) {
-          let nextMin = item.min;
-          if (nextMin <= prevMax) nextMin = prevMax + 1;
-          if (nextMin > item.max) continue;
-          let finalAttrs = item.attrs;
-          if (nextMin !== item.min) {
-            finalAttrs = finalAttrs.replace(/\bmin="\d+"/, `min="${nextMin}"`);
-          }
-          normalizedCols.push(`<col${finalAttrs}/>`);
-          prevMax = item.max;
-        }
-        return `<cols>${normalizedCols.join('')}</cols>`;
-      });
-    } else {
+    if (!colsRegex.test(prefix)) {
       const sdIdx = prefix.indexOf('<sheetData');
       prefix =
         prefix.slice(0, sdIdx) +
-        `<cols><col min="1" max="1" width="18" customWidth="1"/>${aaAdColDefs.map(c => `<col${c.attrs}/>`).join('')}</cols>` +
+        '<cols><col min="1" max="1" width="18" customWidth="1"/></cols>' +
         prefix.slice(sdIdx);
     }
 
     const outParts: string[] = [prefix];
-    const [sstAA, sstAB, sstAC, sstAD] = sstIndices;
-    const buildHeaderAaAdXml = (rn: number) =>
-      `<c r="AA${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAA}</v></c>` +
-      `<c r="AB${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAB}</v></c>` +
-      `<c r="AC${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAC}</v></c>` +
-      `<c r="AD${rn}" t="s" s="${stylesInfo.headerXfId}"><v>${sstAD}</v></c>`;
-
-    let wroteHeaderRow = false;
-    let headerMaxColBeforeAA = 0;
-    let headerMaxColAfterAD = -1;
-    let maxEmittedCol = 29;
+    const excludedColIndices = new Set<number>();
+    let headerMaxCol = 0;
+    let maxEmittedCol = 0;
     let maxEmittedRow = maxRowNum;
+
+    const extractCellDisplayText = (openTag: string, inner: string): string => {
+      const tTypeM = /\bt=['"]([^'"]+)['"]/i.exec(openTag);
+      const tType = tTypeM ? tTypeM[1] : '';
+      if (tType === 's') {
+        const vM = /<v>(\d+)<\/v>/.exec(inner);
+        return vM ? (sstValues[Number(vM[1])] || '') : '';
+      }
+      const tM = /<t[^>]*>([\s\S]*?)<\/t>/.exec(inner);
+      return tM ? tM[1] : '';
+    };
 
     if (!isEmptySheetData) {
       let cursor = sdOpenEnd + 1;
@@ -3524,10 +3694,8 @@ export default function App() {
           (enriched.aa || enriched.ab || enriched.ac || enriched.ad)
         );
 
-        const colsBeforeAA = new Map<number, string>();
-        const colsAfterAD = new Map<number, string>();
-        let rowMaxColBeforeAA = headerMaxColBeforeAA;
-        let rowMaxColAfterAD = headerMaxColAfterAD;
+        const rowCells = new Map<number, string>();
+        let rowMaxCol = headerMaxCol;
         let rowHasAnyData = false;
         let cCursor = 0;
         let seqColIdx = 0;
@@ -3561,16 +3729,21 @@ export default function App() {
           seqColIdx = colIdx + 1;
 
           if (!hasWorksheetCellData(openTag, inner, emptySstSet)) continue;
-          if (colIdx >= 26 && colIdx <= 29) continue;
+
+          if (isRowHeader) {
+            const hdrText = extractCellDisplayText(openTag, inner);
+            if (isUnnecessaryMainCohortColHeader(hdrText)) {
+              excludedColIndices.add(colIdx);
+              continue;
+            }
+          } else if (excludedColIndices.has(colIdx)) {
+            continue;
+          }
 
           rowHasAnyData = true;
 
-          if (isRowHeader) {
-            if (colIdx < 26 && colIdx > headerMaxColBeforeAA) {
-              headerMaxColBeforeAA = colIdx;
-            } else if (colIdx >= 30 && colIdx > headerMaxColAfterAD) {
-              headerMaxColAfterAD = colIdx;
-            }
+          if (isRowHeader && colIdx > headerMaxCol) {
+            headerMaxCol = colIdx;
           }
 
           const cellCoord = `${indexToColLetters(colIdx)}${rowNum}`;
@@ -3593,13 +3766,8 @@ export default function App() {
           }
 
           const cellXml = finalOpenTag + inner + '</c>';
-          if (colIdx < 26) {
-            colsBeforeAA.set(colIdx, cellXml);
-            if (colIdx > rowMaxColBeforeAA) rowMaxColBeforeAA = colIdx;
-          } else {
-            colsAfterAD.set(colIdx, cellXml);
-            if (colIdx > rowMaxColAfterAD) rowMaxColAfterAD = colIdx;
-          }
+          rowCells.set(colIdx, cellXml);
+          if (colIdx > rowMaxCol) rowMaxCol = colIdx;
         }
 
         if (!isRowHeader && !hasDnd && !rowHasAnyData) {
@@ -3614,55 +3782,20 @@ export default function App() {
             ? stylesInfo.highlightLookupXfId
             : stylesInfo.lookupCellXfId;
 
-        const fillEndCol = Math.max(headerMaxColBeforeAA, rowMaxColBeforeAA);
-        const beforeParts: string[] = [];
+        const fillEndCol = Math.max(headerMaxCol, rowMaxCol);
+        if (fillEndCol > maxEmittedCol) maxEmittedCol = fillEndCol;
+        const rowParts: string[] = [];
         for (let c = 0; c <= fillEndCol; c++) {
-          const existingCell = colsBeforeAA.get(c);
+          if (excludedColIndices.has(c)) continue;
+          const existingCell = rowCells.get(c);
           if (existingCell) {
-            beforeParts.push(existingCell);
+            rowParts.push(existingCell);
           } else {
-            beforeParts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${blankXf}"/>`);
+            rowParts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${blankXf}"/>`);
           }
         }
-        const beforeAA = beforeParts.join('');
 
-        let afterAD = '';
-        const fillEndAfterAD = Math.max(headerMaxColAfterAD, rowMaxColAfterAD);
-        if (fillEndAfterAD >= 30) {
-          if (fillEndAfterAD > maxEmittedCol) maxEmittedCol = fillEndAfterAD;
-          const afterParts: string[] = [];
-          for (let c = 30; c <= fillEndAfterAD; c++) {
-            const existingCell = colsAfterAD.get(c);
-            if (existingCell) {
-              afterParts.push(existingCell);
-            } else {
-              afterParts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${blankXf}"/>`);
-            }
-          }
-          afterAD = afterParts.join('');
-        }
-
-        let aaAdXml = '';
-        if (isRowHeader) {
-          wroteHeaderRow = true;
-          aaAdXml = buildHeaderAaAdXml(rowNum);
-        } else if (hasDnd && enriched) {
-          const hlXf = stylesInfo.highlightLookupXfId;
-          aaAdXml =
-            (enriched.aa ? `<c r="AA${rowNum}" t="s" s="${hlXf}"><v>${sstAA}</v></c>` : `<c r="AA${rowNum}" s="${hlXf}"/>`) +
-            (enriched.ab ? `<c r="AB${rowNum}" t="s" s="${hlXf}"><v>${sstAB}</v></c>` : `<c r="AB${rowNum}" s="${hlXf}"/>`) +
-            (enriched.ac ? `<c r="AC${rowNum}" t="s" s="${hlXf}"><v>${sstAC}</v></c>` : `<c r="AC${rowNum}" s="${hlXf}"/>`) +
-            (enriched.ad ? `<c r="AD${rowNum}" t="s" s="${hlXf}"><v>${sstAD}</v></c>` : `<c r="AD${rowNum}" s="${hlXf}"/>`);
-        } else {
-          const bXf = stylesInfo.lookupCellXfId;
-          aaAdXml =
-            `<c r="AA${rowNum}" s="${bXf}"/>` +
-            `<c r="AB${rowNum}" s="${bXf}"/>` +
-            `<c r="AC${rowNum}" s="${bXf}"/>` +
-            `<c r="AD${rowNum}" s="${bXf}"/>`;
-        }
-
-        chunk += `<row r="${rowNum}">${beforeAA}${aaAdXml}${afterAD}</row>`;
+        chunk += `<row r="${rowNum}">${rowParts.join('')}</row>`;
 
         if (chunk.length >= 65536) {
           outParts.push(chunk);
@@ -3673,14 +3806,10 @@ export default function App() {
       if (chunk) outParts.push(chunk);
     }
 
-    if (!wroteHeaderRow) {
-      outParts.splice(1, 0, `<row r="1">${buildHeaderAaAdXml(1)}</row>`);
-    }
-
     if (dimRegex.test(outParts[0])) {
       outParts[0] = outParts[0].replace(
         dimRegex,
-        `<dimension ref="A1:${indexToColLetters(Math.max(maxEmittedCol, 29))}${Math.max(maxEmittedRow, 1)}"/>`
+        `<dimension ref="A1:${indexToColLetters(maxEmittedCol)}${Math.max(maxEmittedRow, 1)}"/>`
       );
     }
 
@@ -3771,7 +3900,8 @@ export default function App() {
   const patchMainCohortZipDirectly = async (
     buffer: ArrayBuffer,
     mainCohortSheetName: string,
-    enrichedRows: MainCohortEnrichedRow[]
+    enrichedRows: MainCohortEnrichedRow[],
+    reportDateLabel: string
   ): Promise<Uint8Array | null> => {
     if (typeof DecompressionStream === 'undefined' || typeof CompressionStream === 'undefined') {
       return null;
@@ -3895,34 +4025,7 @@ export default function App() {
     const stylesManager = createStylesManager(rawStylesText);
 
     const sstEntry = byNameLower.get('xl/sharedstrings.xml');
-    const sstResult = appendSharedStringsXml(
-      sstEntry ? dec.decode(sstEntry.rawData) : null,
-      dndData.headers
-    );
-    if (sstEntry) {
-      sstEntry.rawData = enc.encode(sstResult.xml);
-    } else {
-      const newSstEntry: ZipEntryData = {
-        versionMade: 20,
-        versionNeed: 20,
-        modTime: 0,
-        modDate: 0x0021,
-        intAttr: 0,
-        extAttr: 0,
-        name: 'xl/sharedStrings.xml',
-        nameBytes: enc.encode('xl/sharedStrings.xml'),
-        rawData: enc.encode(sstResult.xml),
-      };
-      byNameLower.set('xl/sharedstrings.xml', newSstEntry);
-      filteredEntries.push(newSstEntry);
-    }
-
-    const sstTuple: [number, number, number, number] = [
-      sstResult.indices[0],
-      sstResult.indices[1],
-      sstResult.indices[2],
-      sstResult.indices[3],
-    ];
+    const sstRawText = sstEntry ? dec.decode(sstEntry.rawData) : null;
 
     const allocateNewSheetSlot = () => {
       let sheetNum = 1;
@@ -3937,7 +4040,7 @@ export default function App() {
       return { sheetNum, path, rid, sheetId };
     };
 
-    // 1. Patch main_cohort XML
+    // 1. Patch main_cohort XML (without AA:AD DND lookup columns)
     const cleanKeptSheetPr = (xml: string) =>
       xml.replace(/<pageSetup\b([^>]*)\br:id=["'][^"']*["']([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
     mainEntry.rawData = enc.encode(
@@ -3945,18 +4048,17 @@ export default function App() {
         patchMainCohortSheetXml(
           rawMainXmlCheck,
           enrichedRows,
-          sstTuple,
-          sstResult.emptySstSet,
-          stylesManager
+          stylesManager,
+          sstRawText
         )
       )
     );
 
-    // 2. Build fresh SBU Year Summary after DND removal (matching A1:H12 + A14:D21 design)
+    // 2. Build fresh SBU Year Summary after DND removal
     let sbuSheetId: string;
     let sbuRid: string;
     let sbuPath: string;
-    const sbuBytes = buildSbuYearSummarySheetXml(enrichedRows, stylesManager);
+    const sbuBytes = buildSbuYearSummarySheetXml(enrichedRows, stylesManager, reportDateLabel);
     const sbuOrigEntry = sbuOrig?.path ? byNameLower.get(sbuOrig.path.toLowerCase()) : undefined;
     if (sbuOrig && sbuOrig.path && sbuOrigEntry) {
       sbuSheetId = sbuOrig.sheetId;
@@ -4232,26 +4334,6 @@ export default function App() {
       return keptDns.length > 0 ? `<${dnsTag}>${keptDns.join('')}</${dnsTag}>` : '';
     });
 
-    // Register sharedStrings.xml if it was newly created
-    if (sstResult.createdNew) {
-      if (!relsXml.includes('relationships/sharedStrings')) {
-        let ridNum = 1;
-        while (new RegExp(`\\bId\\s*=\\s*["']rId${ridNum}["']`, 'i').test(relsXml)) ridNum++;
-        relsXml = appendXmlChild(
-          relsXml,
-          'Relationships',
-          `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`
-        );
-      }
-      if (!contentTypesXml.toLowerCase().includes('/xl/sharedstrings.xml')) {
-        contentTypesXml = appendXmlChild(
-          contentTypesXml,
-          'Types',
-          '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
-        );
-      }
-    }
-
     // Ensure fullCalcOnLoad="1" so SBU Year Summary formulas recalculate automatically on open
     if (/<(?:[A-Za-z0-9_]+:)?calcPr\b[^>]*?(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/.test(workbookXml)) {
       workbookXml = workbookXml.replace(/<((?:[A-Za-z0-9_]+:)?calcPr)\b([^>]*?)(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/, (_, calcTag: string, attrs: string) => {
@@ -4286,7 +4368,7 @@ export default function App() {
     wb: XLSX.WorkBook,
     formatMainCohortSheetName?: string,
     enrichedMainCohortRows?: MainCohortEnrichedRow[],
-    aaAdHeaders?: [string, string, string, string]
+    reportDateLabel = ''
   ): Promise<Uint8Array> => {
     if (typeof CompressionStream === 'undefined') {
       return new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx', compression: true, bookSST: true }));
@@ -4305,55 +4387,14 @@ export default function App() {
 
       const workbookEntry = byNameLower.get('xl/workbook.xml');
       const relsEntry = byNameLower.get('xl/_rels/workbook.xml.rels');
-      const contentTypesEntry = byNameLower.get('[content_types].xml');
       const stylesEntry = byNameLower.get('xl/styles.xml');
       const sstEntry = byNameLower.get('xl/sharedstrings.xml');
 
       if (workbookEntry && relsEntry) {
         let workbookXml = dec.decode(workbookEntry.rawData);
-        let relsXml = dec.decode(relsEntry.rawData);
+        const relsXml = dec.decode(relsEntry.rawData);
         const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
 
-        let sstResult: { xml: string; indices: number[]; emptySstSet: Set<string>; createdNew: boolean } | null = null;
-        if (enrichedMainCohortRows && aaAdHeaders) {
-          sstResult = appendSharedStringsXml(sstEntry ? dec.decode(sstEntry.rawData) : null, aaAdHeaders);
-          if (sstEntry) {
-            sstEntry.rawData = enc.encode(sstResult.xml);
-          } else {
-            const newSst: ZipEntryData = {
-              versionMade: 20,
-              versionNeed: 20,
-              modTime: 0,
-              modDate: 0x0021,
-              intAttr: 0,
-              extAttr: 0,
-              name: 'xl/sharedStrings.xml',
-              nameBytes: enc.encode('xl/sharedStrings.xml'),
-              rawData: enc.encode(sstResult.xml),
-            };
-            byNameLower.set('xl/sharedstrings.xml', newSst);
-            rawEntries.push(newSst);
-            if (!relsXml.includes('relationships/sharedStrings')) {
-              let ridNum = 1;
-              while (new RegExp(`\\bId\\s*=\\s*["']rId${ridNum}["']`, 'i').test(relsXml)) ridNum++;
-              relsXml = relsXml.replace(
-                '</Relationships>',
-                `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`
-              );
-              relsEntry.rawData = enc.encode(relsXml);
-            }
-            if (contentTypesEntry) {
-              let ctXml = dec.decode(contentTypesEntry.rawData);
-              if (!ctXml.toLowerCase().includes('/xl/sharedstrings.xml')) {
-                ctXml = ctXml.replace(
-                  '</Types>',
-                  '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'
-                );
-                contentTypesEntry.rawData = enc.encode(ctXml);
-              }
-            }
-          }
-        }
         if (/<(?:[A-Za-z0-9_]+:)?calcPr\b[^>]*?(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/.test(workbookXml)) {
           workbookXml = workbookXml.replace(/<((?:[A-Za-z0-9_]+:)?calcPr)\b([^>]*?)(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/, (_, calcTag: string, attrs: string) => {
             if (/\bfullCalcOnLoad="/.test(attrs)) {
@@ -4365,25 +4406,21 @@ export default function App() {
           workbookXml = workbookXml.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>');
         }
         workbookEntry.rawData = enc.encode(workbookXml);
-        const emptySstSet = sstResult
-          ? sstResult.emptySstSet
-          : sstEntry
-            ? parseEmptySstIndices(dec.decode(sstEntry.rawData))
-            : new Set<string>();
+        const sstRawText = sstEntry ? dec.decode(sstEntry.rawData) : null;
+        const emptySstSet = sstRawText ? parseEmptySstIndices(sstRawText) : new Set<string>();
 
         for (const sName of wb.SheetNames) {
           const sPath = resolveSheetXmlPath(workbookXml, relsXml, sName);
           const sEntry = sPath ? byNameLower.get(sPath.toLowerCase()) : undefined;
           if (!sEntry) continue;
           if (formatMainCohortSheetName && sName === formatMainCohortSheetName) {
-            if (enrichedMainCohortRows && sstResult) {
+            if (enrichedMainCohortRows) {
               sEntry.rawData = enc.encode(
                 patchMainCohortSheetXml(
                   dec.decode(sEntry.rawData),
                   enrichedMainCohortRows,
-                  [sstResult.indices[0], sstResult.indices[1], sstResult.indices[2], sstResult.indices[3]],
-                  emptySstSet,
-                  stylesManager
+                  stylesManager,
+                  sstRawText
                 )
               );
             } else {
@@ -4392,7 +4429,7 @@ export default function App() {
               );
             }
           } else if (isSbuSummarySheetName(sName) && enrichedMainCohortRows) {
-            sEntry.rawData = buildSbuYearSummarySheetXml(enrichedMainCohortRows, stylesManager);
+            sEntry.rawData = buildSbuYearSummarySheetXml(enrichedMainCohortRows, stylesManager, reportDateLabel);
           } else if (sName.trim().toLowerCase() === 'dnd' && enrichedMainCohortRows) {
             const dndData = buildDndTabData();
             sEntry.rawData = await buildDndSheetXml(
@@ -4458,7 +4495,8 @@ export default function App() {
         const patchedBytes = await patchMainCohortZipDirectly(
           mainCohortFile.mainCohortBuffer!,
           sheetName,
-          mainCohortEnrichedRows
+          mainCohortEnrichedRows,
+          mainCohortReportDateLabel
         );
         if (patchedBytes) {
           triggerBlobDownload(patchedBytes, exportFileName);
@@ -4486,26 +4524,29 @@ export default function App() {
               colACell.z = '0';
             }
           }
+        }
 
-          const colValues: Array<[number, string]> = [
-            [26, row.aa],
-            [27, row.ab],
-            [28, row.ac],
-            [29, row.ad],
-          ];
-
-          for (let k = 0; k < colValues.length; k++) {
-            const [colIdx, val] = colValues[k];
-            const addr = XLSX.utils.encode_cell({ r: row.rowIndex, c: colIdx });
-            if (val) {
-              ws[addr] = { t: 's', v: val };
-            } else {
-              delete ws[addr];
+        // Remove any pre-existing unnecessary DND lookup columns from main_cohort if present
+        const headerRowForDrop = mainCohortEnrichedRows.find(r => r.isHeader)?.rowIndex ?? currentRange.s.r;
+        const dropCols = new Set<number>();
+        for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
+          const hdrCell = ws[XLSX.utils.encode_cell({ r: headerRowForDrop, c })] as XLSX.CellObject | undefined;
+          const hdrVal = extractExactCellText(hdrCell);
+          if (hdrVal && isUnnecessaryMainCohortColHeader(hdrVal)) {
+            dropCols.add(c);
+          }
+        }
+        if (dropCols.size > 0) {
+          for (let c of dropCols) {
+            for (let r = currentRange.s.r; r <= maxRow; r++) {
+              delete ws[XLSX.utils.encode_cell({ r, c })];
             }
+          }
+          while (currentRange.e.c > currentRange.s.c && dropCols.has(currentRange.e.c)) {
+            currentRange.e.c--;
           }
         }
 
-        currentRange.e.c = Math.max(currentRange.e.c, 29);
         currentRange.e.r = maxRow;
         ws['!ref'] = XLSX.utils.encode_range(currentRange);
 
@@ -4513,9 +4554,12 @@ export default function App() {
         ws['!cols'] = Array.from({ length: colCount }, () => ({ wch: 18 }));
 
         const s = computeSbuYearSummaryData(mainCohortEnrichedRows);
+        const dateHeaderText = `Report Date: ${mainCohortReportDateLabel}`;
         const sub2226Label = `${s.sub2226.toLocaleString('en-US')}\n(${s.pct2226}%)`;
         const sub1721Label = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
         const sbuAoa: any[][] = [
+          [dateHeaderText],
+          [],
           ['Last_Served_Year', 'Cohort', 'Ratio', 'Subtotal', 'Female', 'Second_Main_SBU', 'Third_Main_SBU', 'Fourth_Main_SBU'],
           ...s.yearRows.map(yr => [
             yr.year,
@@ -4527,27 +4571,20 @@ export default function App() {
             yr.thirdSbu,
             yr.fourthSbu,
           ]),
-          ['Grand Total', s.totalCohort, s.totalCohort > 0 ? 1 : 0, undefined, s.totalFemale, s.totalSecondSbu, s.totalThirdSbu, s.totalFourthSbu],
+          ['Total', s.totalCohort, s.totalCohort > 0 ? 1 : 0, undefined, s.totalFemale, s.totalSecondSbu, s.totalThirdSbu, s.totalFourthSbu],
           [],
-          ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Grand Total'],
+          ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Total'],
           ...s.clmRows.map(clm => [clm.label, clm.y1721, clm.y2226, clm.y1721 + clm.y2226]),
-          ['Grand Total', s.clmTotal1721, s.clmTotal2226, s.clmGrandTotal],
+          ['Total', s.clmTotal1721, s.clmTotal2226, s.clmGrandTotal],
         ];
         const sbuWs = XLSX.utils.aoa_to_sheet(sbuAoa);
         sbuWs['!merges'] = [
-          { s: { r: 1, c: 3 }, e: { r: 5, c: 3 } },
-          { s: { r: 6, c: 3 }, e: { r: 10, c: 3 } },
+          { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
+          { s: { r: 3, c: 3 }, e: { r: 7, c: 3 } },
+          { s: { r: 8, c: 3 }, e: { r: 12, c: 3 } },
         ];
-        sbuWs['!cols'] = [
-          { wch: 38 },
-          { wch: 14 },
-          { wch: 14 },
-          { wch: 16 },
-          { wch: 12 },
-          { wch: 19 },
-          { wch: 18 },
-          { wch: 18 },
-        ];
+        sbuWs['!cols'] = computeSbuYearSummaryColWidths(s, dateHeaderText).map(wch => ({ wch }));
+        (sbuWs as any)['!views'] = [{ showGridLines: false }];
 
         const dndData = buildDndTabData();
         const maxDndRows = Math.max(
@@ -4589,7 +4626,7 @@ export default function App() {
         }
 
         setLoadingProgress('Applying formatting & compressing Main Cohort workbook...');
-        const xlsxBytes = await recompressWorkbookZip(wb, 'main_cohort', mainCohortEnrichedRows, dndData.headers);
+        const xlsxBytes = await recompressWorkbookZip(wb, 'main_cohort', mainCohortEnrichedRows, mainCohortReportDateLabel);
         triggerBlobDownload(xlsxBytes, exportFileName);
       } catch (err: any) {
         setErrorMsg('Main Cohort export failed: ' + err.message);
@@ -5146,17 +5183,30 @@ export default function App() {
             </button>
 
             {mainCohortFile && (
-              <button
-                onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
-                className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                  activePreviewTab === 'mainCohort'
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                <FileSpreadsheet className="w-4 h-4" />
-                <span>Main Cohort Lookup ({mainCohortDataRows.length.toLocaleString()})</span>
-              </button>
+              <>
+                <button
+                  onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
+                  className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                    activePreviewTab === 'mainCohort'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>Main Cohort Lookup ({mainCohortDataRows.length.toLocaleString()})</span>
+                </button>
+                <button
+                  onClick={() => { setActivePreviewTab('sbuSummary'); setCurrentPage(1); }}
+                  className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                    activePreviewTab === 'sbuSummary'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>SBU Year Summary</span>
+                </button>
+              </>
             )}
           </div>
 
@@ -5200,6 +5250,101 @@ export default function App() {
         </div>
 
         {/* 6. Preview Data */}
+        {activePreviewTab === 'sbuSummary' ? (
+          <div className="bg-white rounded-xl border border-slate-200 p-6 overflow-x-auto">
+            <div className="inline-block min-w-max space-y-5">
+              {/* Row 1: Active Report / Filter Date Header */}
+              <div className="text-[15px] font-bold text-[#1E1B4B] tracking-tight">
+                Report Date: {mainCohortReportDateLabel}
+              </div>
+
+              {/* Table 1: Last_Served_Year Summary */}
+              <table className="w-auto table-auto border-collapse text-xs text-slate-900">
+                <thead>
+                  <tr className="bg-[#26105B] text-white font-bold">
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Last_Served_Year</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Cohort</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Ratio</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Subtotal</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Female</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Second_Main_SBU</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Third_Main_SBU</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Fourth_Main_SBU</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sbuYearSummaryData.yearRows.map((item, idx) => {
+                    const ratioPct =
+                      sbuYearSummaryData.totalCohort > 0
+                        ? `${Math.round((item.cohort / sbuYearSummaryData.totalCohort) * 100)}%`
+                        : '0%';
+                    return (
+                      <tr key={item.year} className="bg-white">
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.year}</td>
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.cohort.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{ratioPct}</td>
+                        {idx === 0 && (
+                          <td rowSpan={5} className="border border-slate-800 px-3.5 py-1.5 text-center font-bold tabular-nums align-middle whitespace-nowrap">
+                            <div>{sbuYearSummaryData.sub2226.toLocaleString('en-US')}</div>
+                            <div>({sbuYearSummaryData.pct2226}%)</div>
+                          </td>
+                        )}
+                        {idx === 5 && (
+                          <td rowSpan={5} className="border border-slate-800 px-3.5 py-1.5 text-center font-bold tabular-nums align-middle whitespace-nowrap">
+                            <div>{sbuYearSummaryData.sub1721.toLocaleString('en-US')}</div>
+                            <div>({sbuYearSummaryData.pct1721}%)</div>
+                          </td>
+                        )}
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.female.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.secondSbu.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.thirdSbu.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.fourthSbu.toLocaleString('en-US')}</td>
+                      </tr>
+                    );
+                  })}
+                  <tr className="bg-[#D9E1F2] font-bold text-slate-950">
+                    <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalCohort.toLocaleString('en-US')}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalCohort > 0 ? '100%' : '0%'}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap"></td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalFemale.toLocaleString('en-US')}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalSecondSbu.toLocaleString('en-US')}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalThirdSbu.toLocaleString('en-US')}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalFourthSbu.toLocaleString('en-US')}</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              {/* Table 2: CLM_Mapping Summary */}
+              <table className="w-auto table-auto border-collapse text-xs text-slate-900">
+                <thead>
+                  <tr className="bg-[#D9E1F2] font-bold text-slate-950">
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">CLM_Mapping</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">2017 - 2021</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">2022 - 2026</th>
+                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sbuYearSummaryData.clmRows.map((clm) => (
+                    <tr key={clm.label} className="bg-white">
+                      <td className="border border-slate-800 px-3.5 py-1.5 text-left whitespace-nowrap">{clm.label}</td>
+                      <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y1721}</td>
+                      <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y2226}</td>
+                      <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y1721 + clm.y2226}</td>
+                    </tr>
+                  ))}
+                  <tr className="bg-[#D9E1F2] font-bold text-slate-950">
+                    <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal1721}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal2226}</td>
+                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmGrandTotal}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -5216,10 +5361,6 @@ export default function App() {
                     <>
                       <th className="px-5 py-3.5">Col A (MSISDN)</th>
                       <th className="px-5 py-3.5">CLM_Mapping</th>
-                      <th className="px-5 py-3.5">AA: {cohortLookupLabels.allDndLabel}</th>
-                      <th className="px-5 py-3.5">AB: {cohortLookupLabels.acqLabel}</th>
-                      <th className="px-5 py-3.5">AC: {cohortLookupLabels.retLabel}</th>
-                      <th className="px-5 py-3.5">AD: {cohortLookupLabels.orderedLabel}</th>
                     </>
                   ) : (
                     <>
@@ -5237,8 +5378,7 @@ export default function App() {
                   paginatedPreviewData.map((row, idx) => {
                     const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
                     const isDndMatchedRow =
-                      activePreviewTab === 'mainCohort' &&
-                      Boolean(row.col2 || row.col3 || row.col4 || row.col5);
+                      activePreviewTab === 'mainCohort' && Boolean(row.isDndMatched);
                     return (
                       <tr
                         key={globalIdx}
@@ -5250,33 +5390,24 @@ export default function App() {
                       >
                         <td className="px-5 py-3 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
                         <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.col1}</td>
-                        {activePreviewTab === 'mainCohort' && (
+                        {activePreviewTab === 'mainCohort' ? (
                           <td className="px-5 py-3 text-xs font-medium text-slate-600">
-                            {row.col6 || <span className="text-slate-300">—</span>}
+                            {row.col2 || <span className="text-slate-300">—</span>}
                           </td>
+                        ) : (
+                          <>
+                            <td className="px-5 py-3">
+                              {row.col2 ? (
+                                <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
+                                  {row.col2}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col3}</td>
+                          </>
                         )}
-                        <td className="px-5 py-3">
-                          {row.col2 ? (
-                            <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
-                              {row.col2}
-                            </span>
-                          ) : (
-                            <span className="text-slate-300 text-xs">—</span>
-                          )}
-                        </td>
-                        <td className="px-5 py-3 text-xs font-medium text-slate-600">
-                          {activePreviewTab === 'mainCohort' ? (
-                            row.col3 ? (
-                              <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 rounded-md text-xs font-semibold">
-                                {row.col3}
-                              </span>
-                            ) : (
-                              <span className="text-slate-300 text-xs">—</span>
-                            )
-                          ) : (
-                            row.col3
-                          )}
-                        </td>
                         {activePreviewTab === 'cohort' && (
                           <>
                             <td className="px-5 py-3">
@@ -5287,34 +5418,12 @@ export default function App() {
                             <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col5}</td>
                           </>
                         )}
-                        {activePreviewTab === 'mainCohort' && (
-                          <>
-                            <td className="px-5 py-3">
-                              {row.col4 ? (
-                                <span className="px-2.5 py-0.5 bg-purple-50 text-purple-700 rounded-md text-xs font-semibold">
-                                  {row.col4}
-                                </span>
-                              ) : (
-                                <span className="text-slate-300 text-xs">—</span>
-                              )}
-                            </td>
-                            <td className="px-5 py-3">
-                              {row.col5 ? (
-                                <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
-                                  {row.col5}
-                                </span>
-                              ) : (
-                                <span className="text-slate-300 text-xs">—</span>
-                              )}
-                            </td>
-                          </>
-                        )}
                       </tr>
                     );
                   })
                 ) : (
                   <tr>
-                    <td colSpan={activePreviewTab === 'main' ? 4 : activePreviewTab === 'mainCohort' ? 7 : 6} className="px-5 py-10 text-center text-sm text-slate-400">
+                    <td colSpan={activePreviewTab === 'main' ? 4 : activePreviewTab === 'mainCohort' ? 3 : 6} className="px-5 py-10 text-center text-sm text-slate-400">
                       No preview data available.
                     </td>
                   </tr>
@@ -5347,6 +5456,7 @@ export default function App() {
             </div>
           )}
         </div>
+        )}
       </main>
 
       {/* Mapping Settings Modal */}
