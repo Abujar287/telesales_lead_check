@@ -240,6 +240,10 @@ export default function App() {
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [loadingProgress, setLoadingProgress] = useState<string>('');
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [isCalculating, setIsCalculating] = useState<boolean>(false);
+  const [calcProgress, setCalcProgress] = useState<number>(0);
+  const [calcStatus, setCalcStatus] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(null);
 
@@ -843,11 +847,12 @@ export default function App() {
     for (let r = range.s.r; r <= range.e.r; r++) {
       const addr = XLSX.utils.encode_cell({ r, c: 0 });
       const text = extractExactCellText(worksheet[addr] as XLSX.CellObject | undefined);
-      if (!text) continue;
+      const isExplicitHeader = headerRowIdx >= 0 && r === headerRowIdx;
+      if (!text && !isExplicitHeader) continue;
 
       let isHeader = false;
       if (headerRowIdx >= 0) {
-        isHeader = r === headerRowIdx;
+        isHeader = isExplicitHeader;
       } else if (!checkedHeader) {
         checkedHeader = true;
         if (!/^\+?\d{6,}$/.test(text)) {
@@ -1081,10 +1086,17 @@ export default function App() {
     const files = pendingFiles;
 
     setIsLoading(true);
+    setUploadProgress(0);
+    setLoadingProgress(`Starting upload of ${files.length} file${files.length > 1 ? 's' : ''}...`);
     setErrorMsg(null);
     setNoticeMsg(null);
 
+    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 16));
+    const totalBytes = files.reduce((acc, f) => acc + Math.max(f.size, 1), 0) || 1;
+    let completedBytes = 0;
+
     try {
+      await yieldFrame();
       const newMap = new Map(uploadedFilesMap);
       let hasCohortFile = false;
       let hasMainCohortFile = false;
@@ -1092,14 +1104,28 @@ export default function App() {
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        setLoadingProgress(`Reading file ${i + 1} of ${files.length}: ${file.name}...`);
-        await new Promise(r => setTimeout(r, 10));
+        const fileBytes = Math.max(file.size, 1);
+        const setFileStageProgress = (fraction: number, message: string) => {
+          const pct = Math.min(99, Math.max(0, Math.round(((completedBytes + fileBytes * fraction) / totalBytes) * 100)));
+          setUploadProgress(prev => (prev === null ? pct : Math.max(prev, pct)));
+          setLoadingProgress(message);
+        };
+
+        setFileStageProgress(0.05, `Reading file ${i + 1} of ${files.length}: ${file.name}...`);
+        await yieldFrame();
 
         const lowerName = file.name.toLowerCase();
         const isMcFile = isMainCohortFileName(file.name);
         const data = await file.arrayBuffer();
+
+        setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${files.length}: ${file.name}...`);
+        await yieldFrame();
+
         const workbook = readWorkbookSafely(data, isMcFile);
         const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
+
+        setFileStageProgress(0.55, `Extracting records from ${file.name}...`);
+        await yieldFrame();
 
         if (isMainCohortFileName(file.name)) {
           const mcSheetName =
@@ -1108,11 +1134,12 @@ export default function App() {
 
           if (!mcSheetName) {
             setErrorMsg(`File "${file.name}" does not contain a "main_cohort" tab.`);
+            completedBytes += fileBytes;
             continue;
           }
 
-          setLoadingProgress(`Reading main_cohort tab from ${file.name}...`);
-          await new Promise(r => setTimeout(r, 10));
+          setFileStageProgress(0.75, `Reading main_cohort tab from ${file.name}...`);
+          await yieldFrame();
 
           const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
           for (const [existingKey, existingStored] of Array.from(newMap.entries())) {
@@ -1130,10 +1157,11 @@ export default function App() {
             mainCohortBuffer: data,
           });
           hasMainCohortFile = true;
+          setFileStageProgress(0.95, `Loaded ${mcRows.length.toLocaleString()} rows from ${file.name}`);
         } else if (isCohortWorkbook(lowerName, workbook)) {
           hasCohortFile = true;
-          setLoadingProgress(`Parsing Sheet1 & Sheet2 for ${file.name}...`);
-          await new Promise(r => setTimeout(r, 10));
+          setFileStageProgress(0.65, `Parsing Sheet1 for ${file.name}...`);
+          await yieldFrame();
 
           const sheetNames = workbook.SheetNames;
           const s1Name =
@@ -1146,6 +1174,9 @@ export default function App() {
             sheetNames.find(n => n !== s1Name);
 
           const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache, date1904) : [];
+          setFileStageProgress(0.82, `Parsing Sheet2 for ${file.name}...`);
+          await yieldFrame();
+
           const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache, date1904) : [];
 
           newMap.set(lowerName, {
@@ -1153,6 +1184,7 @@ export default function App() {
             isCohort: true,
             cohortRows: s1Rows.concat(s2Rows)
           });
+          setFileStageProgress(0.96, `Loaded ${(s1Rows.length + s2Rows.length).toLocaleString()} cohort rows from ${file.name}`);
         } else {
           const firstSheetName = workbook.SheetNames[0];
           const worksheet = workbook.Sheets[firstSheetName];
@@ -1163,8 +1195,15 @@ export default function App() {
             isCohort: false,
             msisdns
           });
+          setFileStageProgress(0.96, `Loaded ${msisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
         }
+
+        completedBytes += fileBytes;
       }
+
+      setUploadProgress(100);
+      setLoadingProgress('Finalizing uploaded files...');
+      await new Promise<void>(r => setTimeout(r, 180));
 
       setUploadedFilesMap(newMap);
       setPendingFiles([]);
@@ -1205,6 +1244,7 @@ export default function App() {
       setErrorMsg('Error processing files: ' + (err.message || 'Unknown error'));
     } finally {
       setIsLoading(false);
+      setUploadProgress(null);
       setLoadingProgress('');
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
@@ -1527,6 +1567,17 @@ export default function App() {
     [mainCohortEnrichedRows]
   );
 
+  const dndCheckRemoveCount = useMemo(() => {
+    let removed = 0;
+    for (let i = 0; i < mainCohortDataRows.length; i++) {
+      const r = mainCohortDataRows[i];
+      if (r.aa || r.ab || r.ac || r.ad) {
+        removed++;
+      }
+    }
+    return removed;
+  }, [mainCohortDataRows]);
+
   const visibleCohortRows = useMemo(() => {
     if (segmentFilter === 'ALL') return filteredCohortRows;
     return filteredCohortRows.filter(r => r.matchedSegment === segmentFilter);
@@ -1608,20 +1659,154 @@ export default function App() {
     );
   };
 
-  const handleGlobalSubmit = () => {
+  const handleGlobalSubmit = async () => {
+    if (isCalculating) return;
     const committed = cohortSegments.map(seg => ({ ...seg }));
-    setSubmittedCohortSegments(committed);
-    localStorage.setItem('ts_cohort_submitted_segments', JSON.stringify(committed));
-    setCurrentPage(1);
+    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 16));
 
-    const diag = getCohortMatchDiagnostic(cohortRows, committed, todayYMD, masterMsisdnSet);
-    if (diag) {
-      setNoticeMsg({ type: 'warning', text: diag });
-    } else {
-      setNoticeMsg({
-        type: 'success',
-        text: 'Submitted all Acquisition and Retention date filters.'
+    setIsCalculating(true);
+    setCalcProgress(0);
+    setCalcStatus('Initializing date filters...');
+    setNoticeMsg(null);
+    await yieldFrame();
+
+    try {
+      // Stage 1 (0% -> 45%): Chunked Cohort Filtering Calculation
+      const activeRanges = committed.map(seg => {
+        const startYMD = seg.useCustomDates
+          ? seg.startDate
+          : shiftYMD(todayYMD, -Math.max(0, seg.days));
+        const endYMD = seg.useCustomDates ? seg.endDate : todayYMD;
+        return {
+          ...seg,
+          startUTC: ymdToUTC(startYMD),
+          endUTC: ymdToUTC(endYMD),
+          isAqn: seg.group === 'Acquisition',
+          isRtn: seg.group === 'Retention',
+        };
       });
+
+      const seenIncomingMsisdns = new Set<string>();
+      const computedCohort: FilteredCohortRow[] = [];
+      const totalCohort = cohortRows.length;
+      const CHUNK_SIZE = 20000;
+
+      if (totalCohort === 0) {
+        setCalcProgress(25);
+        setCalcStatus('Checking cohort call records...');
+        await yieldFrame();
+        setCalcProgress(45);
+      } else {
+        for (let start = 0; start < totalCohort; start += CHUNK_SIZE) {
+          const end = Math.min(start + CHUNK_SIZE, totalCohort);
+          for (let i = start; i < end; i++) {
+            const row = cohortRows[i];
+            if (row.dayUTC === null) continue;
+            if (masterMsisdnSet.has(row.msisdn) || seenIncomingMsisdns.has(row.msisdn)) continue;
+
+            for (let j = 0; j < activeRanges.length; j++) {
+              const seg = activeRanges[j];
+              if (row.sheetSource !== seg.sheet) continue;
+
+              if (row.dayUTC >= seg.startUTC && row.dayUTC <= seg.endUTC) {
+                if (seg.isAqn && row.segHint === 'rtn') continue;
+                if (seg.isRtn && row.segHint === 'aqn') continue;
+
+                seenIncomingMsisdns.add(row.msisdn);
+                computedCohort.push({ ...row, matchedSegment: seg.label });
+                break;
+              }
+            }
+          }
+          const pct = 5 + Math.round((end / totalCohort) * 40);
+          setCalcProgress(pct);
+          setCalcStatus(`Filtering call details (${end.toLocaleString()} / ${totalCohort.toLocaleString()} rows)...`);
+          await yieldFrame();
+        }
+      }
+
+      // Stage 2 (45% -> 85%): Chunked Main Cohort DND Lookup Calculation
+      const mcRows = mainCohortFile?.mainCohortRows ?? [];
+      if (mcRows.length === 0) {
+        setCalcProgress(70);
+        setCalcStatus('Computing summary counts...');
+        await yieldFrame();
+        setCalcProgress(85);
+      } else {
+        const acqSet = new Set<string>();
+        const retSet = new Set<string>();
+        for (let i = 0; i < computedCohort.length; i++) {
+          const r = computedCohort[i];
+          const key = r.msisdn.trim();
+          if (!key) continue;
+          if (r.matchedSegment.startsWith('Acquisition')) acqSet.add(key);
+          else if (r.matchedSegment.startsWith('Retention')) retSet.add(key);
+        }
+
+        const allDndSet = new Set<string>();
+        const orderedSet = new Set<string>();
+        for (let i = 0; i < visibleMainRows.length; i++) {
+          const rec = visibleMainRows[i];
+          const key = rec.msisdn.trim();
+          if (!key) continue;
+          if (rec.status.trim().toLowerCase() === 'ordered customer') orderedSet.add(key);
+          else allDndSet.add(key);
+        }
+
+        const lookupCache = new Map<string, boolean>();
+        const totalMc = mcRows.length;
+        for (let start = 0; start < totalMc; start += CHUNK_SIZE) {
+          const end = Math.min(start + CHUNK_SIZE, totalMc);
+          for (let i = start; i < end; i++) {
+            const row = mcRows[i];
+            if (row.isHeader) continue;
+            const key = row.msisdn.trim();
+            const clmNorm = row.clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
+            const cacheKey = `${key}|${clmNorm}`;
+            if (!lookupCache.has(cacheKey)) {
+              const scope = getClmDndScope(clmNorm);
+              const matched = Boolean(
+                allDndSet.has(key) ||
+                (scope.acq && acqSet.has(key)) ||
+                (scope.ret && retSet.has(key)) ||
+                (scope.ordered && orderedSet.has(key))
+              );
+              lookupCache.set(cacheKey, matched);
+            }
+          }
+          const pct = 45 + Math.round((end / totalMc) * 40);
+          setCalcProgress(pct);
+          setCalcStatus(`Running Main Cohort DND check (${end.toLocaleString()} / ${totalMc.toLocaleString()} rows)...`);
+          await yieldFrame();
+        }
+      }
+
+      // Stage 3 (85% -> 100%): Commit filters and render updated results
+      setCalcProgress(92);
+      setCalcStatus('Updating summary & rendering results...');
+      await yieldFrame();
+
+      setSubmittedCohortSegments(committed);
+      localStorage.setItem('ts_cohort_submitted_segments', JSON.stringify(committed));
+      setCurrentPage(1);
+
+      const diag = getCohortMatchDiagnostic(cohortRows, committed, todayYMD, masterMsisdnSet);
+      if (diag) {
+        setNoticeMsg({ type: 'warning', text: diag });
+      } else {
+        setNoticeMsg({
+          type: 'success',
+          text: 'Submitted all Acquisition and Retention date filters.'
+        });
+      }
+
+      setCalcProgress(100);
+      setCalcStatus('Calculation complete');
+      await new Promise<void>(r => setTimeout(r, 260));
+    } finally {
+      setIsCalculating(false);
+      setCalcProgress(0);
+      setCalcStatus('');
     }
   };
 
@@ -1654,6 +1839,7 @@ export default function App() {
       const slice = data.subarray(off, Math.min(off + CHUNK_SIZE, data.byteLength));
       const copy = new Uint8Array(slice.byteLength);
       copy.set(slice);
+      await writer.ready;
       await writer.write(copy);
     }
     await writer.close();
@@ -1663,7 +1849,8 @@ export default function App() {
 
   const escapeXmlText = (s: string): string =>
     s
-      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, '')
+      .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -1740,7 +1927,9 @@ export default function App() {
       const cB = formatCellXml('B', r, acqRows[i]?.msisdn, 1);
       const cC = formatCellXml('C', r, retRows[i]?.msisdn, 1);
       const cD = formatCellXml('D', r, orderedRows[i]?.msisdn, 1);
-      chunk += `<row r="${r}">${cA}${cB}${cC}${cD}</row>`;
+      if (cA || cB || cC || cD) {
+        chunk += `<row r="${r}">${cA}${cB}${cC}${cD}</row>`;
+      }
       if ((i & 4095) === 4095) {
         xmlParts.push(chunk);
         chunk = '';
@@ -1791,6 +1980,7 @@ export default function App() {
         enc.encode(
           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+            '<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="12300"/></bookViews>' +
             '<sheets><sheet name="Dnd" sheetId="1" r:id="rId1"/></sheets>' +
             '</workbook>'
         ),
@@ -1799,7 +1989,7 @@ export default function App() {
         'xl/styles.xml',
         enc.encode(
           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-            '<styleSheet xmlns="http://schemas.openxmlformats.org/package/2006/main">' +
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
             '<fonts count="2"><font><sz val="10.5"/><name val="Calibri"/></font><font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>' +
             '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF351C75"/><bgColor indexed="64"/></patternFill></fill></fills>' +
             '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border></borders>' +
@@ -1809,6 +1999,7 @@ export default function App() {
             '<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' +
             '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
             '</cellXfs>' +
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
             '</styleSheet>'
         ),
       ],
@@ -1817,6 +2008,7 @@ export default function App() {
 
     interface FastZipEntry {
       nameBytes: Uint8Array;
+      flags: number;
       crc: number;
       usz: number;
       csz: number;
@@ -1838,7 +2030,14 @@ export default function App() {
           method = 8;
         }
       }
-      entries.push({ nameBytes, crc, usz: raw.length, csz: comp.length, method, comp, offset: 0 });
+      let hasNonAsciiName = false;
+      for (let b = 0; b < nameBytes.length; b++) {
+        if (nameBytes[b] >= 0x80) {
+          hasNonAsciiName = true;
+          break;
+        }
+      }
+      entries.push({ nameBytes, flags: hasNonAsciiName ? 0x0800 : 0, crc, usz: raw.length, csz: comp.length, method, comp, offset: 0 });
     }
 
     let totalLen = 22;
@@ -1849,12 +2048,17 @@ export default function App() {
     const out = new Uint8Array(totalLen);
     const outView = new DataView(out.buffer);
     let pos = 0;
+    const dosDate = 0x0021;
+    const dosTime = 0x0000;
 
     for (const e of entries) {
       e.offset = pos;
       outView.setUint32(pos, 0x04034b50, true);
       outView.setUint16(pos + 4, 20, true);
+      outView.setUint16(pos + 6, e.flags, true);
       outView.setUint16(pos + 8, e.method, true);
+      outView.setUint16(pos + 10, dosTime, true);
+      outView.setUint16(pos + 12, dosDate, true);
       outView.setUint32(pos + 14, e.crc, true);
       outView.setUint32(pos + 18, e.csz, true);
       outView.setUint32(pos + 22, e.usz, true);
@@ -1871,7 +2075,10 @@ export default function App() {
       outView.setUint32(pos, 0x02014b50, true);
       outView.setUint16(pos + 4, 20, true);
       outView.setUint16(pos + 6, 20, true);
+      outView.setUint16(pos + 8, e.flags, true);
       outView.setUint16(pos + 10, e.method, true);
+      outView.setUint16(pos + 12, dosTime, true);
+      outView.setUint16(pos + 14, dosDate, true);
       outView.setUint32(pos + 16, e.crc, true);
       outView.setUint32(pos + 20, e.csz, true);
       outView.setUint32(pos + 24, e.usz, true);
@@ -1926,6 +2133,7 @@ export default function App() {
       const slice = compressed.subarray(off, Math.min(off + CHUNK_SIZE, compressed.byteLength));
       const copy = new Uint8Array(slice.byteLength);
       copy.set(slice);
+      await writer.ready;
       await writer.write(copy);
     }
     await writer.close();
@@ -3175,7 +3383,8 @@ export default function App() {
     }
     const suffix = rawSheetXml
       .slice(sdEnd)
-      .replace(/<(?:[a-z0-9_]+:)?tableParts\b[^>]*\/>|<(?:[a-z0-9_]+:)?tableParts\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?tableParts>/gi, '');
+      .replace(/<(?:[a-z0-9_]+:)?tableParts\b[^>]*\/>|<(?:[a-z0-9_]+:)?tableParts\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?tableParts>/gi, '')
+      .replace(/<(?:[a-z0-9_]+:)?ext\b[^>]*>(?=[\s\S]*?(?:slicerList|timelineRefs))[\s\S]*?<\/(?:[a-z0-9_]+:)?ext>/gi, '');
 
     const dimRegex = /<dimension\b[^>]*?(?:\/>|><\/dimension>)/;
     const dimMatch = /<dimension\b[^>]*\bref="([^"]+)"/.exec(prefix);
@@ -3347,7 +3556,7 @@ export default function App() {
             cCursor = cClose + 4;
           }
 
-          const refMatch = /\br="([A-Za-z]+)\d+"/i.exec(openTag);
+          const refMatch = /\br=['"]([A-Za-z]+)\d+['"]/i.exec(openTag);
           const colIdx = refMatch ? colLettersToIndex(refMatch[1].toUpperCase()) : seqColIdx;
           seqColIdx = colIdx + 1;
 
@@ -3365,15 +3574,12 @@ export default function App() {
           }
 
           const cellCoord = `${indexToColLetters(colIdx)}${rowNum}`;
-          let finalOpenTag = /\br="[A-Za-z]+\d+"/i.test(openTag)
-            ? openTag.replace(/\br="[A-Za-z]+\d+"/i, `r="${cellCoord}"`)
+          let finalOpenTag = /\br=['"][A-Za-z]+\d+['"]/i.test(openTag)
+            ? openTag.replace(/\br=['"][A-Za-z]+\d+['"]/i, `r="${cellCoord}"`)
             : openTag.slice(0, -1) + ` r="${cellCoord}">`;
           const isNumeric =
-            !finalOpenTag.includes('t="s"') &&
-            !finalOpenTag.includes('t="str"') &&
-            !finalOpenTag.includes('t="inlineStr"') &&
-            !finalOpenTag.includes('t="b"');
-          const sMatch = /\bs="(\d+)"/.exec(finalOpenTag);
+            !/\bt=['"](?:s|str|inlineStr|b|e)['"]/.test(finalOpenTag);
+          const sMatch = /\bs=['"](\d+)['"]/.exec(finalOpenTag);
           const origS = sMatch ? Number(sMatch[1]) : 0;
 
           if (isRowHeader) {
@@ -3645,12 +3851,29 @@ export default function App() {
       });
     }
 
+    const appendXmlChild = (xml: string, rootLocalName: string, childXml: string): string => {
+      const closeRe = new RegExp(`<\\/(?:[A-Za-z0-9_]+:)?${rootLocalName}>`, 'i');
+      if (closeRe.test(xml)) {
+        return xml.replace(closeRe, m => `${childXml}${m}`);
+      }
+      const selfCloseRe = new RegExp(`<((?:[A-Za-z0-9_]+:)?${rootLocalName}\\b[^>]*?)\\/>`, 'i');
+      const m = selfCloseRe.exec(xml);
+      if (m) {
+        const openTagName = m[1].split(/\s+/)[0];
+        return xml.replace(selfCloseRe, `<${m[1]}>${childXml}</${openTagName}>`);
+      }
+      return xml;
+    };
+
     const mainOrig =
       origSheets.find(s => s.name === mainCohortSheetName) ||
       origSheets.find(s => s.name.trim().toLowerCase() === 'main_cohort') ||
       null;
     const mainEntry = mainOrig?.path ? byNameLower.get(mainOrig.path.toLowerCase()) : undefined;
     if (!mainOrig || !mainOrig.path || !mainEntry) return null;
+
+    const rawMainXmlCheck = dec.decode(mainEntry.rawData).replace(/^\uFEFF/, '');
+    if (!/<sheetData[\s>/]/.test(rawMainXmlCheck)) return null;
 
     const sbuCandidates = origSheets.filter(
       s => s.rid !== mainOrig.rid && s.name.trim().toLowerCase() !== 'dnd' && isSbuSummarySheetName(s.name)
@@ -3667,7 +3890,9 @@ export default function App() {
 
     const dndData = buildDndTabData();
     const stylesEntry = byNameLower.get('xl/styles.xml');
-    const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
+    const rawStylesText = stylesEntry ? dec.decode(stylesEntry.rawData).replace(/^\uFEFF/, '') : null;
+    if (rawStylesText && !/<styleSheet[\s>]/.test(rawStylesText)) return null;
+    const stylesManager = createStylesManager(rawStylesText);
 
     const sstEntry = byNameLower.get('xl/sharedstrings.xml');
     const sstResult = appendSharedStringsXml(
@@ -3714,11 +3939,11 @@ export default function App() {
 
     // 1. Patch main_cohort XML
     const cleanKeptSheetPr = (xml: string) =>
-      xml.replace(/<pageSetup\b([^>]*)\br:id="[^"]*"([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
+      xml.replace(/<pageSetup\b([^>]*)\br:id=["'][^"']*["']([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
     mainEntry.rawData = enc.encode(
       cleanKeptSheetPr(
         patchMainCohortSheetXml(
-          dec.decode(mainEntry.rawData),
+          rawMainXmlCheck,
           enrichedRows,
           sstTuple,
           sstResult.emptySstSet,
@@ -3767,14 +3992,16 @@ export default function App() {
       };
       byNameLower.set(sbuPath.toLowerCase(), sbuEntry);
       filteredEntries.push(sbuEntry);
-      relsXml = relsXml.replace(
-        '</Relationships>',
-        `<Relationship Id="${sbuRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/></Relationships>`
+      relsXml = appendXmlChild(
+        relsXml,
+        'Relationships',
+        `<Relationship Id="${sbuRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/>`
       );
       if (!contentTypesXml.toLowerCase().includes('/' + sbuPath.toLowerCase())) {
-        contentTypesXml = contentTypesXml.replace(
-          '</Types>',
-          `<Override PartName="/${sbuPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
+        contentTypesXml = appendXmlChild(
+          contentTypesXml,
+          'Types',
+          `<Override PartName="/${sbuPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
         );
       }
     }
@@ -3827,14 +4054,16 @@ export default function App() {
       };
       byNameLower.set(dndPath.toLowerCase(), dndEntry);
       filteredEntries.push(dndEntry);
-      relsXml = relsXml.replace(
-        '</Relationships>',
-        `<Relationship Id="${dndRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/></Relationships>`
+      relsXml = appendXmlChild(
+        relsXml,
+        'Relationships',
+        `<Relationship Id="${dndRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${slot.sheetNum}.xml"/>`
       );
       if (!contentTypesXml.toLowerCase().includes('/' + dndPath.toLowerCase())) {
-        contentTypesXml = contentTypesXml.replace(
-          '</Types>',
-          `<Override PartName="/${dndPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`
+        contentTypesXml = appendXmlChild(
+          contentTypesXml,
+          'Types',
+          `<Override PartName="/${dndPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
         );
       }
     }
@@ -3876,7 +4105,7 @@ export default function App() {
       if (s.rid) {
         const escapedRid = s.rid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         relsXml = relsXml.replace(
-          new RegExp(`<Relationship\\b[^>]*\\bId="${escapedRid}"[^>]*?(?:\\/>|>\\s*<\\/Relationship>)`, 'gi'),
+          new RegExp(`<Relationship\\b[^>]*\\bId=["']${escapedRid}["'][^>]*?(?:\\/>|>\\s*<\\/Relationship>)`, 'gi'),
           ''
         );
       }
@@ -3893,11 +4122,23 @@ export default function App() {
       }
     }
 
-    // Remove dangling pivotCacheDefinition / slicerCache / timelineCache relationships from workbook.xml.rels
+    // Remove dangling calcChain, pivotCacheDefinition, slicerCache, and timelineCache relationships from workbook.xml.rels
     relsXml = relsXml
+      .replace(/<Relationship\b[^>]*relationships\/calcChain[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+      .replace(/<Relationship\b[^>]*Target=["'][^"']*calcChain\.xml["'][^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
       .replace(/<Relationship\b[^>]*pivotCacheDefinition[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
       .replace(/<Relationship\b[^>]*slicerCache[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
       .replace(/<Relationship\b[^>]*timelineCache[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+
+    // Remove dangling thumbnail relationship in _rels/.rels if docProps/thumbnail.* was removed
+    const rootRelsEntry = byNameLower.get('_rels/.rels');
+    if (rootRelsEntry && removedPartPaths.some(p => p.toLowerCase().startsWith('/docprops/thumbnail.'))) {
+      const cleanedRootRels = dec
+        .decode(rootRelsEntry.rawData)
+        .replace(/^\uFEFF/, '')
+        .replace(/<Relationship\b[^>]*relationships\/metadata\/thumbnail[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+      rootRelsEntry.rawData = enc.encode(cleanedRootRels);
+    }
 
     const finalEntries: ZipEntryData[] = [];
     for (const entry of filteredEntries) {
@@ -3922,7 +4163,7 @@ export default function App() {
           .replace(/<Relationship\b[^>]*pivotTable[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
           .replace(/<Relationship\b[^>]*slicer[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
           .replace(/<Relationship\b[^>]*timeline[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
-          .replace(/<Relationship\b[^>]*relationships\/table"[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+          .replace(/<Relationship\b[^>]*relationships\/table(?:SingleCells)?["'][^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
         if (!/<Relationship\b/i.test(cleanedRel)) {
           removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
           continue;
@@ -3932,10 +4173,10 @@ export default function App() {
       finalEntries.push(entry);
     }
 
-    // Ensure xmlns:r is declared on <workbook> since <sheets> uses r:id
-    const wbTagMatch = /<([A-Za-z0-9_]+:)?workbook\b/.exec(workbookXml);
+    // Ensure xmlns:r is declared directly on <workbook> since <sheets> uses r:id
+    const wbTagMatch = /<([A-Za-z0-9_]+:)?workbook\b([^>]*)>/.exec(workbookXml);
     const wbPfx = wbTagMatch && wbTagMatch[1] ? wbTagMatch[1] : '';
-    if (!/\bxmlns:r=/.test(workbookXml) && wbTagMatch) {
+    if (wbTagMatch && !/\bxmlns:r=/.test(wbTagMatch[2])) {
       workbookXml = workbookXml.replace(
         /<(?:[A-Za-z0-9_]+:)?workbook\b/,
         `<${wbPfx}workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`
@@ -3996,15 +4237,17 @@ export default function App() {
       if (!relsXml.includes('relationships/sharedStrings')) {
         let ridNum = 1;
         while (new RegExp(`\\bId\\s*=\\s*["']rId${ridNum}["']`, 'i').test(relsXml)) ridNum++;
-        relsXml = relsXml.replace(
-          '</Relationships>',
-          `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`
+        relsXml = appendXmlChild(
+          relsXml,
+          'Relationships',
+          `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`
         );
       }
       if (!contentTypesXml.toLowerCase().includes('/xl/sharedstrings.xml')) {
-        contentTypesXml = contentTypesXml.replace(
-          '</Types>',
-          '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'
+        contentTypesXml = appendXmlChild(
+          contentTypesXml,
+          'Types',
+          '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
         );
       }
     }
@@ -4067,7 +4310,7 @@ export default function App() {
       const sstEntry = byNameLower.get('xl/sharedstrings.xml');
 
       if (workbookEntry && relsEntry) {
-        const workbookXml = dec.decode(workbookEntry.rawData);
+        let workbookXml = dec.decode(workbookEntry.rawData);
         let relsXml = dec.decode(relsEntry.rawData);
         const stylesManager = createStylesManager(stylesEntry ? dec.decode(stylesEntry.rawData) : null);
 
@@ -4092,7 +4335,7 @@ export default function App() {
             rawEntries.push(newSst);
             if (!relsXml.includes('relationships/sharedStrings')) {
               let ridNum = 1;
-              while (new RegExp(`\\bId="rId${ridNum}"`).test(relsXml)) ridNum++;
+              while (new RegExp(`\\bId\\s*=\\s*["']rId${ridNum}["']`, 'i').test(relsXml)) ridNum++;
               relsXml = relsXml.replace(
                 '</Relationships>',
                 `<Relationship Id="rId${ridNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`
@@ -4111,6 +4354,17 @@ export default function App() {
             }
           }
         }
+        if (/<(?:[A-Za-z0-9_]+:)?calcPr\b[^>]*?(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/.test(workbookXml)) {
+          workbookXml = workbookXml.replace(/<((?:[A-Za-z0-9_]+:)?calcPr)\b([^>]*?)(?:\/>|><\/(?:[A-Za-z0-9_]+:)?calcPr>)/, (_, calcTag: string, attrs: string) => {
+            if (/\bfullCalcOnLoad="/.test(attrs)) {
+              return `<${calcTag}${attrs.replace(/\bfullCalcOnLoad="[^"]*"/, 'fullCalcOnLoad="1"')}/>`;
+            }
+            return `<${calcTag}${attrs} fullCalcOnLoad="1"/>`;
+          });
+        } else if (workbookXml.includes('</workbook>')) {
+          workbookXml = workbookXml.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>');
+        }
+        workbookEntry.rawData = enc.encode(workbookXml);
         const emptySstSet = sstResult
           ? sstResult.emptySstSet
           : sstEntry
@@ -4177,7 +4431,7 @@ export default function App() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
   };
 
   const downloadMainCohortExcel = () => {
@@ -4322,13 +4576,17 @@ export default function App() {
         const dndWs = XLSX.utils.aoa_to_sheet(dndAoa);
         dndWs['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
 
-        // Enforce exact 3 tabs: main_cohort, SBU Year Summary, Dnd
+        // Enforce exact 3 tabs: main_cohort, SBU Year Summary, Dnd and clean stale workbook metadata
         wb.SheetNames = ['main_cohort', 'SBU Year Summary', 'Dnd'];
         wb.Sheets = {
           main_cohort: ws,
           'SBU Year Summary': sbuWs,
           Dnd: dndWs,
         };
+        if (wb.Workbook) {
+          wb.Workbook.Sheets = wb.SheetNames.map(name => ({ name, Hidden: 0 }));
+          delete wb.Workbook.Names;
+        }
 
         setLoadingProgress('Applying formatting & compressing Main Cohort workbook...');
         const xlsxBytes = await recompressWorkbookZip(wb, 'main_cohort', mainCohortEnrichedRows, dndData.headers);
@@ -4447,9 +4705,30 @@ export default function App() {
 
       {/* Loading Overlay */}
       {isLoading && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex flex-col items-center justify-center p-4 text-white space-y-2">
-          <Loader2 className="w-8 h-8 animate-spin text-indigo-400" />
-          <p className="text-sm font-medium">{loadingProgress || 'Processing...'}</p>
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex flex-col items-center justify-center p-4">
+          <div className="bg-white text-slate-900 rounded-2xl shadow-2xl border border-slate-200 p-5 w-full max-w-md space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-5 h-5 animate-spin text-indigo-600 shrink-0" />
+                <p className="text-sm font-semibold text-slate-800 truncate">
+                  {loadingProgress || 'Processing...'}
+                </p>
+              </div>
+              {uploadProgress !== null && (
+                <span className="text-sm font-bold text-indigo-600 tabular-nums shrink-0">
+                  {uploadProgress}%
+                </span>
+              )}
+            </div>
+            {uploadProgress !== null && (
+              <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/70">
+                <div
+                  className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -4560,6 +4839,25 @@ export default function App() {
                     </button>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {uploadProgress !== null && (
+            <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-indigo-900 truncate">
+                  {loadingProgress || 'Uploading & parsing files...'}
+                </span>
+                <span className="font-bold text-indigo-700 tabular-nums shrink-0">
+                  {uploadProgress}%
+                </span>
+              </div>
+              <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-indigo-200/80">
+                <div
+                  className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                  style={{ width: `${uploadProgress}%` }}
+                />
               </div>
             </div>
           )}
@@ -4678,8 +4976,8 @@ export default function App() {
                 </div>
               </div>
 
-              {/* 4 KPI Summary Cards under Acquisition & Retention */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {/* 5 KPI Summary Cards under Acquisition & Retention */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
                 <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
                   <p className="text-[11px] font-semibold uppercase text-indigo-600">All DND</p>
                   <p className="text-xl font-bold text-indigo-600 mt-1 tabular-nums">
@@ -4707,6 +5005,13 @@ export default function App() {
                     {summaryStats.orderedCustomerCount.toLocaleString()}
                   </p>
                   <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Ordered MSISDNs</p>
+                </div>
+                <div className="bg-rose-50/60 px-4 py-3 rounded-xl border border-rose-200/80">
+                  <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove Count</p>
+                  <p className="text-xl font-bold text-rose-600 mt-1 tabular-nums">
+                    {dndCheckRemoveCount.toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-rose-400 mt-0.5 truncate">Removed from Main Cohort</p>
                 </div>
               </div>
             </div>
@@ -4765,20 +5070,50 @@ export default function App() {
                         {summaryStats.orderedCustomerCount.toLocaleString()}
                       </td>
                     </tr>
+                    <tr className="hover:bg-white/80 transition bg-rose-50/50">
+                      <td className="px-3 py-1.5 font-semibold text-rose-800">DND Check Remove Count</td>
+                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-rose-700">
+                        {dndCheckRemoveCount.toLocaleString()}
+                      </td>
+                    </tr>
                   </tbody>
                 </table>
               </div>
             </div>
           </div>
 
+          {/* Calculation Progress Bar on Submit */}
+          {isCalculating && (
+            <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
+                  <span className="font-semibold text-indigo-900 truncate">
+                    {calcStatus || 'Calculating...'}
+                  </span>
+                </div>
+                <span className="font-bold text-indigo-700 tabular-nums shrink-0">
+                  {calcProgress}%
+                </span>
+              </div>
+              <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-indigo-200/80">
+                <div
+                  className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                  style={{ width: `${calcProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* Single Submit Button below all inputs */}
           <div className="pt-2.5 border-t border-slate-100 flex justify-end">
             <button
               type="button"
               onClick={handleGlobalSubmit}
-              className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold transition shadow-xs"
+              disabled={isCalculating}
+              className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-semibold transition shadow-xs"
             >
-              Submit
+              {isCalculating ? `Calculating (${calcProgress}%)...` : 'Submit'}
             </button>
           </div>
         </div>
