@@ -1044,6 +1044,10 @@ export default function App() {
     const removed = newMap.get(key);
     newMap.delete(key);
     setUploadedFilesMap(newMap);
+    if (newMap.size === 0) {
+      setHasSubmitted(false);
+      setShowExportDropdown(false);
+    }
     if (removed?.isMainCohort && (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary')) {
       setActivePreviewTab('main');
       setCurrentPage(1);
@@ -1054,6 +1058,8 @@ export default function App() {
     setUploadedFilesMap(new Map());
     setPendingSlotFiles({ lead: [], dnd: [], call: [] });
     setHasSubmitted(false);
+    setShowExportDropdown(false);
+    setSegmentFilter('ALL');
     setNoticeMsg(null);
     setErrorMsg(null);
     if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary') {
@@ -1304,7 +1310,7 @@ export default function App() {
       if (!hadFileError && newMap.size > 0) {
         setNoticeMsg(prev => prev ?? {
           type: 'success',
-          text: `Uploaded ${queued.length} .xlsx file${queued.length > 1 ? 's' : ''}. Configure DND criteria and click Submit.`
+          text: `Uploaded ${queued.length} .xlsx file${queued.length > 1 ? 's' : ''}. Select date filters and click Submit.`
         });
         setActiveStep(2);
       }
@@ -1321,8 +1327,7 @@ export default function App() {
     }
   };
 
-  const { rawRowsCount, deduplicatedRecords, duplicatesRemovedCount, statusCategoriesCount } = useMemo(() => {
-    let raw = 0;
+  const deduplicatedRecords = useMemo(() => {
     const allRecords: ProcessedRecord[] = [];
 
     uploadedFilesMap.forEach((stored) => {
@@ -1330,7 +1335,6 @@ export default function App() {
         const { status, priority } = getStatusAndPriority(stored.fileName);
         const list = stored.msisdns;
         for (let i = 0; i < list.length; i++) {
-          raw++;
           allRecords.push({
             msisdn: list[i],
             status,
@@ -1344,25 +1348,14 @@ export default function App() {
     allRecords.sort((a, b) => a.priority - b.priority);
 
     const msisdnMap = new Map<string, ProcessedRecord>();
-    const uniqueStatuses = new Set<string>();
-    let dups = 0;
-
     for (let i = 0; i < allRecords.length; i++) {
       const rec = allRecords[i];
-      if (msisdnMap.has(rec.msisdn)) {
-        dups++;
-      } else {
+      if (!msisdnMap.has(rec.msisdn)) {
         msisdnMap.set(rec.msisdn, rec);
-        uniqueStatuses.add(rec.status);
       }
     }
 
-    return {
-      rawRowsCount: raw,
-      deduplicatedRecords: Array.from(msisdnMap.values()),
-      duplicatesRemovedCount: dups,
-      statusCategoriesCount: uniqueStatuses.size,
-    };
+    return Array.from(msisdnMap.values());
   }, [uploadedFilesMap, mappingRules]);
 
   const cohortRows = useMemo(() => {
@@ -1701,48 +1694,42 @@ export default function App() {
     return filteredCohortRows.filter(r => r.matchedSegment === segmentFilter);
   }, [filteredCohortRows, segmentFilter]);
 
-  const currentPreviewData = useMemo(() => {
+  const totalPreviewCount =
+    activePreviewTab === 'main'
+      ? visibleMainRows.length
+      : activePreviewTab === 'mainCohort'
+        ? mainCohortDataRows.length
+        : visibleCohortRows.length;
+
+  const totalPages = Math.ceil(totalPreviewCount / rowsPerPage) || 1;
+  const paginatedPreviewData = useMemo(() => {
+    const start = (currentPage - 1) * rowsPerPage;
     if (activePreviewTab === 'main') {
-      return visibleMainRows.map((r, idx) => ({
-        id: idx + 1,
+      return visibleMainRows.slice(start, start + rowsPerPage).map(r => ({
         col1: r.msisdn,
         col2: r.status,
         col3: `Priority ${r.priority}`,
         col4: '',
         col5: '',
-        col6: '',
-        isDndMatched: false,
       }));
     }
     if (activePreviewTab === 'mainCohort') {
-      return mainCohortDataRows.map((r, idx) => ({
-        id: idx + 1,
+      return mainCohortDataRows.slice(start, start + rowsPerPage).map(r => ({
         col1: r.msisdn,
         col2: r.clmMapping,
         col3: '',
         col4: '',
         col5: '',
-        col6: '',
-        isDndMatched: Boolean(r.aa || r.ab || r.ac || r.ad),
       }));
     }
-    return visibleCohortRows.map((r, idx) => ({
-      id: idx + 1,
+    return visibleCohortRows.slice(start, start + rowsPerPage).map(r => ({
       col1: r.dateStr,
       col2: r.msisdn,
       col3: r.status,
       col4: r.matchedSegment,
       col5: r.sheetSource,
-      col6: '',
-      isDndMatched: false,
     }));
-  }, [activePreviewTab, visibleMainRows, mainCohortDataRows, visibleCohortRows]);
-
-  const totalPages = Math.ceil(currentPreviewData.length / rowsPerPage) || 1;
-  const paginatedPreviewData = useMemo(() => {
-    const start = (currentPage - 1) * rowsPerPage;
-    return currentPreviewData.slice(start, start + rowsPerPage);
-  }, [currentPreviewData, currentPage, rowsPerPage]);
+  }, [activePreviewTab, visibleMainRows, mainCohortDataRows, visibleCohortRows, currentPage, rowsPerPage]);
 
   const updateSegmentDays = (id: string, rawValue: string) => {
     const days = Math.max(0, Number(rawValue) || 0);
@@ -1918,7 +1905,7 @@ export default function App() {
       } else {
         setNoticeMsg({
           type: 'success',
-          text: 'DND criteria & date filters applied. Ready to review and export.'
+          text: 'Date filters applied. Ready to review and export.'
         });
       }
 
@@ -2682,108 +2669,6 @@ export default function App() {
     );
   };
 
-  const countSstEntries = (sharedStringsXml: string): number => {
-    let pos = 0;
-    let count = 0;
-    while (true) {
-      const siStart = sharedStringsXml.indexOf('<si', pos);
-      if (siStart < 0) break;
-      const nextCh = sharedStringsXml[siStart + 3];
-      if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
-        pos = siStart + 3;
-        continue;
-      }
-      const siOpenEnd = sharedStringsXml.indexOf('>', siStart);
-      if (siOpenEnd < 0) break;
-      count++;
-      if (sharedStringsXml[siOpenEnd - 1] === '/') {
-        pos = siOpenEnd + 1;
-      } else {
-        const siEnd = sharedStringsXml.indexOf('</si>', siOpenEnd + 1);
-        pos = siEnd >= 0 ? siEnd + 5 : siOpenEnd + 1;
-      }
-    }
-    return count;
-  };
-
-  const appendSharedStringsXml = (
-    existingXmlRaw: string | null,
-    stringsToAdd: string[]
-  ): { xml: string; indices: number[]; emptySstSet: Set<string>; createdNew: boolean } => {
-    const existingXml = existingXmlRaw ? existingXmlRaw.replace(/^\uFEFF/, '') : null;
-    const addedSiXml = stringsToAdd.map(s => `<si><t>${escapeXmlText(s)}</t></si>`).join('');
-    if (!existingXml) {
-      const indices = stringsToAdd.map((_, idx) => idx);
-      const xml =
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-        `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${stringsToAdd.length}" uniqueCount="${stringsToAdd.length}">` +
-        addedSiXml +
-        '</sst>';
-      return { xml, indices, emptySstSet: new Set<string>(), createdNew: true };
-    }
-
-    const emptySstSet = parseEmptySstIndices(existingXml);
-    const baseCount = countSstEntries(existingXml);
-    const indices = stringsToAdd.map((_, idx) => baseCount + idx);
-
-    const openIdx = existingXml.indexOf('<sst');
-    if (openIdx < 0) {
-      return { xml: existingXml, indices, emptySstSet, createdNew: false };
-    }
-    const openEnd = existingXml.indexOf('>', openIdx);
-    if (openEnd < 0) {
-      return { xml: existingXml, indices, emptySstSet, createdNew: false };
-    }
-
-    let openTag = existingXml.slice(openIdx, openEnd + 1);
-    const isSelfClosing = openTag.endsWith('/>');
-    const newUniqueCount = baseCount + stringsToAdd.length;
-    const countMatch = /\bcount="(\d+)"/.exec(openTag);
-    const nextTotalCount = countMatch ? Number(countMatch[1]) + stringsToAdd.length : newUniqueCount;
-
-    if (countMatch) {
-      openTag = openTag.replace(/\bcount="\d+"/, `count="${nextTotalCount}"`);
-    } else if (isSelfClosing) {
-      openTag = openTag.slice(0, -2) + ` count="${nextTotalCount}"/>`;
-    } else {
-      openTag = openTag.slice(0, -1) + ` count="${nextTotalCount}">`;
-    }
-
-    if (/\buniqueCount="\d+"/.test(openTag)) {
-      openTag = openTag.replace(/\buniqueCount="\d+"/, `uniqueCount="${newUniqueCount}"`);
-    } else if (openTag.endsWith('/>')) {
-      openTag = openTag.slice(0, -2) + ` uniqueCount="${newUniqueCount}"/>`;
-    } else {
-      openTag = openTag.slice(0, -1) + ` uniqueCount="${newUniqueCount}">`;
-    }
-
-    let updatedXml: string;
-    if (isSelfClosing) {
-      updatedXml =
-        existingXml.slice(0, openIdx) +
-        openTag.slice(0, -2) + '>' +
-        addedSiXml +
-        '</sst>' +
-        existingXml.slice(openEnd + 1);
-    } else {
-      const extIdx = existingXml.indexOf('<extLst', openEnd + 1);
-      const closeIdx = existingXml.indexOf('</sst>', openEnd + 1);
-      const insertAt = extIdx >= 0 && (closeIdx < 0 || extIdx < closeIdx) ? extIdx : closeIdx;
-      if (insertAt < 0) {
-        updatedXml = existingXml;
-      } else {
-        updatedXml =
-          existingXml.slice(0, openIdx) +
-          openTag +
-          existingXml.slice(openEnd + 1, insertAt) +
-          addedSiXml +
-          existingXml.slice(insertAt);
-      }
-    }
-
-    return { xml: updatedXml, indices, emptySstSet, createdNew: false };
-  };
-
   const insertIntoXmlCollection = (xml: string, tagName: string, addedItemsXml: string, newCount: number): string => {
     if (!addedItemsXml) return xml;
     const openMatch = new RegExp(`<((?:[A-Za-z0-9_]+:)?${tagName})(?=[\\s>/])`).exec(xml);
@@ -2856,7 +2741,6 @@ export default function App() {
     summaryDataXfId: number;
     summaryNumXfId: number;
     summaryTotalXfId: number;
-    highlightLookupXfId: number;
     summaryYearXfId: number;
     summaryPctXfId: number;
     summarySubtotalXfId: number;
@@ -2864,7 +2748,6 @@ export default function App() {
     summaryTotalNumPlainXfId: number;
     summaryTotalPctXfId: number;
     summaryTitleXfId: number;
-    getHighlightXf: (origXfId: number, forceIntFmt: boolean) => number;
     getBorderedXf: (origXfId: number, forceIntFmt: boolean) => number;
     finalize: () => string;
   }
@@ -2897,7 +2780,6 @@ export default function App() {
         summaryDataXfId: 0,
         summaryNumXfId: 0,
         summaryTotalXfId: 0,
-        highlightLookupXfId: 0,
         summaryYearXfId: 0,
         summaryPctXfId: 0,
         summarySubtotalXfId: 0,
@@ -2905,7 +2787,6 @@ export default function App() {
         summaryTotalNumPlainXfId: 0,
         summaryTotalPctXfId: 0,
         summaryTitleXfId: 0,
-        getHighlightXf: () => 0,
         getBorderedXf: () => 0,
         finalize: () => baseStylesXml,
       };
@@ -2951,7 +2832,6 @@ export default function App() {
     const titleFontId = baseFontCount + 3;
     const headerFillId = baseFillCount;
     const totalFillId = baseFillCount + 1;
-    const highlightFillId = baseFillCount + 2;
     const thinBorderId = baseBorderCount;
 
     const appendedFonts =
@@ -2961,8 +2841,7 @@ export default function App() {
       '<font><b/><sz val="11"/><color rgb="FF1E1B4B"/><name val="Calibri"/><family val="2"/></font>';
     const appendedFills =
       '<fill><patternFill patternType="solid"><fgColor rgb="FF26105B"/><bgColor indexed="64"/></patternFill></fill>' +
-      '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>' +
-      '<fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/><bgColor indexed="64"/></patternFill></fill>';
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>';
     const appendedBorders =
       '<border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border>';
 
@@ -2972,16 +2851,15 @@ export default function App() {
     const summaryDataXfId = baseXfCount + 3;
     const summaryNumXfId = baseXfCount + 4;
     const summaryTotalXfId = baseXfCount + 5;
-    const highlightLookupXfId = baseXfCount + 6;
-    const summaryYearXfId = baseXfCount + 7;
-    const summaryPctXfId = baseXfCount + 8;
-    const summarySubtotalXfId = baseXfCount + 9;
-    const summaryTotalNumCommaXfId = baseXfCount + 10;
-    const summaryTotalNumPlainXfId = baseXfCount + 11;
-    const summaryTotalPctXfId = baseXfCount + 12;
-    const summaryTitleXfId = baseXfCount + 13;
+    const summaryYearXfId = baseXfCount + 6;
+    const summaryPctXfId = baseXfCount + 7;
+    const summarySubtotalXfId = baseXfCount + 8;
+    const summaryTotalNumCommaXfId = baseXfCount + 9;
+    const summaryTotalNumPlainXfId = baseXfCount + 10;
+    const summaryTotalPctXfId = baseXfCount + 11;
+    const summaryTitleXfId = baseXfCount + 12;
 
-    const STATIC_XF_COUNT = 14;
+    const STATIC_XF_COUNT = 13;
     const appendedStaticXfs =
       `<xf numFmtId="0" fontId="${headerFontId}" fillId="${headerFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="0"${xfIdAttr} applyNumberFormat="1" applyFont="1"/>` +
@@ -2989,7 +2867,6 @@ export default function App() {
       `<xf numFmtId="0" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>` +
       `<xf numFmtId="3" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="0" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
-      `<xf numFmtId="0" fontId="${dataFontId}" fillId="${highlightFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1"/>` +
       `<xf numFmtId="1" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="9" fontId="${dataFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="0" fontId="${totalFontId}" fillId="0" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>` +
@@ -2999,31 +2876,8 @@ export default function App() {
       `<xf numFmtId="0" fontId="${titleFontId}" fillId="0" borderId="0"${xfIdAttr} applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>`;
 
     const dynamicXfs: string[] = [];
-    const highlightXfCache = new Map<string, number>();
-    highlightXfCache.set(`0|${dataFontId}|`, highlightLookupXfId);
-
     const borderedXfCache = new Map<string, number>();
     borderedXfCache.set(`0|${dataFontId}|0|`, lookupCellXfId);
-
-    const getHighlightXf = (origXfId: number, forceIntFmt: boolean): number => {
-      const meta = origXfMeta[origXfId] || { numFmtId: 0, fontId: dataFontId, fillId: 0, alignmentXml: '' };
-      const numFmtId = forceIntFmt && meta.numFmtId === 0 ? 1 : meta.numFmtId;
-      const fontId = origXfId > 0 && meta.fontId < baseFontCount ? meta.fontId : dataFontId;
-      const cacheKey = `${numFmtId}|${fontId}|${meta.alignmentXml}`;
-      const existing = highlightXfCache.get(cacheKey);
-      if (existing !== undefined) return existing;
-
-      const newXfId = baseXfCount + STATIC_XF_COUNT + dynamicXfs.length;
-      const numFmtAttr = numFmtId !== 0 ? ' applyNumberFormat="1"' : '';
-      const alignAttr = meta.alignmentXml ? ' applyAlignment="1"' : '';
-      const xfXml = meta.alignmentXml
-        ? `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}"${xfIdAttr}${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"${alignAttr}>${meta.alignmentXml}</xf>`
-        : `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${highlightFillId}" borderId="${thinBorderId}"${xfIdAttr}${numFmtAttr} applyFont="1" applyFill="1" applyBorder="1"/>`;
-
-      dynamicXfs.push(xfXml);
-      highlightXfCache.set(cacheKey, newXfId);
-      return newXfId;
-    };
 
     const getBorderedXf = (origXfId: number, forceIntFmt: boolean): number => {
       const meta = origXfMeta[origXfId] || { numFmtId: 0, fontId: dataFontId, fillId: 0, alignmentXml: '' };
@@ -3050,7 +2904,7 @@ export default function App() {
     const finalize = (): string => {
       let nextStylesXml = baseStylesXml;
       nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fonts', appendedFonts, baseFontCount + 4);
-      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fills', appendedFills, baseFillCount + 3);
+      nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'fills', appendedFills, baseFillCount + 2);
       nextStylesXml = insertIntoXmlCollection(nextStylesXml, 'borders', appendedBorders, baseBorderCount + 1);
       nextStylesXml = insertIntoXmlCollection(
         nextStylesXml,
@@ -3069,7 +2923,6 @@ export default function App() {
       summaryDataXfId,
       summaryNumXfId,
       summaryTotalXfId,
-      highlightLookupXfId,
       summaryYearXfId,
       summaryPctXfId,
       summarySubtotalXfId,
@@ -3077,7 +2930,6 @@ export default function App() {
       summaryTotalNumPlainXfId,
       summaryTotalPctXfId,
       summaryTitleXfId,
-      getHighlightXf,
       getBorderedXf,
       finalize,
     };
@@ -4749,40 +4601,7 @@ export default function App() {
     setLoadingProgress('Generating compact filtered Excel file...');
     setTimeout(async () => {
       try {
-        const acqDialDays = submittedCohortSegments.find(s => s.id === 'seg1')?.days ?? 0;
-        const acqAnsDays = submittedCohortSegments.find(s => s.id === 'seg2')?.days ?? 0;
-        const retDialDays = submittedCohortSegments.find(s => s.id === 'seg3')?.days ?? 0;
-        const retAnsDays = submittedCohortSegments.find(s => s.id === 'seg4')?.days ?? 0;
-
-        const dndRows: ProcessedRecord[] = [];
-        const orderedRows: ProcessedRecord[] = [];
-        for (let i = 0; i < visibleMainRows.length; i++) {
-          const r = visibleMainRows[i];
-          if (r.status.trim().toLowerCase() === 'ordered customer') {
-            orderedRows.push(r);
-          } else {
-            dndRows.push(r);
-          }
-        }
-
-        const acqRows: FilteredCohortRow[] = [];
-        const retRows: FilteredCohortRow[] = [];
-        for (let i = 0; i < filteredCohortRows.length; i++) {
-          const r = filteredCohortRows[i];
-          if (r.matchedSegment.startsWith('Acquisition')) {
-            acqRows.push(r);
-          } else if (r.matchedSegment.startsWith('Retention')) {
-            retRows.push(r);
-          }
-        }
-
-        const headers: [string, string, string, string] = [
-          'All DND',
-          `Acquisition [${acqDialDays}D & ${acqAnsDays}D]`,
-          `Retention [${retDialDays}D & ${retAnsDays}D]`,
-          'Ordered Customer',
-        ];
-
+        const { headers, dndRows, acqRows, retRows, orderedRows } = buildDndTabData();
         const xlsxBytes = await buildFastXlsxBytes(headers, dndRows, acqRows, retRows, orderedRows);
         triggerBlobDownload(xlsxBytes, `TS_Cohort_Export_${todayYMD}.xlsx`);
       } catch (err: any) {
@@ -4821,8 +4640,8 @@ export default function App() {
     },
     {
       step: 2 as const,
-      title: 'Step 2: DND Criteria & Submit',
-      subtitle: hasSubmitted ? 'Calculated & ready' : 'Configure criteria & dates',
+      title: 'Step 2: Date Filter & Submit',
+      subtitle: hasSubmitted ? 'Calculated & ready' : 'Configure dates & calculate',
       done: hasSubmitted,
     },
     {
@@ -5357,7 +5176,7 @@ export default function App() {
                       onClick={() => setActiveStep(2)}
                       className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold transition"
                     >
-                      <span>Next: DND Criteria</span>
+                      <span>Next: Date Filter</span>
                       <ArrowRight className="w-4 h-4" />
                     </button>
                   )}
@@ -5943,16 +5762,10 @@ export default function App() {
                 {paginatedPreviewData.length > 0 ? (
                   paginatedPreviewData.map((row, idx) => {
                     const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
-                    const isDndMatchedRow =
-                      activePreviewTab === 'mainCohort' && Boolean(row.isDndMatched);
                     return (
                       <tr
                         key={globalIdx}
-                        className={
-                          isDndMatchedRow
-                            ? 'bg-rose-50/90 hover:bg-rose-100/80 transition'
-                            : 'hover:bg-slate-50/80 transition'
-                        }
+                        className="hover:bg-slate-50/80 transition"
                       >
                         <td className="px-5 py-3 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
                         <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.col1}</td>
@@ -6001,7 +5814,7 @@ export default function App() {
           {totalPages > 1 && (
             <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
               <span className="text-xs text-slate-500">
-                Page {currentPage} of {totalPages} ({currentPreviewData.length.toLocaleString()} records)
+                Page {currentPage} of {totalPages} ({totalPreviewCount.toLocaleString()} records)
               </span>
               <div className="flex items-center space-x-2">
                 <button
