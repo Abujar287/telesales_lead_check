@@ -8,7 +8,8 @@ import {
   FileSpreadsheet, Upload, Download,
   Trash2, FolderOpen, Layers, Settings,
   AlertCircle, ChevronLeft, ChevronRight, MoreVertical, X, Loader2,
-  CheckCircle2, ArrowRight, ArrowLeft, ShieldBan, PhoneCall, ChevronDown
+  CheckCircle2, ArrowRight, ArrowLeft, ShieldBan, PhoneCall, ChevronDown, Eye,
+  Pencil, RefreshCw, Plus
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -79,6 +80,8 @@ interface StoredFile {
   mainCohortSheetName?: string;
   mainCohortRows?: MainCohortRow[];
   mainCohortBuffer?: ArrayBuffer;
+  mainCohortFileObj?: File;
+  rawFileObj?: File;
 }
 
 interface CohortSegmentConfig {
@@ -92,6 +95,113 @@ interface CohortSegmentConfig {
   endDate: string;
   useCustomDates: boolean;
 }
+
+interface SlotFilePaths {
+  lead: string[];
+  dnd: string[];
+  call: string[];
+}
+
+const SLOT_PATHS_STORAGE_KEY = 'telesales_slot_file_paths';
+const FS_HANDLE_DB_NAME = 'telesales_fs_handles';
+const FS_HANDLE_STORE_NAME = 'handles';
+const FS_HANDLE_KEY = 'root_directory';
+
+const fileRelativePathMap = new WeakMap<File, string>();
+
+const parseConfiguredPathEntries = (raw: string): string[] =>
+  raw
+    .split(/[\n,;]+/)
+    .map(s => s.trim().replace(/^["']+|["']+$/g, ''))
+    .filter(Boolean);
+
+const normalizeSlotPathList = (val: unknown): string[] => {
+  if (Array.isArray(val)) {
+    const cleaned = val.map(v => (typeof v === 'string' ? v : '')).filter((_, idx, arr) => arr.length === 1 || true);
+    return cleaned.length > 0 ? cleaned : [''];
+  }
+  if (typeof val === 'string') {
+    const parsed = parseConfiguredPathEntries(val);
+    return parsed.length > 0 ? parsed : [''];
+  }
+  return [''];
+};
+
+const DEFAULT_SLOT_FILE_PATHS: SlotFilePaths = {
+  lead: [''],
+  dnd: [''],
+  call: [''],
+};
+
+const hydrateSlotFilePaths = (): SlotFilePaths => {
+  try {
+    const saved = localStorage.getItem(SLOT_PATHS_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved) as Partial<Record<UploadSlot, unknown>>;
+      return {
+        lead: normalizeSlotPathList(parsed.lead),
+        dnd: normalizeSlotPathList(parsed.dnd),
+        call: normalizeSlotPathList(parsed.call),
+      };
+    }
+  } catch { /* fallback */ }
+  return {
+    lead: [...DEFAULT_SLOT_FILE_PATHS.lead],
+    dnd: [...DEFAULT_SLOT_FILE_PATHS.dnd],
+    call: [...DEFAULT_SLOT_FILE_PATHS.call],
+  };
+};
+
+const openFsHandleDb = (): Promise<IDBDatabase | null> =>
+  new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') {
+        resolve(null);
+        return;
+      }
+      const req = indexedDB.open(FS_HANDLE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(FS_HANDLE_STORE_NAME)) {
+          db.createObjectStore(FS_HANDLE_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+
+const saveDirectoryHandleToIdb = async (handle: any): Promise<void> => {
+  const db = await openFsHandleDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(FS_HANDLE_STORE_NAME, 'readwrite');
+      tx.objectStore(FS_HANDLE_STORE_NAME).put(handle, FS_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+};
+
+const loadDirectoryHandleFromIdb = async (): Promise<any | null> => {
+  const db = await openFsHandleDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(FS_HANDLE_STORE_NAME, 'readonly');
+      const req = tx.objectStore(FS_HANDLE_STORE_NAME).get(FS_HANDLE_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+};
 
 const DEFAULT_MAPPING_RULES: MappingRule[] = [
   { id: '1', keyword: 'kam tagged customer list', status: 'KAM Tagged Customer', priority: 1 },
@@ -196,6 +306,11 @@ export default function App() {
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
   const [hasSubmitted, setHasSubmitted] = useState<boolean>(false);
 
+  const [slotFilePaths, setSlotFilePaths] = useState<SlotFilePaths>(() => hydrateSlotFilePaths());
+  const [cachedFolderFiles, setCachedFolderFiles] = useState<File[]>([]);
+  const [cachedFolderRootName, setCachedFolderRootName] = useState<string>('');
+  const [isLoadingFromPath, setIsLoadingFromPath] = useState<UploadSlot | 'all' | null>(null);
+
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
   const [pendingSlotFiles, setPendingSlotFiles] = useState<Record<UploadSlot, File[]>>({
     lead: [],
@@ -245,10 +360,38 @@ export default function App() {
     );
   }, [todayYMD]);
 
-  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort' | 'sbuSummary'>('main');
+  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort' | 'sbuSummary' | 'uploadedFiles'>('main');
   const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [rowsPerPage] = useState<number>(25);
+
+  interface PreviewModalTarget {
+    title: string;
+    slotLabel: string;
+    file?: File;
+    stored?: StoredFile;
+    sizeBytes?: number;
+  }
+  const [previewModalTarget, setPreviewModalTarget] = useState<PreviewModalTarget | null>(null);
+  const [selectedRawPreviewKey, setSelectedRawPreviewKey] = useState<string>('');
+  const [previewState, setPreviewState] = useState<{
+    loading: boolean;
+    error: string | null;
+    sheetNames: string[];
+    activeSheetName: string;
+    rows: string[][];
+    maxCols: number;
+    truncated: boolean;
+  }>({
+    loading: false,
+    error: null,
+    sheetNames: [],
+    activeSheetName: '',
+    rows: [],
+    maxCols: 0,
+    truncated: false,
+  });
+  const previewReqIdRef = useRef<number>(0);
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [loadingProgress, setLoadingProgress] = useState<string>('');
@@ -262,6 +405,8 @@ export default function App() {
   const leadInputRef = useRef<HTMLInputElement>(null);
   const dndInputRef = useRef<HTMLInputElement>(null);
   const callInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const folderTargetSlotRef = useRef<UploadSlot | 'all'>('all');
   const menuRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
@@ -281,6 +426,65 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('msisdn_mapping_rules', JSON.stringify(mappingRules));
   }, [mappingRules]);
+
+  useEffect(() => {
+    localStorage.setItem(SLOT_PATHS_STORAGE_KEY, JSON.stringify(slotFilePaths));
+  }, [slotFilePaths]);
+
+  const persistSlotPaths = (updated: SlotFilePaths) => {
+    try {
+      localStorage.setItem(SLOT_PATHS_STORAGE_KEY, JSON.stringify(updated));
+    } catch { /* ignore storage quota */ }
+  };
+
+  const updateSlotFilePathAt = (slot: UploadSlot, index: number, nextValue: string) => {
+    setSlotFilePaths(prev => {
+      const nextList = [...prev[slot]];
+      if (nextValue.includes('\n')) {
+        const lines = nextValue
+          .split(/\r?\n/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        if (lines.length > 0) {
+          nextList.splice(index, 1, ...lines);
+        } else {
+          nextList[index] = '';
+        }
+      } else {
+        nextList[index] = nextValue;
+      }
+      const updated: SlotFilePaths = { ...prev, [slot]: nextList.length > 0 ? nextList : [''] };
+      persistSlotPaths(updated);
+      return updated;
+    });
+  };
+
+  const addSlotFilePath = (slot: UploadSlot) => {
+    setSlotFilePaths(prev => {
+      const updated: SlotFilePaths = { ...prev, [slot]: [...prev[slot], ''] };
+      persistSlotPaths(updated);
+      return updated;
+    });
+  };
+
+  const removeSlotFilePathAt = (slot: UploadSlot, index: number) => {
+    setSlotFilePaths(prev => {
+      const filtered = prev[slot].filter((_, idx) => idx !== index);
+      const updated: SlotFilePaths = { ...prev, [slot]: filtered.length > 0 ? filtered : [''] };
+      persistSlotPaths(updated);
+      return updated;
+    });
+  };
+
+  const resetSlotFilePaths = () => {
+    const resetVal: SlotFilePaths = {
+      lead: [...DEFAULT_SLOT_FILE_PATHS.lead],
+      dnd: [...DEFAULT_SLOT_FILE_PATHS.dnd],
+      call: [...DEFAULT_SLOT_FILE_PATHS.call],
+    };
+    setSlotFilePaths(resetVal);
+    persistSlotPaths(resetVal);
+  };
 
   const resetMappingRules = () => {
     setMappingRules(DEFAULT_MAPPING_RULES);
@@ -471,10 +675,19 @@ export default function App() {
   };
 
   const normalizeZipDataDescriptors = (data: ArrayBuffer): Uint8Array => {
-    const bytes = new Uint8Array(data.slice(0));
-    if (bytes.length < 30 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
-      return bytes;
+    const rawViewBytes = new Uint8Array(data);
+    if (
+      rawViewBytes.length < 30 ||
+      rawViewBytes[0] !== 0x50 ||
+      rawViewBytes[1] !== 0x4b ||
+      rawViewBytes[2] !== 0x03 ||
+      rawViewBytes[3] !== 0x04
+    ) {
+      return rawViewBytes;
     }
+
+    let bytes = rawViewBytes;
+    let cloned = false;
 
     try {
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -508,6 +721,7 @@ export default function App() {
       }
 
       let cursor = cdOffset;
+      let writeView = view;
       for (let i = 0; i < totalEntries && cursor + 46 <= bytes.length; i++) {
         if (view.getUint32(cursor, true) !== 0x02014b50) break;
 
@@ -555,17 +769,22 @@ export default function App() {
           const lfhCsz = view.getUint32(localOffset + 18, true);
           const lfhUsz = view.getUint32(localOffset + 22, true);
           if ((lfhFlags & 0x0008) !== 0 || lfhCsz !== csz || lfhUsz !== usz) {
-            view.setUint16(localOffset + 6, lfhFlags & ~0x0008, true);
-            view.setUint32(localOffset + 14, crc32, true);
-            view.setUint32(localOffset + 18, csz, true);
-            view.setUint32(localOffset + 22, usz, true);
+            if (!cloned) {
+              bytes = new Uint8Array(data.slice(0));
+              writeView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+              cloned = true;
+            }
+            writeView.setUint16(localOffset + 6, lfhFlags & ~0x0008, true);
+            writeView.setUint32(localOffset + 14, crc32, true);
+            writeView.setUint32(localOffset + 18, csz, true);
+            writeView.setUint32(localOffset + 22, usz, true);
           }
         }
 
         cursor += 46 + nameLen + extraLen + commentLen;
       }
     } catch {
-      return new Uint8Array(data);
+      return rawViewBytes;
     }
 
     return bytes;
@@ -584,7 +803,8 @@ export default function App() {
     }
   };
 
-  const extractStandardMsisdns = (worksheet: XLSX.WorkSheet): string[] => {
+  const extractStandardMsisdns = (worksheet: XLSX.WorkSheet | undefined): string[] => {
+    if (!worksheet || !worksheet['!ref']) return [];
     const aoa = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1, defval: '', blankrows: false });
     if (aoa.length === 0) return [];
     const header = aoa[0].map(h => String(h ?? '').trim().toUpperCase());
@@ -619,11 +839,12 @@ export default function App() {
   };
 
   const extractCohortSheetRows = (
-    worksheet: XLSX.WorkSheet,
+    worksheet: XLSX.WorkSheet | undefined,
     sheetSource: 'Sheet1' | 'Sheet2',
     dateCache: Map<string | number, { ymd: string; utc: number } | null>,
     date1904 = false
   ): CohortCallRow[] => {
+    if (!worksheet || !worksheet['!ref']) return [];
     const aoa = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1, defval: '', blankrows: false });
     if (aoa.length === 0) return [];
 
@@ -775,7 +996,8 @@ export default function App() {
     return String(cell.v).trim();
   };
 
-  const extractMainCohortRows = (worksheet: XLSX.WorkSheet): MainCohortRow[] => {
+  const extractMainCohortRows = (worksheet: XLSX.WorkSheet | undefined): MainCohortRow[] => {
+    if (!worksheet) return [];
     const ref = worksheet['!ref'];
     if (!ref) return [];
     const range = XLSX.utils.decode_range(ref);
@@ -942,7 +1164,7 @@ export default function App() {
       const sheetsToCheck = workbook.SheetNames.slice(0, 2);
       for (const sName of sheetsToCheck) {
         const ws = workbook.Sheets[sName];
-        if (!ws) continue;
+        if (!ws || !ws['!ref']) continue;
         const preview = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', blankrows: false }).slice(0, 15);
         const hasHdr = preview.some(row => {
           const hdr = (row || []).map(c => String(c ?? '').trim().toUpperCase());
@@ -1047,9 +1269,16 @@ export default function App() {
     if (newMap.size === 0) {
       setHasSubmitted(false);
       setShowExportDropdown(false);
+      if (activePreviewTab === 'uploadedFiles') {
+        setActivePreviewTab('main');
+        setCurrentPage(1);
+      }
     }
+    const hasRemainingMc = Array.from(newMap.values()).some(s => s.isMainCohort);
     if (removed?.isMainCohort && (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary')) {
-      setActivePreviewTab('main');
+      if (!hasRemainingMc) {
+        setActivePreviewTab('main');
+      }
       setCurrentPage(1);
     }
   };
@@ -1059,49 +1288,52 @@ export default function App() {
     setPendingSlotFiles({ lead: [], dnd: [], call: [] });
     setHasSubmitted(false);
     setShowExportDropdown(false);
+    setPreviewModalTarget(null);
     setSegmentFilter('ALL');
     setNoticeMsg(null);
     setErrorMsg(null);
-    if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary') {
+    if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary' || activePreviewTab === 'uploadedFiles') {
       setActivePreviewTab('main');
       setCurrentPage(1);
     }
   };
 
+  const isSupportedUploadFileName = (fileName: string): boolean => {
+    const lower = fileName.trim().toLowerCase();
+    return lower.endsWith('.xlsx') || lower.endsWith('.csv');
+  };
+
   const stageSlotFiles = (slot: UploadSlot, fileList: FileList | File[] | null | undefined) => {
     if (!fileList || fileList.length === 0) return;
     const incoming = Array.from(fileList);
-    const validXlsx: File[] = [];
+    const validFiles: File[] = [];
     const invalidNames: string[] = [];
 
     for (let i = 0; i < incoming.length; i++) {
       const f = incoming[i];
-      if (f.name.toLowerCase().endsWith('.xlsx')) {
-        validXlsx.push(f);
+      if (isSupportedUploadFileName(f.name)) {
+        validFiles.push(f);
       } else {
         invalidNames.push(f.name);
       }
     }
 
     if (invalidNames.length > 0) {
-      setErrorMsg(`Only .xlsx files are supported. Skipped: ${invalidNames.join(', ')}`);
+      setErrorMsg(`Only .xlsx and .csv files are supported. Skipped: ${invalidNames.join(', ')}`);
     } else {
       setErrorMsg(null);
     }
 
-    if (validXlsx.length === 0) return;
+    if (validFiles.length === 0) return;
 
     setPendingSlotFiles(prev => {
-      if (slot === 'lead') {
-        return { ...prev, lead: [validXlsx[validXlsx.length - 1]] };
-      }
       const nextSlot = [...prev[slot]];
       const byNameLower = new Map<string, number>();
       for (let i = 0; i < nextSlot.length; i++) {
         byNameLower.set(nextSlot[i].name.toLowerCase(), i);
       }
-      for (let i = 0; i < validXlsx.length; i++) {
-        const f = validXlsx[i];
+      for (let i = 0; i < validFiles.length; i++) {
+        const f = validFiles[i];
         const key = f.name.toLowerCase();
         const existingIdx = byNameLower.get(key);
         if (existingIdx !== undefined) {
@@ -1138,6 +1370,329 @@ export default function App() {
   const totalPendingCount =
     pendingSlotFiles.lead.length + pendingSlotFiles.dnd.length + pendingSlotFiles.call.length;
 
+  const SLOT_LABELS: Record<UploadSlot, string> = {
+    lead: 'Lead Raw File',
+    dnd: 'DND',
+    call: 'Call Details',
+  };
+
+  const getSlotConfiguredEntries = (paths: SlotFilePaths, slot: UploadSlot): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of paths[slot] || []) {
+      const items = parseConfiguredPathEntries(raw);
+      for (const item of items) {
+        if (!seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  };
+
+  const normalizePathForMatch = (p: string): string =>
+    p.trim().replace(/^["']+|["']+$/g, '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '').toLowerCase();
+
+  const isFetchableUrlEntry = (entry: string): boolean => {
+    const trimmed = entry.trim();
+    if (/^https?:\/\//i.test(trimmed) || /^\.\//i.test(trimmed)) return true;
+    if (trimmed.startsWith('/')) {
+      if (/^\/(users|home|var|tmp|mnt|media|volumes|opt|srv|etc|root)\//i.test(trimmed)) return false;
+      const lower = trimmed.toLowerCase();
+      return lower.endsWith('.xlsx') || lower.endsWith('.csv');
+    }
+    return false;
+  };
+
+  const matchesConfiguredEntries = (file: File, entries: string[]): boolean => {
+    const fileNameLower = file.name.trim().toLowerCase();
+    if (fileNameLower.startsWith('~$') || !isSupportedUploadFileName(fileNameLower)) {
+      return false;
+    }
+    if (entries.length === 0) return false;
+
+    const rawRel =
+      fileRelativePathMap.get(file) ||
+      ((file as any).webkitRelativePath as string | undefined) ||
+      '';
+    const fileRelPath = normalizePathForMatch(rawRel);
+    const fileDir = fileRelPath.includes('/') ? fileRelPath.slice(0, fileRelPath.lastIndexOf('/')) : '';
+
+    for (const rawEntry of entries) {
+      const norm = normalizePathForMatch(rawEntry);
+      if (!norm) continue;
+      const noDrive = norm.replace(/^[a-z]:\//i, '').replace(/^\/+/, '');
+      if (!noDrive) continue;
+
+      if (noDrive.includes('*')) {
+        const escaped = noDrive.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+        const re = new RegExp(`(^|/)${escaped}$`, 'i');
+        if (re.test(fileRelPath || fileNameLower) || re.test(fileNameLower)) return true;
+        continue;
+      }
+
+      const segments = noDrive.split('/').filter(Boolean);
+      if (segments.length === 0) continue;
+      const lastSeg = segments[segments.length - 1];
+      const looksLikeFilePattern = lastSeg.endsWith('.xlsx') || lastSeg.endsWith('.csv');
+
+      if (looksLikeFilePattern) {
+        if (segments.length === 1) {
+          if (fileNameLower === lastSeg) return true;
+          continue;
+        }
+        if (fileRelPath) {
+          if (fileRelPath === noDrive || fileRelPath.endsWith(`/${noDrive}`) || noDrive.endsWith(`/${fileRelPath}`) || noDrive === fileRelPath) {
+            return true;
+          }
+          let matchedSuffix = false;
+          for (let s = 0; s < segments.length - 1; s++) {
+            const suffix = segments.slice(s).join('/');
+            if (fileRelPath === suffix || fileRelPath.endsWith(`/${suffix}`)) {
+              matchedSuffix = true;
+              break;
+            }
+          }
+          if (matchedSuffix) return true;
+        } else if (fileNameLower === lastSeg) {
+          return true;
+        }
+      } else {
+        if (fileDir) {
+          for (let s = 0; s < segments.length; s++) {
+            const sub = segments.slice(s).join('/');
+            if (
+              fileDir === sub ||
+              fileDir.startsWith(`${sub}/`) ||
+              fileDir.endsWith(`/${sub}`) ||
+              fileDir.includes(`/${sub}/`)
+            ) {
+              return true;
+            }
+          }
+          const firstDirSeg = fileDir.split('/')[0];
+          if (firstDirSeg && firstDirSeg === lastSeg) return true;
+        }
+        if (segments.length === 1 && fileNameLower.includes(lastSeg)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const scanDirectoryHandleFiles = async (dirHandle: any): Promise<{ files: File[]; rootName: string }> => {
+    const rootName: string = dirHandle?.name || 'Selected Folder';
+    const collected: File[] = [];
+
+    const walk = async (handle: any, prefix: string) => {
+      for await (const entry of handle.values()) {
+        if (entry.kind === 'file') {
+          const lower = String(entry.name || '').trim().toLowerCase();
+          if (!lower.startsWith('~$') && isSupportedUploadFileName(lower)) {
+            const file: File = await entry.getFile();
+            fileRelativePathMap.set(file, `${prefix}/${entry.name}`);
+            collected.push(file);
+          }
+        } else if (entry.kind === 'directory') {
+          await walk(entry, `${prefix}/${entry.name}`);
+        }
+      }
+    };
+
+    await walk(dirHandle, rootName);
+    return { files: collected, rootName };
+  };
+
+  const applyPathFilterFromFiles = (
+    target: UploadSlot | 'all',
+    sourceFiles: File[],
+    sourceLabel: string,
+    latestPaths: SlotFilePaths
+  ) => {
+    const slotsToLoad: UploadSlot[] =
+      target === 'all'
+        ? (['lead', 'dnd', 'call'] as UploadSlot[]).filter(s => getSlotConfiguredEntries(latestPaths, s).length > 0)
+        : [target];
+
+    const matchedBySlot: Record<UploadSlot, File[]> = { lead: [], dnd: [], call: [] };
+    for (const s of slotsToLoad) {
+      const entries = getSlotConfiguredEntries(latestPaths, s);
+      if (entries.length === 0) continue;
+      const matches = sourceFiles.filter(f => matchesConfiguredEntries(f, entries));
+      if (matches.length > 0) {
+        matchedBySlot[s] = matches;
+        stageSlotFiles(s, matches);
+      }
+    }
+
+    const totalMatched = matchedBySlot.lead.length + matchedBySlot.dnd.length + matchedBySlot.call.length;
+    if (totalMatched > 0) {
+      const summaryParts = slotsToLoad
+        .filter(s => matchedBySlot[s].length > 0)
+        .map(s => `${SLOT_LABELS[s]}: ${matchedBySlot[s].length}`);
+      setErrorMsg(null);
+      setNoticeMsg({
+        type: 'success',
+        text: `Staged ${totalMatched} file${totalMatched === 1 ? '' : 's'} by path${sourceLabel ? ` from "${sourceLabel}"` : ''} (${summaryParts.join(', ')}). Click Upload in Part 2 to parse.`,
+      });
+    } else {
+      const targetDesc =
+        target === 'all'
+          ? 'any configured slot paths'
+          : `${SLOT_LABELS[target]} paths (${getSlotConfiguredEntries(latestPaths, target).join(', ')})`;
+      setNoticeMsg({
+        type: 'warning',
+        text: `0 .xlsx/.csv files matched ${targetDesc}${sourceLabel ? ` in "${sourceLabel}"` : ''}. Verify paths in ⋮ Mapping Settings or choose the parent folder.`,
+      });
+    }
+  };
+
+  const loadSlotFromConfiguredPath = async (target: UploadSlot | 'all', forceChooseFolder = false) => {
+    const latestPaths = slotFilePaths;
+    const slotsToCheck: UploadSlot[] = target === 'all' ? ['lead', 'dnd', 'call'] : [target];
+    const configuredSlots = slotsToCheck.filter(s => getSlotConfiguredEntries(latestPaths, s).length > 0);
+
+    if (configuredSlots.length === 0) {
+      setNoticeMsg({
+        type: 'warning',
+        text:
+          target === 'all'
+            ? 'No file paths configured yet. Add one or more paths for Lead Raw, DND, or Call Details in Mapping Settings.'
+            : `No file paths configured for ${SLOT_LABELS[target]}. Add paths in Mapping Settings first.`,
+      });
+      setShowMappingModal(true);
+      return;
+    }
+
+    setErrorMsg(null);
+    setIsLoadingFromPath(target);
+
+    try {
+      let urlMatchedTotal = 0;
+      const urlSummaryParts: string[] = [];
+      let needsLocalFolderScan = forceChooseFolder;
+
+      for (const s of configuredSlots) {
+        const entries = getSlotConfiguredEntries(latestPaths, s);
+        const urlEntries = entries.filter(isFetchableUrlEntry);
+        const nonUrlEntries = entries.filter(e => !isFetchableUrlEntry(e));
+        if (nonUrlEntries.length > 0) {
+          needsLocalFolderScan = true;
+        }
+
+        if (urlEntries.length > 0 && !forceChooseFolder) {
+          const fetchedFiles: File[] = [];
+          for (const url of urlEntries) {
+            try {
+              const res = await fetch(url);
+              if (!res.ok) continue;
+              const contentType = (res.headers.get('content-type') || '').toLowerCase();
+              if (contentType.includes('text/html')) continue;
+              const blob = await res.blob();
+              const cleanUrl = url.split('?')[0].split('#')[0];
+              const fileName = cleanUrl.slice(cleanUrl.lastIndexOf('/') + 1) || `${s}.xlsx`;
+              if (!isSupportedUploadFileName(fileName)) continue;
+              fetchedFiles.push(new File([blob], fileName, { type: blob.type || 'application/octet-stream' }));
+            } catch {
+              needsLocalFolderScan = true;
+            }
+          }
+          if (fetchedFiles.length > 0) {
+            stageSlotFiles(s, fetchedFiles);
+            urlMatchedTotal += fetchedFiles.length;
+            urlSummaryParts.push(`${SLOT_LABELS[s]}: ${fetchedFiles.length}`);
+          } else if (urlEntries.length === entries.length) {
+            needsLocalFolderScan = true;
+          }
+        }
+      }
+
+      if (!needsLocalFolderScan && urlMatchedTotal > 0) {
+        setNoticeMsg({
+          type: 'success',
+          text: `Loaded ${urlMatchedTotal} file${urlMatchedTotal === 1 ? '' : 's'} from configured URL path (${urlSummaryParts.join(', ')}). Click Upload in Part 2 to parse.`,
+        });
+        return;
+      }
+
+      if (!forceChooseFolder && cachedFolderFiles.length > 0) {
+        applyPathFilterFromFiles(target, cachedFolderFiles, cachedFolderRootName, latestPaths);
+        return;
+      }
+
+      // Check persisted FileSystemDirectoryHandle in IndexedDB (for zero-navigation reload across sessions)
+      if (!forceChooseFolder) {
+        const savedHandle = await loadDirectoryHandleFromIdb();
+        if (savedHandle && typeof savedHandle.queryPermission === 'function') {
+          try {
+            let perm = await savedHandle.queryPermission({ mode: 'read' });
+            if (perm !== 'granted' && typeof savedHandle.requestPermission === 'function') {
+              perm = await savedHandle.requestPermission({ mode: 'read' });
+            }
+            if (perm === 'granted') {
+              const scanned = await scanDirectoryHandleFiles(savedHandle);
+              setCachedFolderFiles(scanned.files);
+              setCachedFolderRootName(scanned.rootName);
+              applyPathFilterFromFiles(target, scanned.files, scanned.rootName, latestPaths);
+              return;
+            }
+          } catch {
+            // Saved handle no longer valid/permitted; fall through to picker
+          }
+        }
+      }
+
+      // Try native File System Access API directory picker first (persists handle for future reloads)
+      const showDirPicker = (window as any).showDirectoryPicker;
+      if (typeof showDirPicker === 'function') {
+        try {
+          const pickedHandle = await showDirPicker({ mode: 'read' });
+          await saveDirectoryHandleToIdb(pickedHandle);
+          const scanned = await scanDirectoryHandleFiles(pickedHandle);
+          setCachedFolderFiles(scanned.files);
+          setCachedFolderRootName(scanned.rootName);
+          applyPathFilterFromFiles(target, scanned.files, scanned.rootName, latestPaths);
+          return;
+        } catch (err: any) {
+          if (err?.name === 'AbortError') {
+            return;
+          }
+          // SecurityError (e.g. iframe restriction) -> fall back to webkitdirectory input
+        }
+      }
+
+      folderTargetSlotRef.current = target;
+      folderInputRef.current?.click();
+    } finally {
+      setIsLoadingFromPath(null);
+    }
+  };
+
+  const handleFolderSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) {
+      e.target.value = '';
+      return;
+    }
+
+    const allIncoming = Array.from(fileList);
+    const validFiles = allIncoming.filter(f => {
+      const lower = f.name.trim().toLowerCase();
+      return !lower.startsWith('~$') && isSupportedUploadFileName(lower);
+    });
+
+    const firstRel = ((allIncoming[0] as any)?.webkitRelativePath as string | undefined) || '';
+    const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Selected Folder';
+
+    setCachedFolderFiles(validFiles);
+    setCachedFolderRootName(rootName);
+
+    applyPathFilterFromFiles(folderTargetSlotRef.current, validFiles, rootName, slotFilePaths);
+    e.target.value = '';
+  };
+
   const processPendingUpload = async () => {
     const queued: Array<{ slot: UploadSlot; file: File }> = [
       ...pendingSlotFiles.lead.map(file => ({ slot: 'lead' as const, file })),
@@ -1148,7 +1703,7 @@ export default function App() {
 
     setIsLoading(true);
     setUploadProgress(0);
-    setLoadingProgress(`Starting upload of ${queued.length} .xlsx file${queued.length > 1 ? 's' : ''}...`);
+    setLoadingProgress(`Starting upload of ${queued.length} file${queued.length > 1 ? 's' : ''}...`);
     setErrorMsg(null);
     setNoticeMsg(null);
 
@@ -1177,26 +1732,75 @@ export default function App() {
         await yieldFrame();
 
         const lowerName = file.name.toLowerCase();
+        const isCsv = lowerName.endsWith('.csv');
         const isMcFile = slot === 'lead' || isMainCohortFileName(file.name);
-        const data = await file.arrayBuffer();
-
-        setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${queued.length}: ${file.name}...`);
-        await yieldFrame();
-
-        const workbook = readWorkbookSafely(data, isMcFile);
-        const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
-
-        setFileStageProgress(0.55, `Extracting records from ${file.name}...`);
-        await yieldFrame();
 
         if (isMcFile) {
-          const mcSheetName =
-            workbook.SheetNames.find(n => n.trim().toLowerCase() === 'main_cohort') ||
-            workbook.SheetNames.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort') ||
-            (slot === 'lead' ? workbook.SheetNames[0] : undefined);
+          if (isCsv) {
+            const csvMc = await streamExtractMainCohortFromCsv(file, (frac, msg) =>
+              setFileStageProgress(frac, msg)
+            );
+            if (!csvMc) {
+              setErrorMsg(`Unable to read Lead Raw CSV file "${file.name}".`);
+              hadFileError = true;
+              completedBytes += fileBytes;
+              continue;
+            }
+            newMap.set(lowerName, {
+              fileName: file.name,
+              uploadSlot: 'lead',
+              isCohort: false,
+              isMainCohort: true,
+              mainCohortSheetName: csvMc.mcSheetName,
+              mainCohortRows: csvMc.mcRows,
+              mainCohortFileObj: file,
+              rawFileObj: file,
+            });
+            hasMainCohortFile = true;
+            setFileStageProgress(0.96, `Loaded ${csvMc.mcRows.length.toLocaleString()} rows from ${file.name}`);
+            completedBytes += fileBytes;
+            continue;
+          }
 
-          if (!mcSheetName) {
-            setErrorMsg(`File "${file.name}" does not contain a "main_cohort" tab.`);
+          let streamedMc: { mcSheetName: string; mcRows: MainCohortRow[] } | null = null;
+          if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+            streamedMc = await streamExtractMainCohortFromXlsx(
+              file,
+              (frac, msg) => setFileStageProgress(frac, msg),
+              slot === 'lead'
+            );
+          }
+
+          if (streamedMc) {
+            newMap.set(lowerName, {
+              fileName: file.name,
+              uploadSlot: 'lead',
+              isCohort: false,
+              isMainCohort: true,
+              mainCohortSheetName: streamedMc.mcSheetName,
+              mainCohortRows: streamedMc.mcRows,
+              mainCohortFileObj: file,
+              rawFileObj: file,
+            });
+            hasMainCohortFile = true;
+            setFileStageProgress(0.96, `Loaded ${streamedMc.mcRows.length.toLocaleString()} rows from ${file.name}`);
+            completedBytes += fileBytes;
+            continue;
+          }
+
+          const data = await file.arrayBuffer();
+          setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${queued.length}: ${file.name}...`);
+          await yieldFrame();
+
+          const workbook = readWorkbookSafely(data, true);
+          const validSheets = workbook.SheetNames.filter(n => Boolean(workbook.Sheets[n]?.['!ref']));
+          const mcSheetName =
+            validSheets.find(n => n.trim().toLowerCase() === 'main_cohort') ||
+            validSheets.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort') ||
+            (slot === 'lead' ? validSheets[0] : undefined);
+
+          if (!mcSheetName || !workbook.Sheets[mcSheetName]?.['!ref']) {
+            setErrorMsg(`File "${file.name}" does not contain a readable "main_cohort" worksheet.`);
             hadFileError = true;
             completedBytes += fileBytes;
             continue;
@@ -1206,12 +1810,6 @@ export default function App() {
           await yieldFrame();
 
           const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
-          for (const [existingKey, existingStored] of Array.from(newMap.entries())) {
-            if (existingStored.isMainCohort || existingStored.uploadSlot === 'lead') {
-              newMap.delete(existingKey);
-            }
-          }
-
           newMap.set(lowerName, {
             fileName: file.name,
             uploadSlot: 'lead',
@@ -1220,15 +1818,167 @@ export default function App() {
             mainCohortSheetName: mcSheetName,
             mainCohortRows: mcRows,
             mainCohortBuffer: data,
+            mainCohortFileObj: file,
+            rawFileObj: file,
           });
           hasMainCohortFile = true;
           setFileStageProgress(0.95, `Loaded ${mcRows.length.toLocaleString()} rows from ${file.name}`);
-        } else if (slot === 'call' || isCohortWorkbook(lowerName, workbook)) {
+          completedBytes += fileBytes;
+          continue;
+        }
+
+        // Streaming path for CSV DND / Call Details files (any size, including 100MB+)
+        if (isCsv) {
+          if (slot === 'call') {
+            const csvCohortRows = await streamExtractCohortFromCsv(file, dateCache, (frac, msg) =>
+              setFileStageProgress(frac, msg)
+            );
+            if (!csvCohortRows) {
+              setErrorMsg(`Unable to read Call Details CSV file "${file.name}".`);
+              hadFileError = true;
+              completedBytes += fileBytes;
+              continue;
+            }
+            hasCohortFile = true;
+            newMap.set(lowerName, {
+              fileName: file.name,
+              uploadSlot: 'call',
+              isCohort: true,
+              cohortRows: csvCohortRows,
+              rawFileObj: file,
+            });
+            setFileStageProgress(0.96, `Loaded ${csvCohortRows.length.toLocaleString()} cohort rows from ${file.name}`);
+            completedBytes += fileBytes;
+            continue;
+          } else {
+            const csvMsisdns = await streamExtractDndFromCsv(file, (frac, msg) =>
+              setFileStageProgress(frac, msg)
+            );
+            if (!csvMsisdns) {
+              setErrorMsg(`Unable to read DND CSV file "${file.name}".`);
+              hadFileError = true;
+              completedBytes += fileBytes;
+              continue;
+            }
+            newMap.set(lowerName, {
+              fileName: file.name,
+              uploadSlot: 'dnd',
+              isCohort: false,
+              msisdns: csvMsisdns,
+              rawFileObj: file,
+            });
+            setFileStageProgress(0.96, `Loaded ${csvMsisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
+            completedBytes += fileBytes;
+            continue;
+          }
+        }
+
+        // Streaming path for large DND / Call Details .xlsx files (>= 15MB)
+        if (
+          file.size >= 15 * 1024 * 1024 &&
+          lowerName.endsWith('.xlsx') &&
+          typeof DecompressionStream !== 'undefined'
+        ) {
+          if (slot === 'call') {
+            const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) =>
+              setFileStageProgress(frac, msg)
+            );
+            if (streamedRows) {
+              hasCohortFile = true;
+              newMap.set(lowerName, {
+                fileName: file.name,
+                uploadSlot: 'call',
+                isCohort: true,
+                cohortRows: streamedRows,
+                rawFileObj: file,
+              });
+              setFileStageProgress(0.96, `Loaded ${streamedRows.length.toLocaleString()} cohort rows from ${file.name}`);
+              completedBytes += fileBytes;
+              continue;
+            }
+          } else {
+            const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) =>
+              setFileStageProgress(frac, msg)
+            );
+            if (streamedMsisdns) {
+              newMap.set(lowerName, {
+                fileName: file.name,
+                uploadSlot: 'dnd',
+                isCohort: false,
+                msisdns: streamedMsisdns,
+                rawFileObj: file,
+              });
+              setFileStageProgress(0.96, `Loaded ${streamedMsisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
+              completedBytes += fileBytes;
+              continue;
+            }
+          }
+        }
+
+        const data = await file.arrayBuffer();
+
+        setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${queued.length}: ${file.name}...`);
+        await yieldFrame();
+
+        let workbook: XLSX.WorkBook | null = null;
+        try {
+          workbook = readWorkbookSafely(data, false);
+        } catch {
+          workbook = null;
+        }
+
+        if (!workbook) {
+          if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+            if (slot === 'call') {
+              const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) =>
+                setFileStageProgress(frac, msg)
+              );
+              if (streamedRows) {
+                hasCohortFile = true;
+                newMap.set(lowerName, {
+                  fileName: file.name,
+                  uploadSlot: 'call',
+                  isCohort: true,
+                  cohortRows: streamedRows,
+                  rawFileObj: file,
+                });
+                completedBytes += fileBytes;
+                continue;
+              }
+            } else {
+              const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) =>
+                setFileStageProgress(frac, msg)
+              );
+              if (streamedMsisdns) {
+                newMap.set(lowerName, {
+                  fileName: file.name,
+                  uploadSlot: 'dnd',
+                  isCohort: false,
+                  msisdns: streamedMsisdns,
+                  rawFileObj: file,
+                });
+                completedBytes += fileBytes;
+                continue;
+              }
+            }
+          }
+          setErrorMsg(`Unable to parse workbook "${file.name}".`);
+          hadFileError = true;
+          completedBytes += fileBytes;
+          continue;
+        }
+
+        const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
+
+        setFileStageProgress(0.55, `Extracting records from ${file.name}...`);
+        await yieldFrame();
+
+        if (slot === 'call' || isCohortWorkbook(lowerName, workbook)) {
           hasCohortFile = true;
           setFileStageProgress(0.65, `Parsing Sheet1 for ${file.name}...`);
           await yieldFrame();
 
-          const sheetNames = workbook.SheetNames;
+          const sheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
           const s1Name =
             sheetNames.find(n => n.toLowerCase().trim() === 'sheet1') ||
             sheetNames.find(n => n.toLowerCase().includes('dial')) ||
@@ -1248,19 +1998,22 @@ export default function App() {
             fileName: file.name,
             uploadSlot: 'call',
             isCohort: true,
-            cohortRows: s1Rows.concat(s2Rows)
+            cohortRows: s1Rows.concat(s2Rows),
+            rawFileObj: file,
           });
           setFileStageProgress(0.96, `Loaded ${(s1Rows.length + s2Rows.length).toLocaleString()} cohort rows from ${file.name}`);
         } else {
-          const firstSheetName = workbook.SheetNames[0];
-          const worksheet = workbook.Sheets[firstSheetName];
-          const msisdns = worksheet ? extractStandardMsisdns(worksheet) : [];
+          const validSheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
+          const firstSheetName = validSheetNames[0];
+          const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
+          const msisdns = extractStandardMsisdns(worksheet);
 
           newMap.set(lowerName, {
             fileName: file.name,
             uploadSlot: 'dnd',
             isCohort: false,
-            msisdns
+            msisdns,
+            rawFileObj: file,
           });
           setFileStageProgress(0.96, `Loaded ${msisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
         }
@@ -1310,7 +2063,7 @@ export default function App() {
       if (!hadFileError && newMap.size > 0) {
         setNoticeMsg(prev => prev ?? {
           type: 'success',
-          text: `Uploaded ${queued.length} .xlsx file${queued.length > 1 ? 's' : ''}. Select date filters and click Submit.`
+          text: `Uploaded ${queued.length} file${queued.length > 1 ? 's' : ''}. Select date filters and click Submit.`
         });
         setActiveStep(2);
       }
@@ -1479,15 +2232,17 @@ export default function App() {
     };
   }, [deduplicatedRecords, filteredCohortRows]);
 
-  const mainCohortFile = useMemo(() => {
-    let found: StoredFile | null = null;
+  const mainCohortFiles = useMemo(() => {
+    const list: StoredFile[] = [];
     uploadedFilesMap.forEach((stored) => {
       if (stored.isMainCohort) {
-        found = stored;
+        list.push(stored);
       }
     });
-    return found as StoredFile | null;
+    return list;
   }, [uploadedFilesMap]);
+
+  const mainCohortFile = mainCohortFiles[0] ?? null;
 
   const cohortLookupLabels = useMemo(() => {
     const acqDialDays = submittedCohortSegments.find(s => s.id === 'seg1')?.days ?? 0;
@@ -1502,9 +2257,9 @@ export default function App() {
     };
   }, [submittedCohortSegments]);
 
-  const mainCohortReportDateLabel = useMemo(() => {
-    if (mainCohortFile?.fileName) {
-      const base = mainCohortFile.fileName
+  const getReportDateLabelForFile = (fileName?: string): string => {
+    if (fileName) {
+      const base = fileName
         .replace(/\.[^/.]+$/, '')
         .replace(/\s*\(\d+\)\s*$/, '')
         .replace(/\s*-\s*copy(?:\s*\(\d+\))?\s*$/i, '')
@@ -1547,7 +2302,12 @@ export default function App() {
       }
     }
     return latestEndYmd;
-  }, [mainCohortFile, submittedCohortSegments, todayYMD]);
+  };
+
+  const mainCohortReportDateLabel = useMemo(
+    () => getReportDateLabelForFile(mainCohortFile?.fileName),
+    [mainCohortFile, submittedCohortSegments, todayYMD]
+  );
 
   const getClmDndScope = (clmMapping: string): { acq: boolean; ret: boolean; ordered: boolean } => {
     const norm = clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -1581,10 +2341,9 @@ export default function App() {
     return { acq: true, ret: true, ordered: true };
   };
 
-  const mainCohortEnrichedRows = useMemo((): MainCohortEnrichedRow[] => {
-    if (!mainCohortFile?.mainCohortRows || mainCohortFile.mainCohortRows.length === 0) {
-      return [];
-    }
+  const mainCohortPerFile = useMemo(() => {
+    const activeFiles = mainCohortFiles.filter(f => f.mainCohortRows && f.mainCohortRows.length > 0);
+    if (activeFiles.length === 0) return [];
 
     const allDndSet = new Set<string>();
     const orderedSet = new Set<string>();
@@ -1614,64 +2373,84 @@ export default function App() {
 
     const { allDndLabel, acqLabel, retLabel, orderedLabel } = cohortLookupLabels;
     const lookupCache = new Map<string, { aa: string; ab: string; ac: string; ad: string }>();
-    const srcRows = mainCohortFile.mainCohortRows;
-    const out: MainCohortEnrichedRow[] = new Array(srcRows.length);
 
-    for (let i = 0; i < srcRows.length; i++) {
-      const row = srcRows[i];
-      if (row.isHeader) {
+    return activeFiles.map((file) => {
+      const srcRows = file.mainCohortRows!;
+      const out: MainCohortEnrichedRow[] = new Array(srcRows.length);
+
+      for (let i = 0; i < srcRows.length; i++) {
+        const row = srcRows[i];
+        if (row.isHeader) {
+          out[i] = {
+            rowIndex: row.rowIndex,
+            msisdn: row.msisdn,
+            clmMapping: row.clmMapping,
+            lastServedYear: null,
+            isFemale: false,
+            hasSecondSbu: false,
+            hasThirdSbu: false,
+            hasFourthSbu: false,
+            isHeader: true,
+            aa: allDndLabel,
+            ab: acqLabel,
+            ac: retLabel,
+            ad: orderedLabel,
+          };
+          continue;
+        }
+
+        const key = row.msisdn.trim();
+        const clmNorm = row.clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
+        const cacheKey = `${key}|${clmNorm}`;
+        let matched = lookupCache.get(cacheKey);
+        if (!matched) {
+          const scope = getClmDndScope(clmNorm);
+          matched = {
+            aa: allDndSet.has(key) ? allDndLabel : '',
+            ab: scope.acq && acqSet.has(key) ? acqLabel : '',
+            ac: scope.ret && retSet.has(key) ? retLabel : '',
+            ad: scope.ordered && orderedSet.has(key) ? orderedLabel : '',
+          };
+          lookupCache.set(cacheKey, matched);
+        }
+
         out[i] = {
           rowIndex: row.rowIndex,
           msisdn: row.msisdn,
           clmMapping: row.clmMapping,
-          lastServedYear: null,
-          isFemale: false,
-          hasSecondSbu: false,
-          hasThirdSbu: false,
-          hasFourthSbu: false,
-          isHeader: true,
-          aa: allDndLabel,
-          ab: acqLabel,
-          ac: retLabel,
-          ad: orderedLabel,
+          lastServedYear: row.lastServedYear,
+          isFemale: row.isFemale,
+          hasSecondSbu: row.hasSecondSbu,
+          hasThirdSbu: row.hasThirdSbu,
+          hasFourthSbu: row.hasFourthSbu,
+          isHeader: false,
+          aa: matched.aa,
+          ab: matched.ab,
+          ac: matched.ac,
+          ad: matched.ad,
         };
-        continue;
       }
 
-      const key = row.msisdn.trim();
-      const clmNorm = row.clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
-      const cacheKey = `${key}|${clmNorm}`;
-      let matched = lookupCache.get(cacheKey);
-      if (!matched) {
-        const scope = getClmDndScope(clmNorm);
-        matched = {
-          aa: allDndSet.has(key) ? allDndLabel : '',
-          ab: scope.acq && acqSet.has(key) ? acqLabel : '',
-          ac: scope.ret && retSet.has(key) ? retLabel : '',
-          ad: scope.ordered && orderedSet.has(key) ? orderedLabel : '',
-        };
-        lookupCache.set(cacheKey, matched);
-      }
-
-      out[i] = {
-        rowIndex: row.rowIndex,
-        msisdn: row.msisdn,
-        clmMapping: row.clmMapping,
-        lastServedYear: row.lastServedYear,
-        isFemale: row.isFemale,
-        hasSecondSbu: row.hasSecondSbu,
-        hasThirdSbu: row.hasThirdSbu,
-        hasFourthSbu: row.hasFourthSbu,
-        isHeader: false,
-        aa: matched.aa,
-        ab: matched.ab,
-        ac: matched.ac,
-        ad: matched.ad,
+      return {
+        file,
+        enrichedRows: out,
+        reportDateLabel: getReportDateLabelForFile(file.fileName),
       };
-    }
+    });
+  }, [mainCohortFiles, visibleMainRows, filteredCohortRows, cohortLookupLabels, submittedCohortSegments, todayYMD]);
 
-    return out;
-  }, [mainCohortFile, visibleMainRows, filteredCohortRows, cohortLookupLabels]);
+  const mainCohortEnrichedRows = useMemo((): MainCohortEnrichedRow[] => {
+    if (mainCohortPerFile.length === 0) return [];
+    if (mainCohortPerFile.length === 1) return mainCohortPerFile[0].enrichedRows;
+    const combined: MainCohortEnrichedRow[] = [];
+    for (let f = 0; f < mainCohortPerFile.length; f++) {
+      const rows = mainCohortPerFile[f].enrichedRows;
+      for (let i = 0; i < rows.length; i++) {
+        combined.push(rows[i]);
+      }
+    }
+    return combined;
+  }, [mainCohortPerFile]);
 
   const dndCheckRemoveCount = useMemo(() => {
     let removed = 0;
@@ -1834,7 +2613,7 @@ export default function App() {
       }
 
       // Stage 2 (45% -> 85%): Chunked Main Cohort DND Lookup Calculation
-      const mcRows = mainCohortFile?.mainCohortRows ?? [];
+      const mcRows = mainCohortFiles.flatMap(f => f.mainCohortRows ?? []);
       if (mcRows.length === 0) {
         setCalcProgress(70);
         setCalcStatus('Computing summary counts...');
@@ -1932,13 +2711,15 @@ export default function App() {
     return table;
   }, []);
 
-  const computeCrc32 = (bytes: Uint8Array): number => {
-    let crc = 0xffffffff;
+  const updateCrc32 = (crcStart: number, bytes: Uint8Array): number => {
+    let crc = crcStart >>> 0;
     for (let i = 0; i < bytes.length; i++) {
       crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
     }
-    return (crc ^ 0xffffffff) >>> 0;
+    return crc >>> 0;
   };
+
+  const computeCrc32 = (bytes: Uint8Array): number => (updateCrc32(0xffffffff, bytes) ^ 0xffffffff) >>> 0;
 
   const deflateRawNative = async (data: Uint8Array): Promise<Uint8Array> => {
     const cs = new CompressionStream('deflate-raw');
@@ -2249,6 +3030,2146 @@ export default function App() {
     await writer.close();
     return new Uint8Array(await readPromise);
   };
+
+  type ZipSource = Blob | ArrayBuffer;
+
+  const getZipSourceSize = (source: ZipSource): number =>
+    source instanceof Blob ? source.size : source.byteLength;
+
+  const readZipSourceSlice = async (source: ZipSource, start: number, end: number): Promise<Uint8Array> => {
+    const safeStart = Math.max(0, start);
+    const safeEnd = Math.min(getZipSourceSize(source), end);
+    if (safeEnd <= safeStart) return new Uint8Array(0);
+    if (source instanceof Blob) {
+      return new Uint8Array(await source.slice(safeStart, safeEnd).arrayBuffer());
+    }
+    return new Uint8Array(source, safeStart, safeEnd - safeStart);
+  };
+
+  interface ZipDirEntry {
+    versionMade: number;
+    versionNeed: number;
+    flags: number;
+    method: number;
+    modTime: number;
+    modDate: number;
+    crc32: number;
+    csz: number;
+    usz: number;
+    intAttr: number;
+    extAttr: number;
+    name: string;
+    nameBytes: Uint8Array;
+    localOffset: number;
+  }
+
+  const parseZipDirectory = async (source: ZipSource): Promise<ZipDirEntry[] | null> => {
+    const totalSize = getZipSourceSize(source);
+    if (totalSize < 30) return null;
+
+    const head = await readZipSourceSlice(source, 0, 4);
+    if (head.length < 4 || head[0] !== 0x50 || head[1] !== 0x4b || head[2] !== 0x03 || head[3] !== 0x04) {
+      return null;
+    }
+
+    const tailLen = Math.min(totalSize, 65557);
+    const tailStart = totalSize - tailLen;
+    const tail = await readZipSourceSlice(source, tailStart, totalSize);
+    const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+
+    let eocdRel = -1;
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 0x05 && tail[i + 3] === 0x06) {
+        if (i + 22 + tailView.getUint16(i + 20, true) === tail.length) {
+          eocdRel = i;
+          break;
+        }
+      }
+    }
+    if (eocdRel < 0) return null;
+
+    let totalEntries = tailView.getUint16(eocdRel + 10, true);
+    let cdSize = tailView.getUint32(eocdRel + 12, true);
+    let cdOffset = tailView.getUint32(eocdRel + 16, true);
+
+    if ((totalEntries === 0xffff || cdOffset === 0xffffffff || cdSize === 0xffffffff) && eocdRel >= 20) {
+      if (tailView.getUint32(eocdRel - 20, true) === 0x07064b50) {
+        const zip64EocdOffset = Number(tailView.getBigUint64(eocdRel - 12, true));
+        const z64 = await readZipSourceSlice(source, zip64EocdOffset, zip64EocdOffset + 56);
+        if (z64.length >= 56) {
+          const zView = new DataView(z64.buffer, z64.byteOffset, z64.byteLength);
+          if (zView.getUint32(0, true) === 0x06064b50) {
+            totalEntries = Number(zView.getBigUint64(32, true));
+            cdSize = Number(zView.getBigUint64(40, true));
+            cdOffset = Number(zView.getBigUint64(48, true));
+          }
+        }
+      }
+    }
+
+    if (cdOffset < 0 || cdSize <= 0 || cdOffset + cdSize > totalSize) return null;
+
+    const cdBytes = await readZipSourceSlice(source, cdOffset, cdOffset + cdSize);
+    const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+    const dec = new TextDecoder();
+    const out: ZipDirEntry[] = [];
+
+    let cdCursor = 0;
+    for (let i = 0; i < totalEntries && cdCursor + 46 <= cdBytes.length; i++) {
+      if (cdView.getUint32(cdCursor, true) !== 0x02014b50) break;
+      const versionMade = cdView.getUint16(cdCursor + 4, true);
+      const versionNeed = cdView.getUint16(cdCursor + 6, true);
+      const flags = cdView.getUint16(cdCursor + 8, true);
+      const method = cdView.getUint16(cdCursor + 10, true);
+      const modTime = cdView.getUint16(cdCursor + 12, true);
+      const modDate = cdView.getUint16(cdCursor + 14, true);
+      const crc32 = cdView.getUint32(cdCursor + 16, true);
+      let csz = cdView.getUint32(cdCursor + 20, true);
+      let usz = cdView.getUint32(cdCursor + 24, true);
+      const nameLen = cdView.getUint16(cdCursor + 28, true);
+      const extraLen = cdView.getUint16(cdCursor + 30, true);
+      const commentLen = cdView.getUint16(cdCursor + 32, true);
+      const intAttr = cdView.getUint16(cdCursor + 36, true);
+      const extAttr = cdView.getUint32(cdCursor + 38, true);
+      let localOffset = cdView.getUint32(cdCursor + 42, true);
+
+      if ((csz === 0xffffffff || usz === 0xffffffff || localOffset === 0xffffffff) && extraLen > 0) {
+        let exPos = cdCursor + 46 + nameLen;
+        const exEnd = Math.min(cdBytes.length, exPos + extraLen);
+        while (exPos + 4 <= exEnd) {
+          const headerId = cdView.getUint16(exPos, true);
+          const dataSize = cdView.getUint16(exPos + 2, true);
+          if (headerId === 0x0001 && exPos + 4 + dataSize <= exEnd) {
+            let zPos = exPos + 4;
+            if (usz === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+              usz = Number(cdView.getBigUint64(zPos, true));
+              zPos += 8;
+            }
+            if (csz === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+              csz = Number(cdView.getBigUint64(zPos, true));
+              zPos += 8;
+            }
+            if (localOffset === 0xffffffff && zPos + 8 <= exPos + 4 + dataSize) {
+              localOffset = Number(cdView.getBigUint64(zPos, true));
+            }
+            break;
+          }
+          exPos += 4 + dataSize;
+        }
+      }
+
+      const nameBytes = cdBytes.slice(cdCursor + 46, cdCursor + 46 + nameLen);
+      const name = dec.decode(nameBytes);
+      out.push({
+        versionMade,
+        versionNeed,
+        flags,
+        method,
+        modTime,
+        modDate,
+        crc32,
+        csz,
+        usz,
+        intAttr,
+        extAttr,
+        name,
+        nameBytes,
+        localOffset,
+      });
+      cdCursor += 46 + nameLen + extraLen + commentLen;
+    }
+
+    return out;
+  };
+
+  const getZipEntryDataRange = async (
+    source: ZipSource,
+    entry: ZipDirEntry
+  ): Promise<{ dataStart: number; dataEnd: number } | null> => {
+    const lfh = await readZipSourceSlice(source, entry.localOffset, entry.localOffset + 30);
+    if (lfh.length < 30) return null;
+    const view = new DataView(lfh.buffer, lfh.byteOffset, lfh.byteLength);
+    if (view.getUint32(0, true) !== 0x04034b50) return null;
+    const lfhNameLen = view.getUint16(26, true);
+    const lfhExtraLen = view.getUint16(28, true);
+    const dataStart = entry.localOffset + 30 + lfhNameLen + lfhExtraLen;
+    const dataEnd = dataStart + entry.csz;
+    if (dataEnd > getZipSourceSize(source)) return null;
+    return { dataStart, dataEnd };
+  };
+
+  const readZipDirEntryRawBytes = async (source: ZipSource, entry: ZipDirEntry): Promise<Uint8Array | null> => {
+    const range = await getZipEntryDataRange(source, entry);
+    if (!range) return null;
+    const compressed = await readZipSourceSlice(source, range.dataStart, range.dataEnd);
+    if (entry.method === 0) {
+      return compressed.slice();
+    }
+    if (entry.method === 8) {
+      return await inflateRawNative(compressed);
+    }
+    return null;
+  };
+
+  const streamZipEntryTextChunks = async (
+    source: ZipSource,
+    entry: ZipDirEntry,
+    onChunk: (text: string, progressFraction: number) => Promise<void | boolean> | void | boolean
+  ): Promise<boolean> => {
+    const range = await getZipEntryDataRange(source, entry);
+    if (!range) return false;
+    if (entry.method !== 0 && entry.method !== 8) return false;
+
+    const totalComp = Math.max(range.dataEnd - range.dataStart, 1);
+    const SLICE_SIZE = 524288;
+    const dec = new TextDecoder('utf-8');
+    let firstChunk = true;
+    let stopRequested = false;
+
+    const emitDecoded = async (bytes: Uint8Array | null, done: boolean, fraction: number) => {
+      if (stopRequested) return;
+      let text = bytes ? dec.decode(bytes, { stream: !done }) : dec.decode();
+      if (firstChunk && text.length > 0) {
+        firstChunk = false;
+        if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      }
+      if (text.length > 0) {
+        const res = await onChunk(text, fraction);
+        if (res === false) stopRequested = true;
+      }
+    };
+
+    if (entry.method === 0) {
+      for (let off = range.dataStart; off < range.dataEnd && !stopRequested; off += SLICE_SIZE) {
+        const end = Math.min(off + SLICE_SIZE, range.dataEnd);
+        const slice = await readZipSourceSlice(source, off, end);
+        await emitDecoded(slice, false, (end - range.dataStart) / totalComp);
+      }
+      if (!stopRequested) {
+        await emitDecoded(null, true, 1);
+      }
+      return true;
+    }
+
+    if (typeof DecompressionStream === 'undefined') return false;
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+    let fedBytes = 0;
+
+    const writerPromise = (async () => {
+      try {
+        for (let off = range.dataStart; off < range.dataEnd && !stopRequested; off += SLICE_SIZE) {
+          const end = Math.min(off + SLICE_SIZE, range.dataEnd);
+          const slice = await readZipSourceSlice(source, off, end);
+          if (stopRequested) break;
+          const copy = new Uint8Array(slice.byteLength);
+          copy.set(slice);
+          await writer.ready;
+          if (stopRequested) break;
+          await writer.write(copy);
+          fedBytes = end - range.dataStart;
+        }
+        if (stopRequested) {
+          try { await writer.abort(); } catch { /* ignore */ }
+        } else {
+          await writer.close();
+        }
+      } catch (err) {
+        if (stopRequested) return;
+        try { await writer.abort(err); } catch { /* ignore */ }
+        throw err;
+      }
+    })();
+
+    const readerPromise = (async () => {
+      try {
+        while (!stopRequested) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            await emitDecoded(value, false, Math.min(0.99, fedBytes / totalComp));
+            if (stopRequested) break;
+          }
+        }
+        if (stopRequested) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+        } else {
+          await emitDecoded(null, true, 1);
+        }
+      } catch (err) {
+        if (stopRequested) return;
+        throw err;
+      }
+    })();
+
+    await Promise.all([writerPromise, readerPromise]);
+    return true;
+  };
+
+  const decodeXmlEntities = (s: string): string => {
+    if (!s.includes('&')) return s;
+    return s.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, ent) => {
+      if (ent === 'amp') return '&';
+      if (ent === 'lt') return '<';
+      if (ent === 'gt') return '>';
+      if (ent === 'quot') return '"';
+      if (ent === 'apos') return "'";
+      if (ent[0] === '#') {
+        const code = ent[1] === 'x' || ent[1] === 'X'
+          ? parseInt(ent.slice(2), 16)
+          : parseInt(ent.slice(1), 10);
+        if (Number.isFinite(code) && code > 0) {
+          try { return String.fromCodePoint(code); } catch { return full; }
+        }
+      }
+      return full;
+    });
+  };
+
+  const streamParseSstXml = async (
+    source: ZipSource,
+    sstEntry: ZipDirEntry,
+    onProgress?: (fraction: number) => void
+  ): Promise<{ sstValues: string[]; emptySstSet: Set<string> }> => {
+    const sstValues: string[] = [];
+    const emptySstSet = new Set<string>();
+    let carry = '';
+    let idx = 0;
+
+    await streamZipEntryTextChunks(source, sstEntry, async (chunk, frac) => {
+      carry += chunk;
+      let pos = 0;
+
+      while (pos < carry.length) {
+        const siStart = carry.indexOf('<si', pos);
+        if (siStart < 0) {
+          const lastLt = carry.lastIndexOf('<');
+          pos = lastLt >= pos ? lastLt : carry.length;
+          break;
+        }
+        if (siStart + 3 >= carry.length) {
+          pos = siStart;
+          break;
+        }
+        const nextCh = carry[siStart + 3];
+        if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
+          pos = siStart + 3;
+          continue;
+        }
+        const siOpenEnd = carry.indexOf('>', siStart);
+        if (siOpenEnd < 0) {
+          pos = siStart;
+          break;
+        }
+        if (carry[siOpenEnd - 1] === '/') {
+          sstValues.push('');
+          emptySstSet.add(String(idx));
+          idx++;
+          pos = siOpenEnd + 1;
+          continue;
+        }
+        const siEnd = carry.indexOf('</si>', siOpenEnd + 1);
+        if (siEnd < 0) {
+          pos = siStart;
+          break;
+        }
+
+        const inner = carry.slice(siOpenEnd + 1, siEnd);
+        let text = '';
+        let tCursor = 0;
+        while (true) {
+          const tStart = inner.indexOf('<t', tCursor);
+          if (tStart < 0) break;
+          const tNext = inner[tStart + 2];
+          if (tNext !== '>' && tNext !== ' ' && tNext !== '/') {
+            tCursor = tStart + 2;
+            continue;
+          }
+          const tOpenEnd = inner.indexOf('>', tStart);
+          if (tOpenEnd < 0) break;
+          if (inner[tOpenEnd - 1] === '/') {
+            tCursor = tOpenEnd + 1;
+            continue;
+          }
+          const tClose = inner.indexOf('</t>', tOpenEnd + 1);
+          if (tClose < 0) break;
+          text += inner.slice(tOpenEnd + 1, tClose);
+          tCursor = tClose + 4;
+        }
+
+        const decoded = decodeXmlEntities(text);
+        sstValues.push(decoded);
+        if (!text) emptySstSet.add(String(idx));
+        idx++;
+        pos = siEnd + 5;
+      }
+
+      carry = carry.slice(pos);
+      if (onProgress) onProgress(frac);
+    });
+
+    return { sstValues, emptySstSet };
+  };
+
+  interface ParsedXmlCell {
+    colIdx: number;
+    text: string;
+    numVal: number | null;
+  }
+
+  const streamParseWorksheetRows = async (
+    source: ZipSource,
+    sheetEntry: ZipDirEntry,
+    sstValues: string[],
+    onRow: (rowIndex: number, cells: ParsedXmlCell[]) => void,
+    onProgress?: (fraction: number) => void
+  ): Promise<boolean> => {
+    let carry = '';
+    let inSheetData = false;
+    let finishedSheetData = false;
+    let seqRowIndex = -1;
+    let rowCountSinceYield = 0;
+
+    const parseRowXml = (rowOpenTag: string, rInner: string) => {
+      const rMatch = /\br=["'](\d+)["']/i.exec(rowOpenTag);
+      const rowIndex = rMatch ? Number(rMatch[1]) - 1 : seqRowIndex + 1;
+      seqRowIndex = rowIndex;
+
+      const cells: ParsedXmlCell[] = [];
+      let cCursor = 0;
+      let seqCol = 0;
+
+      while (cCursor < rInner.length) {
+        const cStart = rInner.indexOf('<c', cCursor);
+        if (cStart < 0) break;
+        const cNext = rInner[cStart + 2];
+        if (cNext !== ' ' && cNext !== '>' && cNext !== '/') {
+          cCursor = cStart + 2;
+          continue;
+        }
+        const cTagEnd = rInner.indexOf('>', cStart);
+        if (cTagEnd < 0) break;
+
+        let openTag: string;
+        let inner = '';
+        if (rInner[cTagEnd - 1] === '/') {
+          openTag = rInner.slice(cStart, cTagEnd + 1);
+          cCursor = cTagEnd + 1;
+        } else {
+          const cClose = rInner.indexOf('</c>', cTagEnd + 1);
+          if (cClose < 0) break;
+          openTag = rInner.slice(cStart, cTagEnd + 1);
+          inner = rInner.slice(cTagEnd + 1, cClose);
+          cCursor = cClose + 4;
+        }
+
+        const refMatch = /\br=["']([A-Za-z]+)\d+["']/i.exec(openTag);
+        const colIdx = refMatch ? colLettersToIndex(refMatch[1].toUpperCase()) : seqCol;
+        seqCol = colIdx + 1;
+
+        const tMatch = /\bt=["']([^"']+)["']/i.exec(openTag);
+        const tType = tMatch ? tMatch[1] : '';
+
+        let text = '';
+        let numVal: number | null = null;
+
+        if (tType === 's') {
+          const vS = inner.indexOf('<v');
+          if (vS >= 0) {
+            const vOE = inner.indexOf('>', vS);
+            const vC = vOE >= 0 ? inner.indexOf('</v>', vOE + 1) : -1;
+            if (vOE >= 0 && vC > vOE + 1) {
+              const sstIdx = Number(inner.slice(vOE + 1, vC));
+              text = sstValues[sstIdx] ?? '';
+            }
+          }
+        } else if (tType === 'inlineStr') {
+          let tCur = 0;
+          while (true) {
+            const tS = inner.indexOf('<t', tCur);
+            if (tS < 0) break;
+            const tOE = inner.indexOf('>', tS);
+            if (tOE < 0) break;
+            if (inner[tOE - 1] === '/') { tCur = tOE + 1; continue; }
+            const tC = inner.indexOf('</t>', tOE + 1);
+            if (tC < 0) break;
+            text += inner.slice(tOE + 1, tC);
+            tCur = tC + 4;
+          }
+          text = decodeXmlEntities(text);
+        } else {
+          const vS = inner.indexOf('<v');
+          if (vS >= 0) {
+            const vOE = inner.indexOf('>', vS);
+            const vC = vOE >= 0 ? inner.indexOf('</v>', vOE + 1) : -1;
+            if (vOE >= 0 && vC > vOE + 1) {
+              const rawV = inner.slice(vOE + 1, vC).trim();
+              if (tType === 'str' || tType === 'e' || tType === 'b') {
+                text = decodeXmlEntities(rawV);
+              } else {
+                const n = Number(rawV);
+                if (!Number.isNaN(n) && rawV !== '') {
+                  numVal = n;
+                  if (Number.isInteger(n) && Math.abs(n) < 1e16) {
+                    text = n.toFixed(0);
+                  } else {
+                    text = rawV;
+                  }
+                } else {
+                  text = decodeXmlEntities(rawV);
+                }
+              }
+            }
+          }
+        }
+
+        if (text !== '' || numVal !== null) {
+          cells.push({ colIdx, text: text.trim(), numVal });
+        }
+      }
+
+      onRow(rowIndex, cells);
+    };
+
+    const ok = await streamZipEntryTextChunks(source, sheetEntry, async (chunk, frac) => {
+      if (finishedSheetData) return;
+      carry += chunk;
+      let pos = 0;
+
+      if (!inSheetData) {
+        const sdStart = carry.indexOf('<sheetData');
+        if (sdStart < 0) {
+          const lastLt = carry.lastIndexOf('<');
+          carry = lastLt >= 0 ? carry.slice(lastLt) : '';
+          if (onProgress) onProgress(frac);
+          return;
+        }
+        const sdOpenEnd = carry.indexOf('>', sdStart);
+        if (sdOpenEnd < 0) {
+          carry = carry.slice(sdStart);
+          return;
+        }
+        if (carry[sdOpenEnd - 1] === '/') {
+          finishedSheetData = true;
+          carry = '';
+          return;
+        }
+        inSheetData = true;
+        pos = sdOpenEnd + 1;
+      }
+
+      while (pos < carry.length) {
+        const sdClose = carry.indexOf('</sheetData>', pos);
+        const rStart = carry.indexOf('<row', pos);
+
+        if (sdClose >= 0 && (rStart < 0 || sdClose < rStart)) {
+          finishedSheetData = true;
+          pos = sdClose + 12;
+          break;
+        }
+
+        if (rStart < 0) {
+          const lastLt = carry.lastIndexOf('<');
+          pos = lastLt >= pos ? lastLt : carry.length;
+          break;
+        }
+        if (rStart + 4 >= carry.length) {
+          pos = rStart;
+          break;
+        }
+        const nextCh = carry[rStart + 4];
+        if (nextCh !== ' ' && nextCh !== '>' && nextCh !== '/') {
+          pos = rStart + 4;
+          continue;
+        }
+        const rOpenEnd = carry.indexOf('>', rStart);
+        if (rOpenEnd < 0) {
+          pos = rStart;
+          break;
+        }
+        if (carry[rOpenEnd - 1] === '/') {
+          const rOpenTag = carry.slice(rStart, rOpenEnd + 1);
+          const rMatch = /\br=["'](\d+)["']/i.exec(rOpenTag);
+          seqRowIndex = rMatch ? Number(rMatch[1]) - 1 : seqRowIndex + 1;
+          pos = rOpenEnd + 1;
+          continue;
+        }
+        const rClose = carry.indexOf('</row>', rOpenEnd + 1);
+        if (rClose < 0) {
+          pos = rStart;
+          break;
+        }
+
+        const rOpenTag = carry.slice(rStart, rOpenEnd + 1);
+        const rInner = carry.slice(rOpenEnd + 1, rClose);
+        pos = rClose + 6;
+        parseRowXml(rOpenTag, rInner);
+
+        rowCountSinceYield++;
+        if (rowCountSinceYield >= 15000) {
+          rowCountSinceYield = 0;
+          if (onProgress) onProgress(frac);
+          await new Promise<void>(r => setTimeout(r, 0));
+        }
+      }
+
+      carry = finishedSheetData ? '' : carry.slice(pos);
+      if (onProgress) onProgress(frac);
+    });
+
+    return ok;
+  };
+
+  const resolveWorkbookSheetsFromZip = async (
+    source: ZipSource,
+    dirEntries: ZipDirEntry[]
+  ): Promise<{
+    byNameLower: Map<string, ZipDirEntry>;
+    sheets: Array<{ name: string; path: string | null; isWorksheet: boolean }>;
+    date1904: boolean;
+  } | null> => {
+    const byNameLower = new Map<string, ZipDirEntry>();
+    for (const e of dirEntries) {
+      const norm = e.name.replace(/\\/g, '/').replace(/^\/+/, '');
+      byNameLower.set(norm.toLowerCase(), e);
+    }
+
+    const wbEntry = byNameLower.get('xl/workbook.xml');
+    const relsEntry = byNameLower.get('xl/_rels/workbook.xml.rels');
+    if (!wbEntry || !relsEntry) return null;
+
+    const wbBytes = await readZipDirEntryRawBytes(source, wbEntry);
+    const relsBytes = await readZipDirEntryRawBytes(source, relsEntry);
+    if (!wbBytes || !relsBytes) return null;
+
+    const dec = new TextDecoder();
+    const workbookXml = dec.decode(wbBytes).replace(/^\uFEFF/, '');
+    const relsXml = dec.decode(relsBytes).replace(/^\uFEFF/, '');
+
+    const parser = new DOMParser();
+    const wbDoc = parser.parseFromString(workbookXml, 'application/xml');
+    const relsDoc = parser.parseFromString(relsXml, 'application/xml');
+
+    const wbPr = getXmlElementsByLocalName(wbDoc, 'workbookPr')[0];
+    const date1904 = wbPr ? (wbPr.getAttribute('date1904') === '1' || wbPr.getAttribute('date1904') === 'true') : false;
+
+    const relById = new Map<string, { target: string; type: string }>();
+    const relEls = getXmlElementsByLocalName(relsDoc, 'Relationship');
+    for (const rel of relEls) {
+      const id = rel.getAttribute('Id') || '';
+      const target = rel.getAttribute('Target') || '';
+      const type = rel.getAttribute('Type') || '';
+      if (id) relById.set(id, { target, type });
+    }
+
+    const sheetEls = getXmlElementsByLocalName(wbDoc, 'sheet');
+    const sheets: Array<{ name: string; path: string | null; isWorksheet: boolean }> = [];
+    for (const s of sheetEls) {
+      const name = s.getAttribute('name') || '';
+      const rid =
+        s.getAttribute('r:id') ||
+        s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+        s.getAttribute('id') ||
+        '';
+      const rel = relById.get(rid);
+      const path = rel ? normalizeZipRelTarget('xl', rel.target) : null;
+      const isChartOrDialog = rel ? /chartsheet|dialogsheet|macrosheet/i.test(rel.type) : false;
+      const hasEntry = Boolean(path && byNameLower.has(path.toLowerCase()));
+      sheets.push({ name, path, isWorksheet: hasEntry && !isChartOrDialog });
+    }
+
+    return { byNameLower, sheets, date1904 };
+  };
+
+  const streamExtractMainCohortFromXlsx = async (
+    file: File,
+    onProgress: (fraction: number, message: string) => void,
+    allowFirstWorksheetFallback: boolean
+  ): Promise<{ mcSheetName: string; mcRows: MainCohortRow[] } | null> => {
+    try {
+      const dir = await parseZipDirectory(file);
+      if (!dir) return null;
+
+      onProgress(0.08, `Inspecting workbook structure: ${file.name}...`);
+      const resolved = await resolveWorkbookSheetsFromZip(file, dir);
+      if (!resolved) return null;
+
+      const { byNameLower, sheets, date1904 } = resolved;
+      const wsCandidates = sheets.filter(s => s.isWorksheet && s.path);
+      const targetSheet =
+        wsCandidates.find(s => s.name.trim().toLowerCase() === 'main_cohort') ||
+        wsCandidates.find(s => s.name.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort') ||
+        (allowFirstWorksheetFallback ? wsCandidates[0] : undefined);
+
+      if (!targetSheet || !targetSheet.path) return null;
+      const sheetEntry = byNameLower.get(targetSheet.path.toLowerCase());
+      if (!sheetEntry) return null;
+
+      const sstEntry = byNameLower.get('xl/sharedstrings.xml');
+      let sstValues: string[] = [];
+      if (sstEntry) {
+        onProgress(0.14, `Streaming shared strings from ${file.name}...`);
+        const parsedSst = await streamParseSstXml(file, sstEntry, frac => {
+          onProgress(0.14 + frac * 0.16, `Reading shared strings from ${file.name}...`);
+        });
+        sstValues = parsedSst.sstValues;
+      }
+
+      onProgress(0.32, `Streaming ${targetSheet.name} tab from ${file.name}...`);
+
+      let clmColIdx = -1;
+      let yearColIdx = -1;
+      let genderColIdx = -1;
+      let genderHeaderIsFemaleFlag = false;
+      let secondSbuColIdx = -1;
+      let thirdSbuColIdx = -1;
+      let fourthSbuColIdx = -1;
+      let headerRowIdx = -1;
+      let headerFinalized = false;
+      let checkedHeader = false;
+
+      const topRows: Array<{ rowIndex: number; cells: ParsedXmlCell[] }> = [];
+      const mcRows: MainCohortRow[] = [];
+
+      const parseYear = (cell: ParsedXmlCell | undefined): number | null => {
+        if (!cell) return null;
+        if (cell.numVal !== null) {
+          if (cell.numVal >= 1900 && cell.numVal <= 2199) return Math.trunc(cell.numVal);
+          if (cell.numVal > 20000 && cell.numVal < 90000) {
+            const serial = date1904 ? cell.numVal + 1462 : cell.numVal;
+            const d = XLSX.SSF.parse_date_code(serial);
+            if (d && d.y >= 1900 && d.y <= 2199) return d.y;
+          }
+        }
+        const str = cell.text;
+        if (!str) return null;
+        if (/^(19|20|21)\d{2}$/.test(str)) return Number(str);
+        const m = /(19|20|21)\d{2}/.exec(str);
+        return m ? Number(m[0]) : null;
+      };
+
+      const hasSbuVal = (cell: ParsedXmlCell | undefined): boolean => {
+        if (!cell) return false;
+        const t = cell.text.toLowerCase();
+        return t !== '' && t !== '0' && t !== 'null' && t !== 'n/a' && t !== 'na' && t !== 'none' && t !== '-' && t !== 'false' && t !== 'no';
+      };
+
+      const finalizeHeaderDetection = () => {
+        if (headerFinalized) return;
+        headerFinalized = true;
+
+        for (let i = 0; i < topRows.length; i++) {
+          const { rowIndex, cells } = topRows[i];
+          let rowClm = -1;
+          let rowYear = -1;
+          let rowGender = -1;
+          let rowGenderFemaleFlag = false;
+          let rowSecond = -1;
+          let rowThird = -1;
+          let rowFourth = -1;
+          let hits = 0;
+
+          for (let j = 0; j < cells.length; j++) {
+            const c = cells[j];
+            if (!c.text) continue;
+            const norm = c.text.toLowerCase().replace(/[\s_-]+/g, '');
+            if (rowClm < 0 && (norm === 'clmmapping' || (norm.includes('clm') && norm.includes('mapping')))) {
+              rowClm = c.colIdx;
+              hits++;
+            } else if (rowYear < 0 && (norm === 'lastservedyear' || (norm.includes('last') && norm.includes('served') && norm.includes('year')))) {
+              rowYear = c.colIdx;
+              hits++;
+            } else if (rowGender < 0 && (norm === 'gender' || norm === 'sex' || norm === 'female')) {
+              rowGender = c.colIdx;
+              rowGenderFemaleFlag = norm === 'female';
+              hits++;
+            } else if (rowSecond < 0 && (norm === 'secondmainsbu' || norm === '2ndmainsbu' || (norm.includes('second') && norm.includes('sbu')))) {
+              rowSecond = c.colIdx;
+              hits++;
+            } else if (rowThird < 0 && (norm === 'thirdmainsbu' || norm === '3rdmainsbu' || (norm.includes('third') && norm.includes('sbu')))) {
+              rowThird = c.colIdx;
+              hits++;
+            } else if (rowFourth < 0 && (norm === 'fourthmainsbu' || norm === '4thmainsbu' || (norm.includes('fourth') && norm.includes('sbu')))) {
+              rowFourth = c.colIdx;
+              hits++;
+            }
+          }
+
+          if (hits > 0 && (rowClm >= 0 || rowYear >= 0 || headerRowIdx < 0)) {
+            clmColIdx = rowClm;
+            yearColIdx = rowYear;
+            genderColIdx = rowGender;
+            genderHeaderIsFemaleFlag = rowGenderFemaleFlag;
+            secondSbuColIdx = rowSecond;
+            thirdSbuColIdx = rowThird;
+            fourthSbuColIdx = rowFourth;
+            headerRowIdx = rowIndex;
+            if (rowClm >= 0 && rowYear >= 0) break;
+          }
+        }
+
+        for (let i = 0; i < topRows.length; i++) {
+          emitMcRow(topRows[i].rowIndex, topRows[i].cells);
+        }
+        topRows.length = 0;
+      };
+
+      const emitMcRow = (rowIndex: number, cells: ParsedXmlCell[]) => {
+        let colACell: ParsedXmlCell | undefined;
+        let clmCell: ParsedXmlCell | undefined;
+        let yearCell: ParsedXmlCell | undefined;
+        let genderCell: ParsedXmlCell | undefined;
+        let secondCell: ParsedXmlCell | undefined;
+        let thirdCell: ParsedXmlCell | undefined;
+        let fourthCell: ParsedXmlCell | undefined;
+
+        for (let i = 0; i < cells.length; i++) {
+          const c = cells[i];
+          if (c.colIdx === 0) colACell = c;
+          else if (c.colIdx === clmColIdx) clmCell = c;
+          else if (c.colIdx === yearColIdx) yearCell = c;
+          else if (c.colIdx === genderColIdx) genderCell = c;
+          else if (c.colIdx === secondSbuColIdx) secondCell = c;
+          else if (c.colIdx === thirdSbuColIdx) thirdCell = c;
+          else if (c.colIdx === fourthSbuColIdx) fourthCell = c;
+        }
+
+        const text = colACell ? colACell.text : '';
+        const isExplicitHeader = headerRowIdx >= 0 && rowIndex === headerRowIdx;
+        if (!text && !isExplicitHeader) return;
+
+        let isHeader = false;
+        if (headerRowIdx >= 0) {
+          isHeader = isExplicitHeader;
+        } else if (!checkedHeader) {
+          checkedHeader = true;
+          if (!/^\+?\d{6,}$/.test(text)) {
+            isHeader = true;
+          }
+        }
+
+        const clmMapping = clmCell ? clmCell.text : '';
+        const lastServedYear = !isHeader ? parseYear(yearCell) : null;
+
+        let isFemale = false;
+        if (!isHeader && genderCell) {
+          const gText = genderCell.text.toLowerCase();
+          isFemale = genderHeaderIsFemaleFlag
+            ? gText === 'female' || gText === 'f' || gText === '1' || gText === 'yes' || gText === 'y' || gText === 'true'
+            : gText === 'female' || gText === 'f';
+        }
+
+        mcRows.push({
+          rowIndex,
+          msisdn: text,
+          clmMapping,
+          lastServedYear,
+          isFemale,
+          hasSecondSbu: !isHeader && hasSbuVal(secondCell),
+          hasThirdSbu: !isHeader && hasSbuVal(thirdCell),
+          hasFourthSbu: !isHeader && hasSbuVal(fourthCell),
+          isHeader,
+        });
+      };
+
+      const ok = await streamParseWorksheetRows(
+        file,
+        sheetEntry,
+        sstValues,
+        (rowIndex, cells) => {
+          if (!headerFinalized) {
+            if (topRows.length < 6) {
+              topRows.push({ rowIndex, cells });
+              if (topRows.length === 6) finalizeHeaderDetection();
+            }
+          } else {
+            emitMcRow(rowIndex, cells);
+          }
+        },
+        frac => {
+          onProgress(
+            0.32 + frac * 0.62,
+            `Streaming ${targetSheet.name} (${mcRows.length.toLocaleString()} rows) from ${file.name}...`
+          );
+        }
+      );
+
+      if (!ok) return null;
+      finalizeHeaderDetection();
+      return { mcSheetName: targetSheet.name, mcRows };
+    } catch {
+      return null;
+    }
+  };
+
+  const streamExtractDndFromXlsx = async (
+    file: File,
+    onProgress: (fraction: number, message: string) => void
+  ): Promise<string[] | null> => {
+    try {
+      const dir = await parseZipDirectory(file);
+      if (!dir) return null;
+      const resolved = await resolveWorkbookSheetsFromZip(file, dir);
+      if (!resolved) return null;
+      const { byNameLower, sheets } = resolved;
+      const targetSheet = sheets.find(s => s.isWorksheet && s.path);
+      if (!targetSheet || !targetSheet.path) return null;
+      const sheetEntry = byNameLower.get(targetSheet.path.toLowerCase());
+      if (!sheetEntry) return null;
+
+      const sstEntry = byNameLower.get('xl/sharedstrings.xml');
+      let sstValues: string[] = [];
+      if (sstEntry) {
+        onProgress(0.15, `Streaming shared strings from ${file.name}...`);
+        sstValues = (await streamParseSstXml(file, sstEntry)).sstValues;
+      }
+
+      const msisdns: string[] = [];
+      let msisdnIdx = -1;
+      let isFirstRow = true;
+
+      const ok = await streamParseWorksheetRows(
+        file,
+        sheetEntry,
+        sstValues,
+        (_, cells) => {
+          if (isFirstRow) {
+            isFirstRow = false;
+            for (const c of cells) {
+              const u = c.text.toUpperCase();
+              if (u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') || u.includes('PHONE') || u.includes('MOBILE')) {
+                msisdnIdx = c.colIdx;
+                break;
+              }
+            }
+            if (msisdnIdx < 0) {
+              msisdnIdx = 0;
+              const c0 = cells.find(c => c.colIdx === 0);
+              if (c0 && /^\+?\d{7,15}$/.test(c0.text)) msisdns.push(c0.text);
+            }
+            return;
+          }
+          const target = cells.find(c => c.colIdx === msisdnIdx);
+          if (target && target.text) msisdns.push(target.text);
+        },
+        frac => onProgress(0.3 + frac * 0.65, `Streaming ${file.name} (${msisdns.length.toLocaleString()} MSISDNs)...`)
+      );
+
+      return ok ? msisdns : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const streamExtractCohortFromXlsx = async (
+    file: File,
+    dateCache: Map<string | number, { ymd: string; utc: number } | null>,
+    onProgress: (fraction: number, message: string) => void
+  ): Promise<CohortCallRow[] | null> => {
+    try {
+      const dir = await parseZipDirectory(file);
+      if (!dir) return null;
+      const resolved = await resolveWorkbookSheetsFromZip(file, dir);
+      if (!resolved) return null;
+      const { byNameLower, sheets, date1904 } = resolved;
+      const wsList = sheets.filter(s => s.isWorksheet && s.path);
+      if (wsList.length === 0) return [];
+
+      const s1Sheet =
+        wsList.find(s => s.name.toLowerCase().trim() === 'sheet1') ||
+        wsList.find(s => s.name.toLowerCase().includes('dial')) ||
+        wsList[0];
+      const s2Sheet =
+        wsList.find(s => s.name.toLowerCase().trim() === 'sheet2') ||
+        wsList.find(s => s.name.toLowerCase().includes('ans') && s !== s1Sheet) ||
+        wsList.find(s => s !== s1Sheet);
+
+      const sstEntry = byNameLower.get('xl/sharedstrings.xml');
+      let sstValues: string[] = [];
+      if (sstEntry) {
+        onProgress(0.12, `Streaming shared strings from ${file.name}...`);
+        sstValues = (await streamParseSstXml(file, sstEntry)).sstValues;
+      }
+
+      const hasMsisdnHdr = (u: string) =>
+        u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') ||
+        u.includes('PHONE') || u.includes('MOBILE') || u.includes('NUMBER') || u.includes('CONTACT');
+      const hasDateHdr = (u: string) =>
+        u === 'DATE' || u === 'DATETIME' || u === 'DAY' || u === 'DT' ||
+        u.includes('DATE') || u.includes('TIME') || u.includes('DAY') || u.includes('CREATED');
+
+      const parseSheet = async (
+        sheetMeta: { name: string; path: string | null },
+        sheetSource: 'Sheet1' | 'Sheet2',
+        pStart: number,
+        pSpan: number
+      ): Promise<CohortCallRow[]> => {
+        if (!sheetMeta.path) return [];
+        const entry = byNameLower.get(sheetMeta.path.toLowerCase());
+        if (!entry) return [];
+
+        const outRows: CohortCallRow[] = [];
+        const topBuffer: Array<{ rowIndex: number; cells: ParsedXmlCell[] }> = [];
+        let finalized = false;
+        let headerRowIndex = -1;
+        let dateIdx = -1;
+        let msisdnIdx = -1;
+        let statusIdx = -1;
+
+        const emitRow = (rowIndex: number, cells: ParsedXmlCell[]) => {
+          if (headerRowIndex >= 0 && rowIndex <= headerRowIndex) return;
+          const mCell = cells.find(c => c.colIdx === msisdnIdx);
+          if (!mCell || !mCell.text) return;
+          const dCell = cells.find(c => c.colIdx === dateIdx);
+          const sCell = cells.find(c => c.colIdx === statusIdx);
+          const rawDate = dCell ? (dCell.numVal !== null ? dCell.numVal : dCell.text) : '';
+          const parsedDate = parseExcelDateCached(rawDate, dateCache, date1904);
+          const statusStr = sCell ? sCell.text : '';
+          let segHint: 'aqn' | 'rtn' | 'any' = detectSegHint(statusStr);
+          if (segHint === 'any') {
+            for (const c of cells) {
+              if (c.colIdx === dateIdx || c.colIdx === msisdnIdx || c.colIdx === statusIdx) continue;
+              const h = detectSegHint(c.text);
+              if (h !== 'any') { segHint = h; break; }
+            }
+          }
+          outRows.push({
+            dayUTC: parsedDate ? parsedDate.utc : null,
+            dateStr: parsedDate ? parsedDate.ymd : String(rawDate ?? ''),
+            msisdn: mCell.text,
+            status: statusStr,
+            sheetSource,
+            segHint,
+          });
+        };
+
+        const finalizeCols = () => {
+          if (finalized) return;
+          finalized = true;
+          let hdrPosInBuf = -1;
+          for (let i = 0; i < topBuffer.length; i++) {
+            const uppers = topBuffer[i].cells.map(c => c.text.toUpperCase());
+            if (uppers.some(hasMsisdnHdr) && uppers.some(hasDateHdr)) { hdrPosInBuf = i; break; }
+          }
+          if (hdrPosInBuf < 0) {
+            for (let i = 0; i < topBuffer.length; i++) {
+              const uppers = topBuffer[i].cells.map(c => c.text.toUpperCase());
+              if (uppers.some(hasMsisdnHdr) || uppers.some(hasDateHdr)) { hdrPosInBuf = i; break; }
+            }
+          }
+          if (hdrPosInBuf >= 0) {
+            headerRowIndex = topBuffer[hdrPosInBuf].rowIndex;
+            for (const c of topBuffer[hdrPosInBuf].cells) {
+              const u = c.text.toUpperCase();
+              if (dateIdx < 0 && hasDateHdr(u)) dateIdx = c.colIdx;
+              else if (msisdnIdx < 0 && hasMsisdnHdr(u)) msisdnIdx = c.colIdx;
+              else if (
+                statusIdx < 0 &&
+                (u === 'STATUS' || u === 'TYPE' || u === 'RESULT' || u === 'SEGMENT' ||
+                  u.includes('STATUS') || u.includes('DISPOSITION') || u.includes('SEGMENT') || u.includes('COHORT'))
+              ) {
+                statusIdx = c.colIdx;
+              }
+            }
+          }
+
+          if (dateIdx < 0) {
+            let bestCol = 0;
+            let bestHits = 0;
+            const colHits = new Map<number, number>();
+            for (let i = hdrPosInBuf + 1; i < topBuffer.length; i++) {
+              for (const c of topBuffer[i].cells) {
+                if (c.colIdx === msisdnIdx) continue;
+                const s = c.text;
+                if (/^\+?\d{7,15}$/.test(s) && !/^(19|20|21)\d{6}$/.test(s) && !(Number(s) > 20000 && Number(s) < 90000)) continue;
+                const rawVal = c.numVal !== null ? c.numVal : c.text;
+                if (parseExcelDateCached(rawVal, dateCache, date1904)) {
+                  const next = (colHits.get(c.colIdx) ?? 0) + 1;
+                  colHits.set(c.colIdx, next);
+                  if (next > bestHits) { bestHits = next; bestCol = c.colIdx; }
+                }
+              }
+            }
+            dateIdx = bestCol;
+          }
+
+          if (msisdnIdx < 0) {
+            let bestCol = 1;
+            let bestHits = 0;
+            const colHits = new Map<number, number>();
+            for (let i = hdrPosInBuf + 1; i < topBuffer.length; i++) {
+              for (const c of topBuffer[i].cells) {
+                if (c.colIdx === dateIdx) continue;
+                if (/^\+?\d{8,15}$/.test(c.text) && !/^(19|20|21)\d{6}$/.test(c.text)) {
+                  const next = (colHits.get(c.colIdx) ?? 0) + 1;
+                  colHits.set(c.colIdx, next);
+                  if (next > bestHits) { bestHits = next; bestCol = c.colIdx; }
+                }
+              }
+            }
+            msisdnIdx = bestCol;
+          }
+
+          if (statusIdx < 0) statusIdx = 2;
+
+          for (const item of topBuffer) emitRow(item.rowIndex, item.cells);
+          topBuffer.length = 0;
+        };
+
+        const ok = await streamParseWorksheetRows(
+          file,
+          entry,
+          sstValues,
+          (rowIndex, cells) => {
+            if (!finalized) {
+              topBuffer.push({ rowIndex, cells });
+              if (topBuffer.length >= 20) finalizeCols();
+            } else {
+              emitRow(rowIndex, cells);
+            }
+          },
+          frac => onProgress(pStart + frac * pSpan, `Streaming ${sheetMeta.name} (${outRows.length.toLocaleString()} rows)...`)
+        );
+
+        if (!ok) return [];
+        finalizeCols();
+        return outRows;
+      };
+
+      const r1 = s1Sheet ? await parseSheet(s1Sheet, 'Sheet1', 0.25, s2Sheet ? 0.35 : 0.7) : [];
+      const r2 = s2Sheet ? await parseSheet(s2Sheet, 'Sheet2', 0.6, 0.35) : [];
+      return r1.concat(r2);
+    } catch {
+      return null;
+    }
+  };
+
+  const detectCsvDelimiter = (sampleText: string): string => {
+    const firstLineEnd = sampleText.search(/\r?\n|\r/);
+    const firstLine = firstLineEnd >= 0 ? sampleText.slice(0, firstLineEnd) : sampleText;
+    let commas = 0;
+    let semis = 0;
+    let tabs = 0;
+    let inQ = false;
+    for (let i = 0; i < firstLine.length; i++) {
+      const ch = firstLine[i];
+      if (ch === '"') inQ = !inQ;
+      else if (!inQ) {
+        if (ch === ',') commas++;
+        else if (ch === ';') semis++;
+        else if (ch === '\t') tabs++;
+      }
+    }
+    if (tabs > commas && tabs >= semis) return '\t';
+    if (semis > commas && semis > tabs) return ';';
+    return ',';
+  };
+
+  const streamCsvRows = async (
+    file: File,
+    onRow: (rowIndex: number, fields: string[]) => Promise<void | boolean> | void | boolean,
+    onProgress?: (fraction: number) => void
+  ): Promise<boolean> => {
+    try {
+      const totalSize = Math.max(file.size, 1);
+      const SLICE_SIZE = 524288;
+      const dec = new TextDecoder('utf-8');
+
+      let delimiter: string | null = null;
+      let isFirstChunk = true;
+      let inQuotes = false;
+      let pendingQuote = false;
+      let pendingCr = false;
+      let currentField = '';
+      let currentRow: string[] = [];
+      let rowIndex = 0;
+      let rowsSinceYield = 0;
+      let stopRequested = false;
+
+      const emitCompletedRow = async () => {
+        currentRow.push(currentField);
+        currentField = '';
+        const isBlank =
+          currentRow.length === 0 ||
+          (currentRow.length === 1 && currentRow[0].trim() === '');
+        if (!isBlank) {
+          const res = await onRow(rowIndex, currentRow);
+          if (res === false) stopRequested = true;
+          rowIndex++;
+          rowsSinceYield++;
+        }
+        currentRow = [];
+      };
+
+      for (let off = 0; off < file.size && !stopRequested; off += SLICE_SIZE) {
+        const end = Math.min(off + SLICE_SIZE, file.size);
+        const bytes = new Uint8Array(await file.slice(off, end).arrayBuffer());
+        let text = dec.decode(bytes, { stream: end < file.size });
+        if (isFirstChunk) {
+          isFirstChunk = false;
+          if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+          delimiter = detectCsvDelimiter(text);
+        }
+        if (!delimiter) delimiter = ',';
+
+        let i = 0;
+        if (pendingCr) {
+          pendingCr = false;
+          if (text[0] === '\n') i = 1;
+        }
+        if (pendingQuote && i < text.length) {
+          pendingQuote = false;
+          if (text[i] === '"') {
+            currentField += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        }
+
+        let tokenStart = i;
+        while (i < text.length && !stopRequested) {
+          const ch = text[i];
+          if (inQuotes) {
+            if (ch === '"') {
+              currentField += text.slice(tokenStart, i);
+              if (i + 1 < text.length) {
+                if (text[i + 1] === '"') {
+                  currentField += '"';
+                  i += 2;
+                  tokenStart = i;
+                } else {
+                  inQuotes = false;
+                  i++;
+                  tokenStart = i;
+                }
+              } else {
+                pendingQuote = true;
+                i++;
+                tokenStart = i;
+              }
+            } else {
+              i++;
+            }
+          } else {
+            if (ch === '"' && currentField === '' && i === tokenStart) {
+              inQuotes = true;
+              i++;
+              tokenStart = i;
+            } else if (ch === delimiter) {
+              currentField += text.slice(tokenStart, i);
+              currentRow.push(currentField);
+              currentField = '';
+              i++;
+              tokenStart = i;
+            } else if (ch === '\r' || ch === '\n') {
+              currentField += text.slice(tokenStart, i);
+              await emitCompletedRow();
+              if (stopRequested) break;
+              if (ch === '\r') {
+                if (i + 1 < text.length) {
+                  if (text[i + 1] === '\n') i += 2;
+                  else i += 1;
+                } else {
+                  pendingCr = true;
+                  i += 1;
+                }
+              } else {
+                i += 1;
+              }
+              tokenStart = i;
+            } else {
+              i++;
+            }
+          }
+        }
+
+        if (!stopRequested && tokenStart < text.length) {
+          currentField += text.slice(tokenStart);
+        }
+
+        if (!stopRequested && rowsSinceYield >= 15000) {
+          rowsSinceYield = 0;
+          if (onProgress) onProgress(end / totalSize);
+          await new Promise<void>(r => setTimeout(r, 0));
+        } else if (onProgress) {
+          onProgress(end / totalSize);
+        }
+      }
+
+      if (!stopRequested) {
+        const tail = dec.decode();
+        if (tail) currentField += tail;
+        if (currentField !== '' || currentRow.length > 0) {
+          await emitCompletedRow();
+        }
+      }
+      if (onProgress) onProgress(1);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const streamExtractMainCohortFromCsv = async (
+    file: File,
+    onProgress: (fraction: number, message: string) => void
+  ): Promise<{ mcSheetName: string; mcRows: MainCohortRow[] } | null> => {
+    let clmColIdx = -1;
+    let yearColIdx = -1;
+    let genderColIdx = -1;
+    let genderHeaderIsFemaleFlag = false;
+    let secondSbuColIdx = -1;
+    let thirdSbuColIdx = -1;
+    let fourthSbuColIdx = -1;
+    let headerRowIdx = -1;
+    let headerFinalized = false;
+    let checkedHeader = false;
+
+    const topRows: Array<{ rowIndex: number; fields: string[] }> = [];
+    const mcRows: MainCohortRow[] = [];
+
+    const parseYearText = (raw: string): number | null => {
+      const str = raw.trim();
+      if (!str) return null;
+      if (/^(19|20|21)\d{2}$/.test(str)) return Number(str);
+      if (/^\d{5}(\.\d+)?$/.test(str)) {
+        const n = Number(str);
+        if (n > 20000 && n < 90000) {
+          const d = XLSX.SSF.parse_date_code(n);
+          if (d && d.y >= 1900 && d.y <= 2199) return d.y;
+        }
+      }
+      const m = /(19|20|21)\d{2}/.exec(str);
+      return m ? Number(m[0]) : null;
+    };
+
+    const hasSbuStr = (raw: string): boolean => {
+      const t = raw.trim().toLowerCase();
+      return t !== '' && t !== '0' && t !== 'null' && t !== 'n/a' && t !== 'na' && t !== 'none' && t !== '-' && t !== 'false' && t !== 'no';
+    };
+
+    const emitCsvMcRow = (rowIndex: number, fields: string[]) => {
+      const text = (fields[0] ?? '').trim();
+      const isExplicitHeader = headerRowIdx >= 0 && rowIndex === headerRowIdx;
+      if (!text && !isExplicitHeader) return;
+
+      let isHeader = false;
+      if (headerRowIdx >= 0) {
+        isHeader = isExplicitHeader;
+      } else if (!checkedHeader) {
+        checkedHeader = true;
+        if (!/^\+?\d{6,}$/.test(text)) {
+          isHeader = true;
+        }
+      }
+
+      const clmMapping = clmColIdx >= 0 ? (fields[clmColIdx] ?? '').trim() : '';
+      const lastServedYear = !isHeader && yearColIdx >= 0 ? parseYearText(fields[yearColIdx] ?? '') : null;
+
+      let isFemale = false;
+      if (!isHeader && genderColIdx >= 0) {
+        const gText = (fields[genderColIdx] ?? '').trim().toLowerCase();
+        isFemale = genderHeaderIsFemaleFlag
+          ? gText === 'female' || gText === 'f' || gText === '1' || gText === 'yes' || gText === 'y' || gText === 'true'
+          : gText === 'female' || gText === 'f';
+      }
+
+      mcRows.push({
+        rowIndex,
+        msisdn: text,
+        clmMapping,
+        lastServedYear,
+        isFemale,
+        hasSecondSbu: !isHeader && secondSbuColIdx >= 0 && hasSbuStr(fields[secondSbuColIdx] ?? ''),
+        hasThirdSbu: !isHeader && thirdSbuColIdx >= 0 && hasSbuStr(fields[thirdSbuColIdx] ?? ''),
+        hasFourthSbu: !isHeader && fourthSbuColIdx >= 0 && hasSbuStr(fields[fourthSbuColIdx] ?? ''),
+        isHeader,
+      });
+    };
+
+    const finalizeHeaderDetection = () => {
+      if (headerFinalized) return;
+      headerFinalized = true;
+
+      for (let i = 0; i < topRows.length; i++) {
+        const { rowIndex, fields } = topRows[i];
+        let rowClm = -1;
+        let rowYear = -1;
+        let rowGender = -1;
+        let rowGenderFemaleFlag = false;
+        let rowSecond = -1;
+        let rowThird = -1;
+        let rowFourth = -1;
+        let hits = 0;
+
+        for (let colIdx = 0; colIdx < fields.length; colIdx++) {
+          const val = (fields[colIdx] ?? '').trim();
+          if (!val) continue;
+          const norm = val.toLowerCase().replace(/[\s_-]+/g, '');
+          if (rowClm < 0 && (norm === 'clmmapping' || (norm.includes('clm') && norm.includes('mapping')))) {
+            rowClm = colIdx;
+            hits++;
+          } else if (rowYear < 0 && (norm === 'lastservedyear' || (norm.includes('last') && norm.includes('served') && norm.includes('year')))) {
+            rowYear = colIdx;
+            hits++;
+          } else if (rowGender < 0 && (norm === 'gender' || norm === 'sex' || norm === 'female')) {
+            rowGender = colIdx;
+            rowGenderFemaleFlag = norm === 'female';
+            hits++;
+          } else if (rowSecond < 0 && (norm === 'secondmainsbu' || norm === '2ndmainsbu' || (norm.includes('second') && norm.includes('sbu')))) {
+            rowSecond = colIdx;
+            hits++;
+          } else if (rowThird < 0 && (norm === 'thirdmainsbu' || norm === '3rdmainsbu' || (norm.includes('third') && norm.includes('sbu')))) {
+            rowThird = colIdx;
+            hits++;
+          } else if (rowFourth < 0 && (norm === 'fourthmainsbu' || norm === '4thmainsbu' || (norm.includes('fourth') && norm.includes('sbu')))) {
+            rowFourth = colIdx;
+            hits++;
+          }
+        }
+
+        if (hits > 0 && (rowClm >= 0 || rowYear >= 0 || headerRowIdx < 0)) {
+          clmColIdx = rowClm;
+          yearColIdx = rowYear;
+          genderColIdx = rowGender;
+          genderHeaderIsFemaleFlag = rowGenderFemaleFlag;
+          secondSbuColIdx = rowSecond;
+          thirdSbuColIdx = rowThird;
+          fourthSbuColIdx = rowFourth;
+          headerRowIdx = rowIndex;
+          if (rowClm >= 0 && rowYear >= 0) break;
+        }
+      }
+
+      for (let i = 0; i < topRows.length; i++) {
+        emitCsvMcRow(topRows[i].rowIndex, topRows[i].fields);
+      }
+      topRows.length = 0;
+    };
+
+    const ok = await streamCsvRows(
+      file,
+      (rowIndex, fields) => {
+        if (!headerFinalized) {
+          if (topRows.length < 6) {
+            topRows.push({ rowIndex, fields });
+            if (topRows.length === 6) finalizeHeaderDetection();
+          }
+        } else {
+          emitCsvMcRow(rowIndex, fields);
+        }
+      },
+      frac => {
+        onProgress(
+          0.08 + frac * 0.86,
+          `Streaming CSV (${mcRows.length.toLocaleString()} rows) from ${file.name}...`
+        );
+      }
+    );
+
+    if (!ok) return null;
+    finalizeHeaderDetection();
+    return { mcSheetName: 'main_cohort', mcRows };
+  };
+
+  const streamExtractDndFromCsv = async (
+    file: File,
+    onProgress: (fraction: number, message: string) => void
+  ): Promise<string[] | null> => {
+    const msisdns: string[] = [];
+    let msisdnIdx = -1;
+    let isFirstRow = true;
+
+    const ok = await streamCsvRows(
+      file,
+      (_, fields) => {
+        if (isFirstRow) {
+          isFirstRow = false;
+          for (let c = 0; c < fields.length; c++) {
+            const u = (fields[c] ?? '').trim().toUpperCase();
+            if (u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') || u.includes('PHONE') || u.includes('MOBILE')) {
+              msisdnIdx = c;
+              break;
+            }
+          }
+          if (msisdnIdx < 0) {
+            msisdnIdx = 0;
+            const c0 = (fields[0] ?? '').trim();
+            if (/^\+?\d{7,15}$/.test(c0)) msisdns.push(c0);
+          }
+          return;
+        }
+        const val = (fields[msisdnIdx] ?? '').trim();
+        if (val) msisdns.push(val);
+      },
+      frac => onProgress(0.08 + frac * 0.86, `Streaming ${file.name} (${msisdns.length.toLocaleString()} MSISDNs)...`)
+    );
+
+    return ok ? msisdns : null;
+  };
+
+  const streamExtractCohortFromCsv = async (
+    file: File,
+    dateCache: Map<string | number, { ymd: string; utc: number } | null>,
+    onProgress: (fraction: number, message: string) => void
+  ): Promise<CohortCallRow[] | null> => {
+    const lowerName = file.name.toLowerCase();
+    const sheetSource: 'Sheet1' | 'Sheet2' =
+      lowerName.includes('ans') || lowerName.includes('answer') || lowerName.includes('sheet2') || lowerName.includes('sheet 2')
+        ? 'Sheet2'
+        : 'Sheet1';
+
+    const hasMsisdnHdr = (u: string) =>
+      u === 'MSISDN' || u === 'MSSISDN' || u.includes('MSISDN') ||
+      u.includes('PHONE') || u.includes('MOBILE') || u.includes('NUMBER') || u.includes('CONTACT');
+    const hasDateHdr = (u: string) =>
+      u === 'DATE' || u === 'DATETIME' || u === 'DAY' || u === 'DT' ||
+      u.includes('DATE') || u.includes('TIME') || u.includes('DAY') || u.includes('CREATED');
+
+    const outRows: CohortCallRow[] = [];
+    const topBuffer: Array<{ rowIndex: number; fields: string[] }> = [];
+    let finalized = false;
+    let headerRowIndex = -1;
+    let dateIdx = -1;
+    let msisdnIdx = -1;
+    let statusIdx = -1;
+
+    const emitRow = (rowIndex: number, fields: string[]) => {
+      if (headerRowIndex >= 0 && rowIndex <= headerRowIndex) return;
+      const msisdn = (fields[msisdnIdx] ?? '').trim();
+      if (!msisdn) return;
+      const rawDateStr = (fields[dateIdx] ?? '').trim();
+      const rawDate: string | number = /^\d+(\.\d+)?$/.test(rawDateStr) && Number(rawDateStr) > 20000 && Number(rawDateStr) < 90000
+        ? Number(rawDateStr)
+        : rawDateStr;
+      const parsedDate = parseExcelDateCached(rawDate, dateCache, false);
+      const statusStr = (fields[statusIdx] ?? '').trim();
+      let segHint: 'aqn' | 'rtn' | 'any' = detectSegHint(statusStr);
+      if (segHint === 'any') {
+        for (let c = 0; c < fields.length; c++) {
+          if (c === dateIdx || c === msisdnIdx || c === statusIdx) continue;
+          const h = detectSegHint((fields[c] ?? '').trim());
+          if (h !== 'any') { segHint = h; break; }
+        }
+      }
+      outRows.push({
+        dayUTC: parsedDate ? parsedDate.utc : null,
+        dateStr: parsedDate ? parsedDate.ymd : String(rawDate ?? ''),
+        msisdn,
+        status: statusStr,
+        sheetSource,
+        segHint,
+      });
+    };
+
+    const finalizeCols = () => {
+      if (finalized) return;
+      finalized = true;
+      let hdrPosInBuf = -1;
+      for (let i = 0; i < topBuffer.length; i++) {
+        const uppers = topBuffer[i].fields.map(f => f.trim().toUpperCase());
+        if (uppers.some(hasMsisdnHdr) && uppers.some(hasDateHdr)) { hdrPosInBuf = i; break; }
+      }
+      if (hdrPosInBuf < 0) {
+        for (let i = 0; i < topBuffer.length; i++) {
+          const uppers = topBuffer[i].fields.map(f => f.trim().toUpperCase());
+          if (uppers.some(hasMsisdnHdr) || uppers.some(hasDateHdr)) { hdrPosInBuf = i; break; }
+        }
+      }
+      if (hdrPosInBuf >= 0) {
+        headerRowIndex = topBuffer[hdrPosInBuf].rowIndex;
+        const hdrFields = topBuffer[hdrPosInBuf].fields;
+        for (let c = 0; c < hdrFields.length; c++) {
+          const u = hdrFields[c].trim().toUpperCase();
+          if (dateIdx < 0 && hasDateHdr(u)) dateIdx = c;
+          else if (msisdnIdx < 0 && hasMsisdnHdr(u)) msisdnIdx = c;
+          else if (
+            statusIdx < 0 &&
+            (u === 'STATUS' || u === 'TYPE' || u === 'RESULT' || u === 'SEGMENT' ||
+              u.includes('STATUS') || u.includes('DISPOSITION') || u.includes('SEGMENT') || u.includes('COHORT'))
+          ) {
+            statusIdx = c;
+          }
+        }
+      }
+
+      const maxCols = topBuffer.reduce((m, r) => Math.max(m, r.fields.length), 0);
+
+      if (dateIdx < 0) {
+        let bestCol = 0;
+        let bestHits = 0;
+        for (let c = 0; c < maxCols; c++) {
+          if (c === msisdnIdx) continue;
+          let hits = 0;
+          for (let i = hdrPosInBuf + 1; i < topBuffer.length; i++) {
+            const s = (topBuffer[i].fields[c] ?? '').trim();
+            if (!s) continue;
+            if (/^\+?\d{7,15}$/.test(s) && !/^(19|20|21)\d{6}$/.test(s) && !(Number(s) > 20000 && Number(s) < 90000)) continue;
+            if (parseExcelDateCached(s, dateCache, false)) hits++;
+          }
+          if (hits > bestHits) { bestHits = hits; bestCol = c; }
+        }
+        dateIdx = bestCol;
+      }
+
+      if (msisdnIdx < 0) {
+        let bestCol = 1;
+        let bestHits = 0;
+        for (let c = 0; c < maxCols; c++) {
+          if (c === dateIdx) continue;
+          let hits = 0;
+          for (let i = hdrPosInBuf + 1; i < topBuffer.length; i++) {
+            const s = (topBuffer[i].fields[c] ?? '').trim();
+            if (/^\+?\d{8,15}$/.test(s) && !/^(19|20|21)\d{6}$/.test(s)) hits++;
+          }
+          if (hits > bestHits) { bestHits = hits; bestCol = c; }
+        }
+        msisdnIdx = bestCol;
+      }
+
+      if (statusIdx < 0) statusIdx = 2;
+
+      for (const item of topBuffer) emitRow(item.rowIndex, item.fields);
+      topBuffer.length = 0;
+    };
+
+    const ok = await streamCsvRows(
+      file,
+      (rowIndex, fields) => {
+        if (!finalized) {
+          topBuffer.push({ rowIndex, fields });
+          if (topBuffer.length >= 20) finalizeCols();
+        } else {
+          emitRow(rowIndex, fields);
+        }
+      },
+      frac => onProgress(0.08 + frac * 0.86, `Streaming ${file.name} (${outRows.length.toLocaleString()} rows)...`)
+    );
+
+    if (!ok) return null;
+    finalizeCols();
+    return outRows;
+  };
+
+  const formatFileSize = (bytes?: number): string => {
+    if (!bytes || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+
+  const streamParseSstSelective = async (
+    source: ZipSource,
+    sstEntry: ZipDirEntry,
+    neededIndices: Set<number>,
+    maxNeededIdx: number
+  ): Promise<Map<number, string>> => {
+    const resolved = new Map<number, string>();
+    if (neededIndices.size === 0 || maxNeededIdx < 0) return resolved;
+
+    let carry = '';
+    let idx = 0;
+
+    await streamZipEntryTextChunks(source, sstEntry, chunk => {
+      carry += chunk;
+      let pos = 0;
+
+      while (pos < carry.length) {
+        if (idx > maxNeededIdx || resolved.size >= neededIndices.size) {
+          return false;
+        }
+        const siStart = carry.indexOf('<si', pos);
+        if (siStart < 0) {
+          const lastLt = carry.lastIndexOf('<');
+          pos = lastLt >= pos ? lastLt : carry.length;
+          break;
+        }
+        if (siStart + 3 >= carry.length) {
+          pos = siStart;
+          break;
+        }
+        const nextCh = carry[siStart + 3];
+        if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '/') {
+          pos = siStart + 3;
+          continue;
+        }
+        const siOpenEnd = carry.indexOf('>', siStart);
+        if (siOpenEnd < 0) {
+          pos = siStart;
+          break;
+        }
+        if (carry[siOpenEnd - 1] === '/') {
+          if (neededIndices.has(idx)) resolved.set(idx, '');
+          idx++;
+          pos = siOpenEnd + 1;
+          continue;
+        }
+        const siEnd = carry.indexOf('</si>', siOpenEnd + 1);
+        if (siEnd < 0) {
+          pos = siStart;
+          break;
+        }
+
+        if (neededIndices.has(idx)) {
+          const inner = carry.slice(siOpenEnd + 1, siEnd);
+          let text = '';
+          let tCursor = 0;
+          while (true) {
+            const tStart = inner.indexOf('<t', tCursor);
+            if (tStart < 0) break;
+            const tNext = inner[tStart + 2];
+            if (tNext !== '>' && tNext !== ' ' && tNext !== '/') {
+              tCursor = tStart + 2;
+              continue;
+            }
+            const tOpenEnd = inner.indexOf('>', tStart);
+            if (tOpenEnd < 0) break;
+            if (inner[tOpenEnd - 1] === '/') {
+              tCursor = tOpenEnd + 1;
+              continue;
+            }
+            const tClose = inner.indexOf('</t>', tOpenEnd + 1);
+            if (tClose < 0) break;
+            text += inner.slice(tOpenEnd + 1, tClose);
+            tCursor = tClose + 4;
+          }
+          resolved.set(idx, decodeXmlEntities(text));
+        }
+
+        idx++;
+        pos = siEnd + 5;
+      }
+
+      carry = carry.slice(pos);
+      if (idx > maxNeededIdx || resolved.size >= neededIndices.size) {
+        return false;
+      }
+      return true;
+    });
+
+    return resolved;
+  };
+
+  const extractFilePreviewSample = async (
+    opts: { file?: File; stored?: StoredFile },
+    requestedSheetName?: string,
+    maxRows = 100
+  ): Promise<{
+    sheetNames: string[];
+    activeSheetName: string;
+    rows: string[][];
+    maxCols: number;
+    truncated: boolean;
+  }> => {
+    const file = opts.file ?? opts.stored?.rawFileObj ?? opts.stored?.mainCohortFileObj;
+    const stored = opts.stored;
+    const fileName = file?.name || stored?.fileName || '';
+    const lowerName = fileName.toLowerCase();
+
+    // 1. Streaming preview for CSV files (reads only first ~101 rows, safe for 100MB+ files)
+    if (file && lowerName.endsWith('.csv')) {
+      const collected: string[][] = [];
+      let truncated = false;
+      let maxCols = 1;
+      await streamCsvRows(file, (_, fields) => {
+        if (collected.length >= maxRows) {
+          truncated = true;
+          return false;
+        }
+        const cleaned = fields.map(f => (f ?? '').trim());
+        if (cleaned.length > maxCols) maxCols = cleaned.length;
+        collected.push(cleaned);
+        return true;
+      });
+      return {
+        sheetNames: ['CSV'],
+        activeSheetName: 'CSV',
+        rows: collected,
+        maxCols: Math.min(Math.max(maxCols, 1), 80),
+        truncated,
+      };
+    }
+
+    // 2. Streaming preview for .xlsx files (reads only first ~101 rows of chosen worksheet)
+    const zipSource: ZipSource | undefined = file ?? stored?.mainCohortBuffer;
+    if (zipSource && lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+      const dir = await parseZipDirectory(zipSource);
+      if (dir) {
+        const resolved = await resolveWorkbookSheetsFromZip(zipSource, dir);
+        if (resolved) {
+          const wsCandidates = resolved.sheets.filter(s => s.isWorksheet && s.path);
+          if (wsCandidates.length > 0) {
+            const sheetNames = wsCandidates.map(s => s.name);
+            const targetSheet =
+              (requestedSheetName ? wsCandidates.find(s => s.name === requestedSheetName) : undefined) ||
+              (stored?.mainCohortSheetName ? wsCandidates.find(s => s.name === stored.mainCohortSheetName) : undefined) ||
+              wsCandidates[0];
+
+            const sheetEntry = targetSheet.path ? resolved.byNameLower.get(targetSheet.path.toLowerCase()) : undefined;
+            if (sheetEntry) {
+              interface PreviewRawCell {
+                colIdx: number;
+                sstIdx: number | null;
+                text: string;
+              }
+              const rawPreviewRows: PreviewRawCell[][] = [];
+              const neededSstIndices = new Set<number>();
+              let maxNeededSstIdx = -1;
+              let truncated = false;
+              let maxColIdx = 0;
+
+              let carry = '';
+              let inSheetData = false;
+              let finishedSheetData = false;
+
+              const collectPreviewRow = (rInner: string) => {
+                const rowCells: PreviewRawCell[] = [];
+                let cCursor = 0;
+                let seqCol = 0;
+
+                while (cCursor < rInner.length) {
+                  const cStart = rInner.indexOf('<c', cCursor);
+                  if (cStart < 0) break;
+                  const cNext = rInner[cStart + 2];
+                  if (cNext !== ' ' && cNext !== '>' && cNext !== '/') {
+                    cCursor = cStart + 2;
+                    continue;
+                  }
+                  const cTagEnd = rInner.indexOf('>', cStart);
+                  if (cTagEnd < 0) break;
+
+                  let openTag: string;
+                  let inner = '';
+                  if (rInner[cTagEnd - 1] === '/') {
+                    openTag = rInner.slice(cStart, cTagEnd + 1);
+                    cCursor = cTagEnd + 1;
+                  } else {
+                    const cClose = rInner.indexOf('</c>', cTagEnd + 1);
+                    if (cClose < 0) break;
+                    openTag = rInner.slice(cStart, cTagEnd + 1);
+                    inner = rInner.slice(cTagEnd + 1, cClose);
+                    cCursor = cClose + 4;
+                  }
+
+                  const refMatch = /\br=["']([A-Za-z]+)\d+["']/i.exec(openTag);
+                  const colIdx = refMatch ? colLettersToIndex(refMatch[1].toUpperCase()) : seqCol;
+                  seqCol = colIdx + 1;
+
+                  const tMatch = /\bt=["']([^"']+)["']/i.exec(openTag);
+                  const tType = tMatch ? tMatch[1] : '';
+
+                  if (tType === 's') {
+                    const vS = inner.indexOf('<v');
+                    if (vS >= 0) {
+                      const vOE = inner.indexOf('>', vS);
+                      const vC = vOE >= 0 ? inner.indexOf('</v>', vOE + 1) : -1;
+                      if (vOE >= 0 && vC > vOE + 1) {
+                        const sstIdx = Number(inner.slice(vOE + 1, vC));
+                        if (Number.isInteger(sstIdx) && sstIdx >= 0) {
+                          neededSstIndices.add(sstIdx);
+                          if (sstIdx > maxNeededSstIdx) maxNeededSstIdx = sstIdx;
+                          rowCells.push({ colIdx, sstIdx, text: '' });
+                          if (colIdx > maxColIdx) maxColIdx = colIdx;
+                        }
+                      }
+                    }
+                  } else if (tType === 'inlineStr') {
+                    let text = '';
+                    let tCur = 0;
+                    while (true) {
+                      const tS = inner.indexOf('<t', tCur);
+                      if (tS < 0) break;
+                      const tOE = inner.indexOf('>', tS);
+                      if (tOE < 0) break;
+                      if (inner[tOE - 1] === '/') { tCur = tOE + 1; continue; }
+                      const tC = inner.indexOf('</t>', tOE + 1);
+                      if (tC < 0) break;
+                      text += inner.slice(tOE + 1, tC);
+                      tCur = tC + 4;
+                    }
+                    const cleaned = decodeXmlEntities(text).trim();
+                    if (cleaned !== '') {
+                      rowCells.push({ colIdx, sstIdx: null, text: cleaned });
+                      if (colIdx > maxColIdx) maxColIdx = colIdx;
+                    }
+                  } else {
+                    const vS = inner.indexOf('<v');
+                    if (vS >= 0) {
+                      const vOE = inner.indexOf('>', vS);
+                      const vC = vOE >= 0 ? inner.indexOf('</v>', vOE + 1) : -1;
+                      if (vOE >= 0 && vC > vOE + 1) {
+                        const rawV = inner.slice(vOE + 1, vC).trim();
+                        if (rawV !== '') {
+                          let valText = rawV;
+                          if (tType === 'str' || tType === 'e' || tType === 'b') {
+                            valText = decodeXmlEntities(rawV);
+                          } else {
+                            const n = Number(rawV);
+                            if (!Number.isNaN(n) && Number.isInteger(n) && Math.abs(n) < 1e16) {
+                              valText = n.toFixed(0);
+                            }
+                          }
+                          rowCells.push({ colIdx, sstIdx: null, text: valText });
+                          if (colIdx > maxColIdx) maxColIdx = colIdx;
+                        }
+                      }
+                    }
+                  }
+                }
+
+                if (rowCells.length > 0) {
+                  if (rawPreviewRows.length >= maxRows) {
+                    truncated = true;
+                    return false;
+                  }
+                  rawPreviewRows.push(rowCells);
+                }
+                return true;
+              };
+
+              await streamZipEntryTextChunks(zipSource, sheetEntry, chunk => {
+                if (finishedSheetData) return false;
+                carry += chunk;
+                let pos = 0;
+
+                if (!inSheetData) {
+                  const sdStart = carry.indexOf('<sheetData');
+                  if (sdStart < 0) {
+                    const lastLt = carry.lastIndexOf('<');
+                    carry = lastLt >= 0 ? carry.slice(lastLt) : '';
+                    return true;
+                  }
+                  const sdOpenEnd = carry.indexOf('>', sdStart);
+                  if (sdOpenEnd < 0) {
+                    carry = carry.slice(sdStart);
+                    return true;
+                  }
+                  if (carry[sdOpenEnd - 1] === '/') {
+                    finishedSheetData = true;
+                    carry = '';
+                    return false;
+                  }
+                  inSheetData = true;
+                  pos = sdOpenEnd + 1;
+                }
+
+                while (pos < carry.length) {
+                  const sdClose = carry.indexOf('</sheetData>', pos);
+                  const rStart = carry.indexOf('<row', pos);
+                  if (sdClose >= 0 && (rStart < 0 || sdClose < rStart)) {
+                    finishedSheetData = true;
+                    return false;
+                  }
+                  if (rStart < 0) {
+                    const lastLt = carry.lastIndexOf('<');
+                    pos = lastLt >= pos ? lastLt : carry.length;
+                    break;
+                  }
+                  if (rStart + 4 >= carry.length) {
+                    pos = rStart;
+                    break;
+                  }
+                  const nextCh = carry[rStart + 4];
+                  if (nextCh !== ' ' && nextCh !== '>' && nextCh !== '/') {
+                    pos = rStart + 4;
+                    continue;
+                  }
+                  const rOpenEnd = carry.indexOf('>', rStart);
+                  if (rOpenEnd < 0) {
+                    pos = rStart;
+                    break;
+                  }
+                  if (carry[rOpenEnd - 1] === '/') {
+                    pos = rOpenEnd + 1;
+                    continue;
+                  }
+                  const rClose = carry.indexOf('</row>', rOpenEnd + 1);
+                  if (rClose < 0) {
+                    pos = rStart;
+                    break;
+                  }
+                  const rInner = carry.slice(rOpenEnd + 1, rClose);
+                  pos = rClose + 6;
+                  if (!collectPreviewRow(rInner)) {
+                    finishedSheetData = true;
+                    return false;
+                  }
+                }
+
+                carry = carry.slice(pos);
+                return true;
+              });
+
+              let sstMap = new Map<number, string>();
+              const sstEntry = resolved.byNameLower.get('xl/sharedstrings.xml');
+              if (sstEntry && neededSstIndices.size > 0) {
+                sstMap = await streamParseSstSelective(zipSource, sstEntry, neededSstIndices, maxNeededSstIdx);
+              }
+
+              const colCount = Math.min(Math.max(maxColIdx + 1, 1), 80);
+              const rows: string[][] = rawPreviewRows.map(cells => {
+                const rowArr = new Array<string>(colCount).fill('');
+                for (let i = 0; i < cells.length; i++) {
+                  const c = cells[i];
+                  if (c.colIdx >= colCount) continue;
+                  rowArr[c.colIdx] = c.sstIdx !== null ? (sstMap.get(c.sstIdx) ?? '') : c.text;
+                }
+                return rowArr;
+              });
+
+              return {
+                sheetNames,
+                activeSheetName: targetSheet.name,
+                rows,
+                maxCols: colCount,
+                truncated,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Fallback via SheetJS bounded read (for non-streaming environments or small buffers)
+    if (file && (!stored || file.size < 25 * 1024 * 1024)) {
+      const ab = await file.arrayBuffer();
+      const wb = XLSX.read(normalizeZipDataDescriptors(ab), {
+        type: 'array',
+        sheetRows: maxRows + 1,
+        cellDates: false,
+      });
+      const validNames = wb.SheetNames.filter(n => Boolean(wb.Sheets[n]?.['!ref']));
+      const activeSheet =
+        (requestedSheetName && validNames.includes(requestedSheetName) ? requestedSheetName : undefined) ||
+        validNames[0] ||
+        wb.SheetNames[0] ||
+        'Sheet1';
+      const ws = wb.Sheets[activeSheet];
+      const aoa = ws && ws['!ref']
+        ? XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', blankrows: false })
+        : [];
+      const truncated = aoa.length > maxRows;
+      const sliced = aoa.slice(0, maxRows);
+      let maxCols = 1;
+      const rows = sliced.map(r => {
+        const arr = (r || []).map(v => (v === undefined || v === null ? '' : String(v).trim()));
+        if (arr.length > maxCols) maxCols = arr.length;
+        return arr;
+      });
+      return {
+        sheetNames: validNames.length > 0 ? validNames : [activeSheet],
+        activeSheetName: activeSheet,
+        rows,
+        maxCols: Math.min(Math.max(maxCols, 1), 80),
+        truncated,
+      };
+    }
+
+    // 4. Fallback directly from StoredFile parsed data
+    if (stored?.isMainCohort && stored.mainCohortRows) {
+      const slice = stored.mainCohortRows.slice(0, maxRows);
+      const rows = slice.map(r => [
+        r.msisdn,
+        r.clmMapping,
+        r.lastServedYear !== null ? String(r.lastServedYear) : '',
+        r.isHeader ? 'Female' : r.isFemale ? 'Female' : '',
+      ]);
+      return {
+        sheetNames: [stored.mainCohortSheetName || 'main_cohort'],
+        activeSheetName: stored.mainCohortSheetName || 'main_cohort',
+        rows,
+        maxCols: 4,
+        truncated: stored.mainCohortRows.length > maxRows,
+      };
+    }
+    if (stored?.isCohort && stored.cohortRows) {
+      const slice = stored.cohortRows.slice(0, maxRows);
+      const rows = [['Date', 'MSISDN', 'Status', 'Sheet Source'], ...slice.map(r => [r.dateStr, r.msisdn, r.status, r.sheetSource])];
+      return {
+        sheetNames: ['Call Details'],
+        activeSheetName: 'Call Details',
+        rows,
+        maxCols: 4,
+        truncated: stored.cohortRows.length > maxRows,
+      };
+    }
+    if (stored?.msisdns) {
+      const slice = stored.msisdns.slice(0, maxRows);
+      const rows = [['MSISDN'], ...slice.map(m => [m])];
+      return {
+        sheetNames: ['DND'],
+        activeSheetName: 'DND',
+        rows,
+        maxCols: 1,
+        truncated: stored.msisdns.length > maxRows,
+      };
+    }
+
+    return {
+      sheetNames: [],
+      activeSheetName: '',
+      rows: [],
+      maxCols: 0,
+      truncated: false,
+    };
+  };
+
+  const loadFilePreviewData = async (
+    opts: { file?: File; stored?: StoredFile },
+    requestedSheetName?: string
+  ) => {
+    const reqId = ++previewReqIdRef.current;
+    setPreviewState(prev => ({
+      ...prev,
+      loading: true,
+      error: null,
+    }));
+    try {
+      const result = await extractFilePreviewSample(opts, requestedSheetName, 100);
+      if (previewReqIdRef.current !== reqId) return;
+      setPreviewState({
+        loading: false,
+        error: null,
+        sheetNames: result.sheetNames,
+        activeSheetName: result.activeSheetName,
+        rows: result.rows,
+        maxCols: result.maxCols,
+        truncated: result.truncated,
+      });
+    } catch (err: any) {
+      if (previewReqIdRef.current !== reqId) return;
+      setPreviewState({
+        loading: false,
+        error: err?.message || 'Failed to preview file.',
+        sheetNames: [],
+        activeSheetName: '',
+        rows: [],
+        maxCols: 0,
+        truncated: false,
+      });
+    }
+  };
+
+  const openFilePreviewModal = (target: PreviewModalTarget) => {
+    setPreviewModalTarget(target);
+    void loadFilePreviewData({ file: target.file, stored: target.stored });
+  };
+
+  useEffect(() => {
+    if (activePreviewTab !== 'uploadedFiles') return;
+    const entries = Array.from(uploadedFilesMap.entries());
+    if (entries.length === 0) return;
+    const matched = entries.find(([k]) => k === selectedRawPreviewKey) ?? entries[0];
+    if (matched[0] !== selectedRawPreviewKey) {
+      setSelectedRawPreviewKey(matched[0]);
+      return;
+    }
+    const stored = matched[1];
+    void loadFilePreviewData({ file: stored.rawFileObj ?? stored.mainCohortFileObj, stored });
+  }, [activePreviewTab, selectedRawPreviewKey, uploadedFilesMap]);
 
   interface ZipEntryData {
     versionMade: number;
@@ -3578,8 +6499,12 @@ export default function App() {
         const vM = /<v>(\d+)<\/v>/.exec(inner);
         return vM ? (sstValues[Number(vM[1])] || '') : '';
       }
+      if (tType === 'str') {
+        const vM = /<v>([\s\S]*?)<\/v>/.exec(inner);
+        return vM ? decodeXmlEntities(vM[1]) : '';
+      }
       const tM = /<t[^>]*>([\s\S]*?)<\/t>/.exec(inner);
-      return tM ? tM[1] : '';
+      return tM ? decodeXmlEntities(tM[1]) : '';
     };
 
     if (!isEmptySheetData) {
@@ -3822,27 +6747,565 @@ export default function App() {
     return { headers, dndRows, acqRows, retRows, orderedRows };
   };
 
+  interface ZipOutItem {
+    versionMade: number;
+    versionNeed: number;
+    flags: number;
+    method: number;
+    modTime: number;
+    modDate: number;
+    crc32: number;
+    usz: number;
+    csz: number;
+    intAttr: number;
+    extAttr: number;
+    nameBytes: Uint8Array;
+    dataParts: Array<Blob | Uint8Array>;
+  }
+
+  const buildZipBlobFromItems = (items: ZipOutItem[]): Blob => {
+    const blobParts: BlobPart[] = [];
+    const cdChunks: Uint8Array[] = [];
+    let localOffset = 0;
+    let cdTotalSize = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const lfh = new Uint8Array(30 + item.nameBytes.length);
+      const lfhView = new DataView(lfh.buffer);
+      lfhView.setUint32(0, 0x04034b50, true);
+      lfhView.setUint16(4, item.versionNeed, true);
+      lfhView.setUint16(6, item.flags, true);
+      lfhView.setUint16(8, item.method, true);
+      lfhView.setUint16(10, item.modTime, true);
+      lfhView.setUint16(12, item.modDate, true);
+      lfhView.setUint32(14, item.crc32, true);
+      lfhView.setUint32(18, item.csz, true);
+      lfhView.setUint32(22, item.usz, true);
+      lfhView.setUint16(26, item.nameBytes.length, true);
+      lfh.set(item.nameBytes, 30);
+
+      blobParts.push(lfh);
+      for (let p = 0; p < item.dataParts.length; p++) {
+        blobParts.push(item.dataParts[p] as BlobPart);
+      }
+
+      const cd = new Uint8Array(46 + item.nameBytes.length);
+      const cdView = new DataView(cd.buffer);
+      cdView.setUint32(0, 0x02014b50, true);
+      cdView.setUint16(4, item.versionMade, true);
+      cdView.setUint16(6, item.versionNeed, true);
+      cdView.setUint16(8, item.flags, true);
+      cdView.setUint16(10, item.method, true);
+      cdView.setUint16(12, item.modTime, true);
+      cdView.setUint16(14, item.modDate, true);
+      cdView.setUint32(16, item.crc32, true);
+      cdView.setUint32(20, item.csz, true);
+      cdView.setUint32(24, item.usz, true);
+      cdView.setUint16(28, item.nameBytes.length, true);
+      cdView.setUint16(36, item.intAttr, true);
+      cdView.setUint32(38, item.extAttr, true);
+      cdView.setUint32(42, localOffset, true);
+      cd.set(item.nameBytes, 46);
+
+      cdChunks.push(cd);
+      cdTotalSize += cd.length;
+      localOffset += lfh.length + item.csz;
+    }
+
+    for (let i = 0; i < cdChunks.length; i++) {
+      blobParts.push(cdChunks[i] as BlobPart);
+    }
+
+    const eocd = new Uint8Array(22);
+    const eocdView = new DataView(eocd.buffer);
+    eocdView.setUint32(0, 0x06054b50, true);
+    eocdView.setUint16(8, items.length, true);
+    eocdView.setUint16(10, items.length, true);
+    eocdView.setUint32(12, cdTotalSize, true);
+    eocdView.setUint32(16, localOffset, true);
+    blobParts.push(eocd);
+
+    return new Blob(blobParts, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+  };
+
+  const makeZipOutItemFromBytes = async (
+    name: string,
+    rawData: Uint8Array,
+    modTime = 0,
+    modDate = 0x0021
+  ): Promise<ZipOutItem> => {
+    const enc = new TextEncoder();
+    const nameBytes = enc.encode(name);
+    const usz = rawData.length;
+    const crc32 = computeCrc32(rawData);
+    let comp = rawData;
+    let method = 0;
+    if (usz > 64 && typeof CompressionStream !== 'undefined') {
+      const deflated = await deflateRawNative(rawData);
+      if (deflated.length < usz) {
+        comp = deflated;
+        method = 8;
+      }
+    }
+    let hasNonAsciiName = false;
+    for (let b = 0; b < nameBytes.length; b++) {
+      if (nameBytes[b] >= 0x80) {
+        hasNonAsciiName = true;
+        break;
+      }
+    }
+    return {
+      versionMade: 20,
+      versionNeed: 20,
+      flags: hasNonAsciiName ? 0x0800 : 0,
+      method,
+      modTime,
+      modDate,
+      crc32,
+      usz,
+      csz: comp.length,
+      intAttr: 0,
+      extAttr: 0,
+      nameBytes,
+      dataParts: [comp],
+    };
+  };
+
+  const streamPatchMainCohortSheetToDeflated = async (
+    source: ZipSource,
+    sheetEntry: ZipDirEntry,
+    enrichedRows: MainCohortEnrichedRow[],
+    stylesInfo: StylesManager,
+    sstValues: string[],
+    emptySstSet: Set<string>,
+    onProgress?: (fraction: number) => void
+  ): Promise<{ compBlobs: Blob[]; crc32: number; usz: number; csz: number; method: number } | null> => {
+    if (typeof CompressionStream === 'undefined' || typeof DecompressionStream === 'undefined') {
+      return null;
+    }
+
+    const enrichedByRowNum = new Map<number, MainCohortEnrichedRow>();
+    let keptRowEstimate = 0;
+    let maxRowNum = 1;
+    let explicitHeaderRowNum: number | null = null;
+    for (let i = 0; i < enrichedRows.length; i++) {
+      const r = enrichedRows[i];
+      const rn = r.rowIndex + 1;
+      enrichedByRowNum.set(rn, r);
+      if (r.isHeader && explicitHeaderRowNum === null) explicitHeaderRowNum = rn;
+      if (rn > maxRowNum) maxRowNum = rn;
+      if (r.isHeader || !(r.aa || r.ab || r.ac || r.ad)) {
+        keptRowEstimate++;
+      }
+    }
+
+    const enc = new TextEncoder();
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+
+    const compBlobs: Blob[] = [];
+    let pendingCompChunks: Uint8Array[] = [];
+    let pendingCompBytes = 0;
+    let csz = 0;
+
+    const flushCompPending = () => {
+      if (pendingCompChunks.length === 0) return;
+      compBlobs.push(new Blob(pendingCompChunks as BlobPart[]));
+      pendingCompChunks = [];
+      pendingCompBytes = 0;
+    };
+
+    const readerPromise = (async () => {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const copy = new Uint8Array(value.byteLength);
+          copy.set(value);
+          pendingCompChunks.push(copy);
+          pendingCompBytes += copy.byteLength;
+          csz += copy.byteLength;
+          if (pendingCompBytes >= 2 * 1024 * 1024) {
+            flushCompPending();
+          }
+        }
+      }
+      flushCompPending();
+    })();
+
+    let crc = 0xffffffff;
+    let usz = 0;
+
+    const writeTextToDeflate = async (text: string) => {
+      if (!text) return;
+      const bytes = enc.encode(text);
+      crc = updateCrc32(crc, bytes);
+      usz += bytes.byteLength;
+      const SLICE = 524288;
+      for (let off = 0; off < bytes.byteLength; off += SLICE) {
+        const sub = bytes.subarray(off, Math.min(off + SLICE, bytes.byteLength));
+        const copy = new Uint8Array(sub.byteLength);
+        copy.set(sub);
+        await writer.ready;
+        await writer.write(copy);
+      }
+    };
+
+    const cleanKeptSheetPr = (xml: string) =>
+      xml.replace(/<pageSetup\b([^>]*)\br:id=["'][^"']*["']([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
+
+    const extractCellDisplayText = (openTag: string, inner: string): string => {
+      const tTypeM = /\bt=['"]([^'"]+)['"]/i.exec(openTag);
+      const tType = tTypeM ? tTypeM[1] : '';
+      if (tType === 's') {
+        const vM = /<v>(\d+)<\/v>/.exec(inner);
+        return vM ? (sstValues[Number(vM[1])] || '') : '';
+      }
+      if (tType === 'str') {
+        const vM = /<v>([\s\S]*?)<\/v>/.exec(inner);
+        return vM ? decodeXmlEntities(vM[1]) : '';
+      }
+      const tM = /<t[^>]*>([\s\S]*?)<\/t>/.exec(inner);
+      return tM ? decodeXmlEntities(tM[1]) : '';
+    };
+
+    const excludedColIndices = new Set<number>();
+    let headerMaxCol = 0;
+    let maxEmittedRow = 1;
+    let outRowNum = 0;
+    let seqRowNum = 0;
+    let processedRowCounter = 0;
+
+    let carry = '';
+    let suffixCarry = '';
+    let headerDone = false;
+    let isEmptySheetData = false;
+    let sheetDataDone = false;
+    let aborted = false;
+    let outRowBuf = '';
+
+    try {
+      const ok = await streamZipEntryTextChunks(source, sheetEntry, async (chunkText, frac) => {
+        if (aborted) return;
+
+        if (sheetDataDone) {
+          suffixCarry += chunkText;
+          return;
+        }
+
+        carry += chunkText;
+
+        if (!headerDone) {
+          const sdStart = carry.indexOf('<sheetData');
+          if (sdStart < 0) {
+            if (carry.length > 2 * 1024 * 1024) {
+              aborted = true;
+            }
+            return;
+          }
+          const sdOpenEnd = carry.indexOf('>', sdStart);
+          if (sdOpenEnd < 0) {
+            if (carry.length > 2 * 1024 * 1024) {
+              aborted = true;
+            }
+            return;
+          }
+
+          isEmptySheetData = carry[sdOpenEnd - 1] === '/';
+          let prefix = carry.slice(0, sdOpenEnd + 1);
+          if (isEmptySheetData) {
+            prefix = prefix.slice(0, -2) + '>';
+          }
+
+          const dimRegex = /<dimension\b[^>]*?(?:\/>|><\/dimension>)/;
+          const dimMatch = /<dimension\b[^>]*\bref="([^"]+)"/.exec(prefix);
+          if (dimMatch) {
+            const parts = dimMatch[1].split(':');
+            const endRef = parts[1] || parts[0] || 'A1';
+            const endRefMatch = /^([A-Za-z]+)(\d+)$/.exec(endRef);
+            const origEndCol = endRefMatch ? colLettersToIndex(endRefMatch[1].toUpperCase()) : 0;
+            const finalEndCol = indexToColLetters(origEndCol);
+            const finalEndRow = Math.max(keptRowEstimate || maxRowNum, 1);
+            prefix = prefix.replace(dimRegex, `<dimension ref="A1:${finalEndCol}${finalEndRow}"/>`);
+          }
+
+          const freezeXml =
+            '<sheetViews><sheetView workbookViewId="0">' +
+            '<pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>' +
+            '<selection pane="bottomRight" activeCell="B2" sqref="B2"/>' +
+            '</sheetView></sheetViews>';
+          if (/<sheetViews\b[^>]*\/>|<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/.test(prefix)) {
+            prefix = prefix.replace(/<sheetViews\b[^>]*\/>|<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/, freezeXml);
+          } else {
+            const sfIdx = prefix.indexOf('<sheetFormatPr');
+            const colsIdx = prefix.indexOf('<cols');
+            const sdIdx = prefix.indexOf('<sheetData');
+            const candidates = [sfIdx, colsIdx, sdIdx].filter(idx => idx >= 0);
+            const insertAt = candidates.length > 0 ? Math.min(...candidates) : sdIdx;
+            prefix = prefix.slice(0, insertAt) + freezeXml + prefix.slice(insertAt);
+          }
+
+          const colsRegex = /<cols\b[^>]*\/>|<cols\b[^>]*>[\s\S]*?<\/cols>/;
+          if (!colsRegex.test(prefix)) {
+            const sdIdx = prefix.indexOf('<sheetData');
+            prefix =
+              prefix.slice(0, sdIdx) +
+              '<cols><col min="1" max="1" width="18" customWidth="1"/></cols>' +
+              prefix.slice(sdIdx);
+          }
+
+          await writeTextToDeflate(cleanKeptSheetPr(prefix));
+          headerDone = true;
+          carry = carry.slice(sdOpenEnd + 1);
+
+          if (isEmptySheetData) {
+            sheetDataDone = true;
+            suffixCarry = carry;
+            carry = '';
+            return;
+          }
+        }
+
+        let pos = 0;
+        while (pos < carry.length) {
+          const rStart = carry.indexOf('<row', pos);
+          const sdClose = carry.indexOf('</sheetData>', pos);
+
+          if (sdClose >= 0 && (rStart < 0 || sdClose < rStart)) {
+            if (outRowBuf) {
+              await writeTextToDeflate(outRowBuf);
+              outRowBuf = '';
+            }
+            await writeTextToDeflate('</sheetData>');
+            sheetDataDone = true;
+            suffixCarry = carry.slice(sdClose + 12);
+            carry = '';
+            return;
+          }
+
+          if (rStart < 0) {
+            pos = Math.max(pos, carry.length - 16);
+            break;
+          }
+
+          if (rStart + 4 >= carry.length) {
+            pos = rStart;
+            break;
+          }
+
+          const nextCh = carry[rStart + 4];
+          if (nextCh !== ' ' && nextCh !== '>' && nextCh !== '/') {
+            pos = rStart + 4;
+            continue;
+          }
+
+          const rOpenEnd = carry.indexOf('>', rStart);
+          if (rOpenEnd < 0) {
+            pos = rStart;
+            break;
+          }
+
+          const rOpenTag = carry.slice(rStart, rOpenEnd + 1);
+          const rMatch = /\br="(\d+)"/.exec(rOpenTag);
+          const rowNum = rMatch ? Number(rMatch[1]) : seqRowNum + 1;
+
+          if (carry[rOpenEnd - 1] === '/') {
+            seqRowNum = rowNum;
+            pos = rOpenEnd + 1;
+            continue;
+          }
+
+          const rClose = carry.indexOf('</row>', rOpenEnd + 1);
+          if (rClose < 0) {
+            pos = rStart;
+            break;
+          }
+
+          seqRowNum = rowNum;
+          const rInner = carry.slice(rOpenEnd + 1, rClose);
+          pos = rClose + 6;
+
+          const enriched = enrichedByRowNum.get(rowNum);
+          const isRowHeader = explicitHeaderRowNum !== null ? rowNum === explicitHeaderRowNum : rowNum === 1;
+          const hasDnd = Boolean(
+            !isRowHeader &&
+            enriched &&
+            (enriched.aa || enriched.ab || enriched.ac || enriched.ad)
+          );
+          if (hasDnd) {
+            processedRowCounter++;
+            continue;
+          }
+
+          const rawRowCells = new Map<number, { openTag: string; inner: string }>();
+          let rowMaxCol = headerMaxCol;
+          let rowHasAnyData = false;
+          let cCursor = 0;
+          let seqColIdx = 0;
+
+          while (cCursor < rInner.length) {
+            const cStart = rInner.indexOf('<c', cCursor);
+            if (cStart < 0) break;
+            const cNext = rInner[cStart + 2];
+            if (cNext !== ' ' && cNext !== '>' && cNext !== '/') {
+              cCursor = cStart + 2;
+              continue;
+            }
+            const cTagEnd = rInner.indexOf('>', cStart);
+            if (cTagEnd < 0) break;
+
+            let openTag: string;
+            let inner = '';
+            if (rInner[cTagEnd - 1] === '/') {
+              openTag = rInner.slice(cStart, cTagEnd + 1);
+              cCursor = cTagEnd + 1;
+            } else {
+              const cClose = rInner.indexOf('</c>', cTagEnd + 1);
+              if (cClose < 0) break;
+              openTag = rInner.slice(cStart, cTagEnd + 1);
+              inner = rInner.slice(cTagEnd + 1, cClose);
+              cCursor = cClose + 4;
+            }
+
+            const refMatch = /\br=['"]([A-Za-z]+)\d+['"]/i.exec(openTag);
+            const colIdx = refMatch ? colLettersToIndex(refMatch[1].toUpperCase()) : seqColIdx;
+            seqColIdx = colIdx + 1;
+
+            if (!hasWorksheetCellData(openTag, inner, emptySstSet)) continue;
+
+            if (isRowHeader) {
+              const hdrText = extractCellDisplayText(openTag, inner);
+              if (isUnnecessaryMainCohortColHeader(hdrText)) {
+                excludedColIndices.add(colIdx);
+                continue;
+              }
+            } else if (excludedColIndices.has(colIdx)) {
+              continue;
+            }
+
+            rowHasAnyData = true;
+            if (isRowHeader && colIdx > headerMaxCol) {
+              headerMaxCol = colIdx;
+            }
+
+            rawRowCells.set(colIdx, { openTag, inner });
+            if (colIdx > rowMaxCol) rowMaxCol = colIdx;
+          }
+
+          if (!isRowHeader && !rowHasAnyData) {
+            continue;
+          }
+
+          outRowNum += 1;
+          if (outRowNum > maxEmittedRow) maxEmittedRow = outRowNum;
+
+          const blankXf = isRowHeader ? stylesInfo.headerXfId : stylesInfo.lookupCellXfId;
+          const fillEndCol = Math.max(headerMaxCol, rowMaxCol);
+          const rowParts: string[] = [];
+          for (let c = 0; c <= fillEndCol; c++) {
+            if (excludedColIndices.has(c)) continue;
+            const existing = rawRowCells.get(c);
+            if (existing) {
+              const cellCoord = `${indexToColLetters(c)}${outRowNum}`;
+              let finalOpenTag = /\br=['"][A-Za-z]+\d+['"]/i.test(existing.openTag)
+                ? existing.openTag.replace(/\br=['"][A-Za-z]+\d+['"]/i, `r="${cellCoord}"`)
+                : existing.openTag.slice(0, -1) + ` r="${cellCoord}">`;
+              const isNumeric = !/\bt=['"](?:s|str|inlineStr|b|e)['"]/.test(finalOpenTag);
+              const sMatch = /\bs=['"](\d+)['"]/.exec(finalOpenTag);
+              const origS = sMatch ? Number(sMatch[1]) : 0;
+
+              if (isRowHeader) {
+                finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.headerXfId);
+              } else {
+                const borderedXf = stylesInfo.getBorderedXf(origS, c === 0 && isNumeric);
+                finalOpenTag = setCellStyleAttr(finalOpenTag, borderedXf);
+              }
+              rowParts.push(finalOpenTag + existing.inner + '</c>');
+            } else {
+              rowParts.push(`<c r="${indexToColLetters(c)}${outRowNum}" s="${blankXf}"/>`);
+            }
+          }
+
+          outRowBuf += `<row r="${outRowNum}">${rowParts.join('')}</row>`;
+          if (outRowBuf.length >= 262144) {
+            await writeTextToDeflate(outRowBuf);
+            outRowBuf = '';
+          }
+
+          processedRowCounter++;
+          if (processedRowCounter >= 15000) {
+            processedRowCounter = 0;
+            if (onProgress) onProgress(frac);
+            await new Promise<void>(r => setTimeout(r, 0));
+          }
+        }
+
+        carry = carry.slice(pos);
+        if (onProgress) onProgress(frac);
+      });
+
+      if (!ok || aborted || !headerDone || !sheetDataDone) {
+        try { await writer.abort(); } catch { /* ignore */ }
+        await readerPromise.catch(() => {});
+        return null;
+      }
+
+      if (outRowBuf) {
+        await writeTextToDeflate(outRowBuf);
+        outRowBuf = '';
+      }
+
+      const cleanedSuffix = cleanKeptSheetPr(
+        suffixCarry
+          .replace(/<(?:[a-z0-9_]+:)?tableParts\b[^>]*\/>|<(?:[a-z0-9_]+:)?tableParts\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_]+:)?tableParts>/gi, '')
+          .replace(/<(?:[a-z0-9_]+:)?ext\b[^>]*>(?=[\s\S]*?(?:slicerList|timelineRefs))[\s\S]*?<\/(?:[a-z0-9_]+:)?ext>/gi, '')
+          .replace(/(<autoFilter\b[^>]*\bref=["'])([A-Za-z]+\d+:[A-Za-z]+)\d+(["'][^>]*>)/i, `$1$2${Math.max(maxEmittedRow, 1)}$3`)
+      );
+
+      await writeTextToDeflate(isEmptySheetData ? '</sheetData>' + cleanedSuffix : cleanedSuffix);
+      await writer.close();
+      await readerPromise;
+
+      return {
+        compBlobs,
+        crc32: (crc ^ 0xffffffff) >>> 0,
+        usz,
+        csz,
+        method: 8,
+      };
+    } catch {
+      try { await writer.abort(); } catch { /* ignore */ }
+      await readerPromise.catch(() => {});
+      return null;
+    }
+  };
+
   const patchMainCohortZipDirectly = async (
-    buffer: ArrayBuffer,
+    source: ZipSource,
     mainCohortSheetName: string,
     enrichedRows: MainCohortEnrichedRow[],
-    reportDateLabel: string
-  ): Promise<Uint8Array | null> => {
+    reportDateLabel: string,
+    onProgress?: (msg: string) => void
+  ): Promise<Blob | null> => {
     if (typeof DecompressionStream === 'undefined' || typeof CompressionStream === 'undefined') {
       return null;
     }
 
-    const zipEntries = await readZipEntries(buffer);
-    if (!zipEntries) return null;
+    const dirEntries = await parseZipDirectory(source);
+    if (!dirEntries) return null;
 
     const dec = new TextDecoder();
     const enc = new TextEncoder();
 
-    const byNameLower = new Map<string, ZipEntryData>();
-    const filteredEntries: ZipEntryData[] = [];
+    const byNameLower = new Map<string, ZipDirEntry>();
+    const keptDirEntries: ZipDirEntry[] = [];
     const removedPartPaths: string[] = [];
 
-    for (const entry of zipEntries) {
+    for (const entry of dirEntries) {
       const normName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
       if (normName !== entry.name) {
         entry.name = normName;
@@ -3859,17 +7322,22 @@ export default function App() {
         continue;
       }
       byNameLower.set(lower, entry);
-      filteredEntries.push(entry);
+      keptDirEntries.push(entry);
     }
 
     const workbookEntry = byNameLower.get('xl/workbook.xml');
     const relsEntry = byNameLower.get('xl/_rels/workbook.xml.rels');
-    const contentTypesEntry = byNameLower.get('[Content_Types].xml'.toLowerCase());
+    const contentTypesEntry = byNameLower.get('[content_types].xml');
     if (!workbookEntry || !relsEntry || !contentTypesEntry) return null;
 
-    let workbookXml = dec.decode(workbookEntry.rawData).replace(/^\uFEFF/, '');
-    let relsXml = dec.decode(relsEntry.rawData).replace(/^\uFEFF/, '');
-    let contentTypesXml = dec.decode(contentTypesEntry.rawData).replace(/^\uFEFF/, '');
+    const workbookBytes = await readZipDirEntryRawBytes(source, workbookEntry);
+    const relsBytes = await readZipDirEntryRawBytes(source, relsEntry);
+    const contentTypesBytes = await readZipDirEntryRawBytes(source, contentTypesEntry);
+    if (!workbookBytes || !relsBytes || !contentTypesBytes) return null;
+
+    let workbookXml = dec.decode(workbookBytes).replace(/^\uFEFF/, '');
+    let relsXml = dec.decode(relsBytes).replace(/^\uFEFF/, '');
+    let contentTypesXml = dec.decode(contentTypesBytes).replace(/^\uFEFF/, '');
 
     const parser = new DOMParser();
     const wbDoc = parser.parseFromString(workbookXml, 'application/xml');
@@ -3924,11 +7392,8 @@ export default function App() {
       origSheets.find(s => s.name === mainCohortSheetName) ||
       origSheets.find(s => s.name.trim().toLowerCase() === 'main_cohort') ||
       null;
-    const mainEntry = mainOrig?.path ? byNameLower.get(mainOrig.path.toLowerCase()) : undefined;
-    if (!mainOrig || !mainOrig.path || !mainEntry) return null;
-
-    const rawMainXmlCheck = dec.decode(mainEntry.rawData).replace(/^\uFEFF/, '');
-    if (!/<sheetData[\s>/]/.test(rawMainXmlCheck)) return null;
+    const mainDirEntry = mainOrig?.path ? byNameLower.get(mainOrig.path.toLowerCase()) : undefined;
+    if (!mainOrig || !mainOrig.path || !mainDirEntry) return null;
 
     const sbuCandidates = origSheets.filter(
       s => s.rid !== mainOrig.rid && s.name.trim().toLowerCase() !== 'dnd' && isSbuSummarySheetName(s.name)
@@ -3944,13 +7409,21 @@ export default function App() {
       null;
 
     const dndData = buildDndTabData();
-    const stylesEntry = byNameLower.get('xl/styles.xml');
-    const rawStylesText = stylesEntry ? dec.decode(stylesEntry.rawData).replace(/^\uFEFF/, '') : null;
+    const stylesDirEntry = byNameLower.get('xl/styles.xml');
+    const stylesRawBytes = stylesDirEntry ? await readZipDirEntryRawBytes(source, stylesDirEntry) : null;
+    const rawStylesText = stylesRawBytes ? dec.decode(stylesRawBytes).replace(/^\uFEFF/, '') : null;
     if (rawStylesText && !/<styleSheet[\s>]/.test(rawStylesText)) return null;
     const stylesManager = createStylesManager(rawStylesText);
 
-    const sstEntry = byNameLower.get('xl/sharedstrings.xml');
-    const sstRawText = sstEntry ? dec.decode(sstEntry.rawData) : null;
+    const sstDirEntry = byNameLower.get('xl/sharedstrings.xml');
+    let sstValues: string[] = [];
+    let emptySstSet = new Set<string>();
+    if (sstDirEntry) {
+      if (onProgress) onProgress('Reading shared strings dictionary...');
+      const parsedSst = await streamParseSstXml(source, sstDirEntry);
+      sstValues = parsedSst.sstValues;
+      emptySstSet = parsedSst.emptySstSet;
+    }
 
     const allocateNewSheetSlot = () => {
       let sheetNum = 1;
@@ -3965,21 +7438,40 @@ export default function App() {
       return { sheetNum, path, rid, sheetId };
     };
 
-    // 1. Patch main_cohort XML (without AA:AD DND lookup columns)
-    const cleanKeptSheetPr = (xml: string) =>
-      xml.replace(/<pageSetup\b([^>]*)\br:id=["'][^"']*["']([^>]*)(?:\/>|>[\s\S]*?<\/pageSetup>)/g, '<pageSetup$1$2/>');
-    mainEntry.rawData = enc.encode(
-      cleanKeptSheetPr(
-        patchMainCohortSheetXml(
-          rawMainXmlCheck,
-          enrichedRows,
-          stylesManager,
-          sstRawText
-        )
-      )
+    // 1. Stream-patch main_cohort XML without decompressing/holding full XML string in RAM
+    if (onProgress) onProgress('Streaming & filtering main_cohort...');
+    const patchedMainStream = await streamPatchMainCohortSheetToDeflated(
+      source,
+      mainDirEntry,
+      enrichedRows,
+      stylesManager,
+      sstValues,
+      emptySstSet,
+      frac => {
+        if (onProgress) onProgress(`Streaming main_cohort (${Math.round(frac * 100)}%)...`);
+      }
     );
+    if (!patchedMainStream) return null;
 
     // 2. Build fresh SBU Year Summary after DND removal
+    if (onProgress) onProgress('Building SBU Year Summary & Dnd tabs...');
+    const replacedEntries = new Map<string, ZipOutItem>();
+    replacedEntries.set(mainOrig.path.toLowerCase(), {
+      versionMade: 20,
+      versionNeed: 20,
+      flags: (mainDirEntry.flags & ~0x0008),
+      method: patchedMainStream.method,
+      modTime: mainDirEntry.modTime,
+      modDate: mainDirEntry.modDate,
+      crc32: patchedMainStream.crc32,
+      usz: patchedMainStream.usz,
+      csz: patchedMainStream.csz,
+      intAttr: 0,
+      extAttr: 0,
+      nameBytes: mainDirEntry.nameBytes,
+      dataParts: patchedMainStream.compBlobs,
+    });
+
     let sbuSheetId: string;
     let sbuRid: string;
     let sbuPath: string;
@@ -3989,36 +7481,18 @@ export default function App() {
       sbuSheetId = sbuOrig.sheetId;
       sbuRid = sbuOrig.rid;
       sbuPath = sbuOrig.path;
-      sbuOrigEntry.rawData = sbuBytes;
+      replacedEntries.set(sbuPath.toLowerCase(), await makeZipOutItemFromBytes(sbuPath, sbuBytes, sbuOrigEntry.modTime, sbuOrigEntry.modDate));
       const sbuFileName = sbuPath.split('/').pop() || '';
       if (sbuFileName) {
         const sbuRels = `xl/worksheets/_rels/${sbuFileName}.rels`;
-        const sbuRelsLower = sbuRels.toLowerCase();
-        for (let i = filteredEntries.length - 1; i >= 0; i--) {
-          if (filteredEntries[i].name.toLowerCase() === sbuRelsLower) {
-            filteredEntries.splice(i, 1);
-            removedPartPaths.push('/' + sbuRels);
-          }
-        }
+        removedPartPaths.push('/' + sbuRels);
       }
     } else {
       const slot = allocateNewSheetSlot();
       sbuSheetId = slot.sheetId;
       sbuRid = slot.rid;
       sbuPath = slot.path;
-      const sbuEntry: ZipEntryData = {
-        versionMade: 20,
-        versionNeed: 20,
-        modTime: 0,
-        modDate: 0x0021,
-        intAttr: 0,
-        extAttr: 0,
-        name: sbuPath,
-        nameBytes: enc.encode(sbuPath),
-        rawData: sbuBytes,
-      };
-      byNameLower.set(sbuPath.toLowerCase(), sbuEntry);
-      filteredEntries.push(sbuEntry);
+      replacedEntries.set(sbuPath.toLowerCase(), await makeZipOutItemFromBytes(sbuPath, sbuBytes));
       relsXml = appendXmlChild(
         relsXml,
         'Relationships',
@@ -4051,36 +7525,18 @@ export default function App() {
       dndSheetId = dndOrig.sheetId;
       dndRid = dndOrig.rid;
       dndPath = dndOrig.path;
-      dndOrigEntry.rawData = dndBytes;
+      replacedEntries.set(dndPath.toLowerCase(), await makeZipOutItemFromBytes(dndPath, dndBytes, dndOrigEntry.modTime, dndOrigEntry.modDate));
       const dndFileName = dndPath.split('/').pop() || '';
       if (dndFileName) {
         const dndRels = `xl/worksheets/_rels/${dndFileName}.rels`;
-        const dndRelsLower = dndRels.toLowerCase();
-        for (let i = filteredEntries.length - 1; i >= 0; i--) {
-          if (filteredEntries[i].name.toLowerCase() === dndRelsLower) {
-            filteredEntries.splice(i, 1);
-            removedPartPaths.push('/' + dndRels);
-          }
-        }
+        removedPartPaths.push('/' + dndRels);
       }
     } else {
       const slot = allocateNewSheetSlot();
       dndSheetId = slot.sheetId;
       dndRid = slot.rid;
       dndPath = slot.path;
-      const dndEntry: ZipEntryData = {
-        versionMade: 20,
-        versionNeed: 20,
-        modTime: 0,
-        modDate: 0x0021,
-        intAttr: 0,
-        extAttr: 0,
-        name: dndPath,
-        nameBytes: enc.encode(dndPath),
-        rawData: dndBytes,
-      };
-      byNameLower.set(dndPath.toLowerCase(), dndEntry);
-      filteredEntries.push(dndEntry);
+      replacedEntries.set(dndPath.toLowerCase(), await makeZipOutItemFromBytes(dndPath, dndBytes));
       relsXml = appendXmlChild(
         relsXml,
         'Relationships',
@@ -4095,25 +7551,17 @@ export default function App() {
       }
     }
 
-    // Finalize styles.xml AFTER all sheets (including highlight & bordered XFs) have been processed
+    // Finalize styles.xml AFTER all sheets (including bordered XFs) have been processed
     const finalizedStylesXml = stylesManager.finalize();
-    if (stylesEntry) {
-      stylesEntry.rawData = enc.encode(finalizedStylesXml);
-    } else {
-      const newStyles: ZipEntryData = {
-        versionMade: 20,
-        versionNeed: 20,
-        modTime: 0,
-        modDate: 0x0021,
-        intAttr: 0,
-        extAttr: 0,
-        name: 'xl/styles.xml',
-        nameBytes: enc.encode('xl/styles.xml'),
-        rawData: enc.encode(finalizedStylesXml),
-      };
-      byNameLower.set('xl/styles.xml', newStyles);
-      filteredEntries.push(newStyles);
-    }
+    replacedEntries.set(
+      'xl/styles.xml',
+      await makeZipOutItemFromBytes(
+        stylesDirEntry ? stylesDirEntry.name : 'xl/styles.xml',
+        enc.encode(finalizedStylesXml),
+        stylesDirEntry?.modTime ?? 0,
+        stylesDirEntry?.modDate ?? 0x0021
+      )
+    );
 
     // Strip all other tabs outside [main_cohort, SBU Year Summary, Dnd]
     const keptRids = new Set([mainOrig.rid, sbuRid, dndRid]);
@@ -4124,7 +7572,7 @@ export default function App() {
     const droppedNames: string[] = [];
     if (sbuOrig && sbuOrig.name) droppedNames.push(sbuOrig.name);
     if (dndOrig && dndOrig.name) droppedNames.push(dndOrig.name);
-    const droppedZipPathsLower = new Set<string>();
+    const droppedZipPathsLower = new Set<string>(removedPartPaths.map(p => p.replace(/^\/+/, '').toLowerCase()));
 
     for (const s of origSheets) {
       if (keptRids.has(s.rid)) continue;
@@ -4158,46 +7606,24 @@ export default function App() {
       .replace(/<Relationship\b[^>]*timelineCache[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
 
     // Remove dangling thumbnail relationship in _rels/.rels if docProps/thumbnail.* was removed
-    const rootRelsEntry = byNameLower.get('_rels/.rels');
-    if (rootRelsEntry && removedPartPaths.some(p => p.toLowerCase().startsWith('/docprops/thumbnail.'))) {
-      const cleanedRootRels = dec
-        .decode(rootRelsEntry.rawData)
-        .replace(/^\uFEFF/, '')
-        .replace(/<Relationship\b[^>]*relationships\/metadata\/thumbnail[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
-      rootRelsEntry.rawData = enc.encode(cleanedRootRels);
-    }
-
-    const finalEntries: ZipEntryData[] = [];
-    for (const entry of filteredEntries) {
-      const lower = entry.name.toLowerCase();
-      if (
-        droppedZipPathsLower.has(lower) ||
-        lower.startsWith('xl/pivottables/') ||
-        lower.startsWith('xl/pivotcache/') ||
-        lower.startsWith('xl/slicers/') ||
-        lower.startsWith('xl/slicercaches/') ||
-        lower.startsWith('xl/timelines/') ||
-        lower.startsWith('xl/timelinecaches/')
-      ) {
-        removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
-        continue;
-      }
-      if (lower.startsWith('xl/worksheets/_rels/') && lower.endsWith('.rels')) {
-        const cleanedRel = dec
-          .decode(entry.rawData)
+    const rootRelsDirEntry = byNameLower.get('_rels/.rels');
+    if (rootRelsDirEntry && removedPartPaths.some(p => p.toLowerCase().startsWith('/docprops/thumbnail.'))) {
+      const rootRelsBytes = await readZipDirEntryRawBytes(source, rootRelsDirEntry);
+      if (rootRelsBytes) {
+        const cleanedRootRels = dec
+          .decode(rootRelsBytes)
           .replace(/^\uFEFF/, '')
-          .replace(/<Relationship\b[^>]*printerSettings[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
-          .replace(/<Relationship\b[^>]*pivotTable[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
-          .replace(/<Relationship\b[^>]*slicer[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
-          .replace(/<Relationship\b[^>]*timeline[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
-          .replace(/<Relationship\b[^>]*relationships\/table(?:SingleCells)?["'][^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
-        if (!/<Relationship\b/i.test(cleanedRel)) {
-          removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
-          continue;
-        }
-        entry.rawData = enc.encode(cleanedRel);
+          .replace(/<Relationship\b[^>]*relationships\/metadata\/thumbnail[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+        replacedEntries.set(
+          '_rels/.rels',
+          await makeZipOutItemFromBytes(
+            rootRelsDirEntry.name,
+            enc.encode(cleanedRootRels),
+            rootRelsDirEntry.modTime,
+            rootRelsDirEntry.modDate
+          )
+        );
       }
-      finalEntries.push(entry);
     }
 
     // Ensure xmlns:r is declared directly on <workbook> since <sheets> uses r:id
@@ -4273,7 +7699,94 @@ export default function App() {
       workbookXml = workbookXml.replace(`</${wbPfx}workbook>`, `<${wbPfx}calcPr fullCalcOnLoad="1"/></${wbPfx}workbook>`);
     }
 
-    // Clean removed part overrides from [Content_Types].xml
+    // Build final ZIP entries, passing untouched parts through without decompression/recompression
+    const outItems: ZipOutItem[] = [];
+    const emittedPaths = new Set<string>();
+
+    for (const entry of keptDirEntries) {
+      const lower = entry.name.toLowerCase();
+      if (
+        lower === 'xl/workbook.xml' ||
+        lower === 'xl/_rels/workbook.xml.rels' ||
+        lower === '[content_types].xml'
+      ) {
+        continue;
+      }
+
+      const replaced = replacedEntries.get(lower);
+      if (replaced) {
+        outItems.push(replaced);
+        emittedPaths.add(lower);
+        continue;
+      }
+
+      if (
+        droppedZipPathsLower.has(lower) ||
+        lower.startsWith('xl/pivottables/') ||
+        lower.startsWith('xl/pivotcache/') ||
+        lower.startsWith('xl/slicers/') ||
+        lower.startsWith('xl/slicercaches/') ||
+        lower.startsWith('xl/timelines/') ||
+        lower.startsWith('xl/timelinecaches/')
+      ) {
+        removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
+        continue;
+      }
+
+      if (lower.startsWith('xl/worksheets/_rels/') && lower.endsWith('.rels')) {
+        const relBytes = await readZipDirEntryRawBytes(source, entry);
+        if (!relBytes) continue;
+        const cleanedRel = dec
+          .decode(relBytes)
+          .replace(/^\uFEFF/, '')
+          .replace(/<Relationship\b[^>]*printerSettings[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*pivotTable[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*slicer[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*timeline[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '')
+          .replace(/<Relationship\b[^>]*relationships\/table(?:SingleCells)?["'][^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+        if (!/<Relationship\b/i.test(cleanedRel)) {
+          removedPartPaths.push('/' + entry.name.replace(/^\/+/, ''));
+          continue;
+        }
+        outItems.push(await makeZipOutItemFromBytes(entry.name, enc.encode(cleanedRel), entry.modTime, entry.modDate));
+        emittedPaths.add(lower);
+        continue;
+      }
+
+      const range = await getZipEntryDataRange(source, entry);
+      if (!range) return null;
+      const passthroughPart: Blob | Uint8Array =
+        source instanceof Blob
+          ? source.slice(range.dataStart, range.dataEnd)
+          : new Uint8Array(source, range.dataStart, range.dataEnd - range.dataStart);
+
+      outItems.push({
+        versionMade: 20,
+        versionNeed: 20,
+        flags: (entry.flags & ~0x0008),
+        method: entry.method,
+        modTime: entry.modTime,
+        modDate: entry.modDate,
+        crc32: entry.crc32,
+        usz: entry.usz,
+        csz: entry.csz,
+        intAttr: 0,
+        extAttr: 0,
+        nameBytes: entry.nameBytes,
+        dataParts: [passthroughPart],
+      });
+      emittedPaths.add(lower);
+    }
+
+    // Add newly allocated entries (e.g., SBU Year Summary, Dnd, styles.xml if absent originally)
+    for (const [lower, item] of replacedEntries.entries()) {
+      if (!emittedPaths.has(lower)) {
+        outItems.push(item);
+        emittedPaths.add(lower);
+      }
+    }
+
+    // Clean removed part overrides from [Content_Types].xml AFTER checking all kept entries
     for (const partPath of removedPartPaths) {
       const escapedPart = partPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       contentTypesXml = contentTypesXml.replace(
@@ -4282,11 +7795,12 @@ export default function App() {
       );
     }
 
-    workbookEntry.rawData = enc.encode(workbookXml);
-    relsEntry.rawData = enc.encode(relsXml);
-    contentTypesEntry.rawData = enc.encode(contentTypesXml);
+    outItems.push(await makeZipOutItemFromBytes(workbookEntry.name, enc.encode(workbookXml), workbookEntry.modTime, workbookEntry.modDate));
+    outItems.push(await makeZipOutItemFromBytes(relsEntry.name, enc.encode(relsXml), relsEntry.modTime, relsEntry.modDate));
+    outItems.push(await makeZipOutItemFromBytes(contentTypesEntry.name, enc.encode(contentTypesXml), contentTypesEntry.modTime, contentTypesEntry.modDate));
 
-    return await buildZipBytes(finalEntries);
+    if (onProgress) onProgress('Finalizing .xlsx archive...');
+    return buildZipBlobFromItems(outItems);
   };
 
   const recompressWorkbookZip = async (
@@ -4382,10 +7896,13 @@ export default function App() {
     }
   };
 
-  const triggerBlobDownload = (bytes: Uint8Array, fileName: string) => {
-    const blob = new Blob([new Uint8Array(bytes)], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
+  const triggerBlobDownload = (data: Blob | Uint8Array, fileName: string) => {
+    const blob =
+      data instanceof Blob
+        ? data
+        : new Blob([new Uint8Array(data)], {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -4396,186 +7913,504 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   };
 
-  const downloadMainCohortExcel = () => {
+  const buildXlsxFromCsvMainCohort = async (
+    csvFile: File,
+    enrichedRows: MainCohortEnrichedRow[],
+    reportDateLabel: string,
+    onProgress?: (msg: string) => void
+  ): Promise<Blob | null> => {
+    if (typeof CompressionStream === 'undefined') return null;
+
+    const stylesManager = createStylesManager(null);
+    const enrichedByRowNum = new Map<number, MainCohortEnrichedRow>();
+    let keptRowEstimate = 0;
+    let explicitHeaderRowIdx: number | null = null;
+    for (let i = 0; i < enrichedRows.length; i++) {
+      const r = enrichedRows[i];
+      enrichedByRowNum.set(r.rowIndex, r);
+      if (r.isHeader && explicitHeaderRowIdx === null) explicitHeaderRowIdx = r.rowIndex;
+      if (r.isHeader || !(r.aa || r.ab || r.ac || r.ad)) {
+        keptRowEstimate++;
+      }
+    }
+
+    const enc = new TextEncoder();
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+
+    const compBlobs: Blob[] = [];
+    let pendingCompChunks: Uint8Array[] = [];
+    let pendingCompBytes = 0;
+    let csz = 0;
+
+    const flushCompPending = () => {
+      if (pendingCompChunks.length === 0) return;
+      compBlobs.push(new Blob(pendingCompChunks as BlobPart[]));
+      pendingCompChunks = [];
+      pendingCompBytes = 0;
+    };
+
+    const readerPromise = (async () => {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const copy = new Uint8Array(value.byteLength);
+          copy.set(value);
+          pendingCompChunks.push(copy);
+          pendingCompBytes += copy.byteLength;
+          csz += copy.byteLength;
+          if (pendingCompBytes >= 2 * 1024 * 1024) {
+            flushCompPending();
+          }
+        }
+      }
+      flushCompPending();
+    })();
+
+    let crc = 0xffffffff;
+    let usz = 0;
+    const writeTextToDeflate = async (text: string) => {
+      if (!text) return;
+      const bytes = enc.encode(text);
+      crc = updateCrc32(crc, bytes);
+      usz += bytes.byteLength;
+      const SLICE = 524288;
+      for (let off = 0; off < bytes.byteLength; off += SLICE) {
+        const sub = bytes.subarray(off, Math.min(off + SLICE, bytes.byteLength));
+        const copy = new Uint8Array(sub.byteLength);
+        copy.set(sub);
+        await writer.ready;
+        await writer.write(copy);
+      }
+    };
+
+    const excludedColIndices = new Set<number>();
+    let headerMaxCol = 0;
+    let outRowNum = 0;
+    let outRowBuf = '';
+    let maxColSeen = 0;
+
+    try {
+      const sheetPrefix =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:Z${Math.max(keptRowEstimate, 1)}"/>` +
+        '<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>' +
+        '<selection pane="bottomRight" activeCell="B2" sqref="B2"/></sheetView></sheetViews>' +
+        '<cols><col min="1" max="1" width="18" customWidth="1"/></cols>' +
+        '<sheetData>';
+
+      await writeTextToDeflate(sheetPrefix);
+
+      const ok = await streamCsvRows(
+        csvFile,
+        async (rowIndex, fields) => {
+          const enriched = enrichedByRowNum.get(rowIndex);
+          const isRowHeader = explicitHeaderRowIdx !== null ? rowIndex === explicitHeaderRowIdx : rowIndex === 0;
+          const hasDnd = Boolean(!isRowHeader && enriched && (enriched.aa || enriched.ab || enriched.ac || enriched.ad));
+          if (hasDnd) return;
+
+          const keptCells = new Map<number, string>();
+          let rowMaxCol = headerMaxCol;
+          let rowHasAnyData = false;
+
+          for (let c = 0; c < fields.length; c++) {
+            const val = (fields[c] ?? '').trim();
+            if (!val) continue;
+            if (isRowHeader) {
+              if (isUnnecessaryMainCohortColHeader(val)) {
+                excludedColIndices.add(c);
+                continue;
+              }
+              if (c > headerMaxCol) headerMaxCol = c;
+            } else if (excludedColIndices.has(c)) {
+              continue;
+            }
+            rowHasAnyData = true;
+            keptCells.set(c, val);
+            if (c > rowMaxCol) rowMaxCol = c;
+          }
+
+          if (!isRowHeader && !rowHasAnyData) return;
+
+          outRowNum += 1;
+          const fillEndCol = Math.max(headerMaxCol, rowMaxCol);
+          if (fillEndCol > maxColSeen) maxColSeen = fillEndCol;
+
+          const blankXf = isRowHeader ? stylesManager.headerXfId : stylesManager.lookupCellXfId;
+          const dataBorderXf = stylesManager.getBorderedXf(0, false);
+          const intBorderXf = stylesManager.getBorderedXf(0, true);
+
+          const rowParts: string[] = [];
+          for (let c = 0; c <= fillEndCol; c++) {
+            if (excludedColIndices.has(c)) continue;
+            const colLetter = indexToColLetters(c);
+            const val = keptCells.get(c);
+            if (val === undefined) {
+              rowParts.push(`<c r="${colLetter}${outRowNum}" s="${blankXf}"/>`);
+            } else if (isRowHeader) {
+              rowParts.push(`<c r="${colLetter}${outRowNum}" t="inlineStr" s="${stylesManager.headerXfId}"><is><t>${escapeXmlText(val)}</t></is></c>`);
+            } else if (c === 0 && /^(0|[1-9]\d{0,14})$/.test(val)) {
+              rowParts.push(`<c r="${colLetter}${outRowNum}" s="${intBorderXf}"><v>${val}</v></c>`);
+            } else if (c > 0 && /^-?(0|[1-9]\d{0,11})(\.\d+)?$/.test(val)) {
+              rowParts.push(`<c r="${colLetter}${outRowNum}" s="${dataBorderXf}"><v>${val}</v></c>`);
+            } else {
+              rowParts.push(`<c r="${colLetter}${outRowNum}" t="inlineStr" s="${dataBorderXf}"><is><t>${escapeXmlText(val)}</t></is></c>`);
+            }
+          }
+
+          outRowBuf += `<row r="${outRowNum}">${rowParts.join('')}</row>`;
+          if (outRowBuf.length >= 262144) {
+            await writeTextToDeflate(outRowBuf);
+            outRowBuf = '';
+          }
+        },
+        frac => {
+          if (onProgress) onProgress(`Converting CSV to main_cohort (${Math.round(frac * 100)}%)...`);
+        }
+      );
+
+      if (!ok) {
+        try { await writer.abort(); } catch { /* ignore */ }
+        await readerPromise.catch(() => {});
+        return null;
+      }
+
+      if (outRowBuf) {
+        await writeTextToDeflate(outRowBuf);
+        outRowBuf = '';
+      }
+      await writeTextToDeflate('</sheetData></worksheet>');
+      await writer.close();
+      await readerPromise;
+
+      const sbuBytes = buildSbuYearSummarySheetXml(enrichedRows, stylesManager, reportDateLabel);
+      const dndData = buildDndTabData();
+      const dndBytes = await buildDndSheetXml(
+        dndData.headers,
+        dndData.dndRows,
+        dndData.acqRows,
+        dndData.retRows,
+        dndData.orderedRows,
+        stylesManager.headerXfId,
+        stylesManager.intDataXfId
+      );
+      const stylesBytes = enc.encode(stylesManager.finalize());
+
+      const contentTypesBytes = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+          '<Default Extension="xml" ContentType="application/xml"/>' +
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+          '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+          '<Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+          '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+          '</Types>'
+      );
+      const rootRelsBytes = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+          '</Relationships>'
+      );
+      const wbRelsBytes = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+          '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>' +
+          '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>' +
+          '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+          '</Relationships>'
+      );
+      const wbXmlBytes = enc.encode(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+          '<bookViews><workbookView activeTab="0" xWindow="0" yWindow="0" windowWidth="28800" windowHeight="12300"/></bookViews>' +
+          '<sheets>' +
+          '<sheet name="main_cohort" sheetId="1" r:id="rId1"/>' +
+          '<sheet name="SBU Year Summary" sheetId="2" r:id="rId2"/>' +
+          '<sheet name="Dnd" sheetId="3" r:id="rId3"/>' +
+          '</sheets>' +
+          '<calcPr fullCalcOnLoad="1"/>' +
+          '</workbook>'
+      );
+
+      const mainItem: ZipOutItem = {
+        versionMade: 20,
+        versionNeed: 20,
+        flags: 0,
+        method: 8,
+        modTime: 0,
+        modDate: 0x0021,
+        crc32: (crc ^ 0xffffffff) >>> 0,
+        usz,
+        csz,
+        intAttr: 0,
+        extAttr: 0,
+        nameBytes: enc.encode('xl/worksheets/sheet1.xml'),
+        dataParts: compBlobs,
+      };
+
+      const items: ZipOutItem[] = [
+        await makeZipOutItemFromBytes('[Content_Types].xml', contentTypesBytes),
+        await makeZipOutItemFromBytes('_rels/.rels', rootRelsBytes),
+        await makeZipOutItemFromBytes('xl/_rels/workbook.xml.rels', wbRelsBytes),
+        await makeZipOutItemFromBytes('xl/workbook.xml', wbXmlBytes),
+        await makeZipOutItemFromBytes('xl/styles.xml', stylesBytes),
+        mainItem,
+        await makeZipOutItemFromBytes('xl/worksheets/sheet2.xml', sbuBytes),
+        await makeZipOutItemFromBytes('xl/worksheets/sheet3.xml', dndBytes),
+      ];
+
+      if (onProgress) onProgress('Finalizing .xlsx archive...');
+      return buildZipBlobFromItems(items);
+    } catch {
+      try { await writer.abort(); } catch { /* ignore */ }
+      await readerPromise.catch(() => {});
+      return null;
+    }
+  };
+
+  const exportSingleMainCohortFile = async (target: {
+    file: StoredFile;
+    enrichedRows: MainCohortEnrichedRow[];
+    reportDateLabel: string;
+  }) => {
+    const { file, enrichedRows, reportDateLabel } = target;
+    const sheetName = file.mainCohortSheetName!;
+    const exportFileName = file.fileName.toLowerCase().endsWith('.xlsx')
+      ? file.fileName
+      : `${file.fileName.replace(/\.[^/.]+$/, '')}.xlsx`;
+
+    if (file.fileName.toLowerCase().endsWith('.csv') && file.mainCohortFileObj) {
+      const csvXlsxBlob = await buildXlsxFromCsvMainCohort(
+        file.mainCohortFileObj,
+        enrichedRows,
+        reportDateLabel,
+        msg => setLoadingProgress(`${file.fileName}: ${msg}`)
+      );
+      if (csvXlsxBlob) {
+        triggerBlobDownload(csvXlsxBlob, exportFileName);
+        return;
+      }
+    }
+
+    const zipSource: ZipSource | undefined = file.mainCohortFileObj ?? file.mainCohortBuffer;
+    if (!zipSource) {
+      throw new Error(`Source file data missing for "${file.fileName}". Please re-upload the file.`);
+    }
+
+    if (!file.fileName.toLowerCase().endsWith('.csv')) {
+      const patchedBlob = await patchMainCohortZipDirectly(
+        zipSource,
+        sheetName,
+        enrichedRows,
+        reportDateLabel,
+        msg => setLoadingProgress(`${file.fileName}: ${msg}`)
+      );
+      if (patchedBlob) {
+        triggerBlobDownload(patchedBlob, exportFileName);
+        return;
+      }
+    }
+
+    // Fallback for legacy .xls or browsers without CompressionStream/DecompressionStream
+    const fallbackBuf = file.mainCohortBuffer ?? (file.mainCohortFileObj ? await file.mainCohortFileObj.arrayBuffer() : null);
+    if (!fallbackBuf) {
+      throw new Error(`Unable to read "${file.fileName}".`);
+    }
+    const wb = readWorkbookSafely(fallbackBuf, true);
+    const resolvedSheetName = wb.Sheets[sheetName]?.['!ref'] ? sheetName : wb.SheetNames[0];
+    const ws = resolvedSheetName ? wb.Sheets[resolvedSheetName] : undefined;
+    if (!ws || !ws['!ref']) {
+      throw new Error(`Sheet "${sheetName}" not found in workbook.`);
+    }
+
+    const currentRange = XLSX.utils.decode_range(ws['!ref'] || 'A1');
+    let maxRow = currentRange.e.r;
+
+    const removedRowIndices = new Set<number>();
+    for (let i = 0; i < enrichedRows.length; i++) {
+      const row = enrichedRows[i];
+      if (row.rowIndex > maxRow) maxRow = row.rowIndex;
+      if (!row.isHeader && (row.aa || row.ab || row.ac || row.ad)) {
+        removedRowIndices.add(row.rowIndex);
+        continue;
+      }
+
+      const colAAddr = XLSX.utils.encode_cell({ r: row.rowIndex, c: 0 });
+      const colACell = ws[colAAddr] as XLSX.CellObject | undefined;
+      if (colACell && colACell.t === 'n' && typeof colACell.v === 'number' && Number.isInteger(colACell.v)) {
+        if (!colACell.z || colACell.z === 'General') {
+          colACell.z = '0';
+        }
+      }
+    }
+
+    // Remove any pre-existing unnecessary DND lookup columns from main_cohort if present
+    const headerRowForDrop = enrichedRows.find(r => r.isHeader)?.rowIndex ?? currentRange.s.r;
+    const dropCols = new Set<number>();
+    for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
+      const hdrCell = ws[XLSX.utils.encode_cell({ r: headerRowForDrop, c })] as XLSX.CellObject | undefined;
+      const hdrVal = extractExactCellText(hdrCell);
+      if (hdrVal && isUnnecessaryMainCohortColHeader(hdrVal)) {
+        dropCols.add(c);
+      }
+    }
+    if (dropCols.size > 0 || removedRowIndices.size > 0) {
+      let writeR = currentRange.s.r;
+      const keptCells: Array<[string, XLSX.CellObject]> = [];
+      for (let r = currentRange.s.r; r <= maxRow; r++) {
+        if (removedRowIndices.has(r)) {
+          for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
+            delete ws[XLSX.utils.encode_cell({ r, c })];
+          }
+          continue;
+        }
+        for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
+          const oldAddr = XLSX.utils.encode_cell({ r, c });
+          const cell = ws[oldAddr] as XLSX.CellObject | undefined;
+          delete ws[oldAddr];
+          if (cell && !dropCols.has(c)) {
+            keptCells.push([XLSX.utils.encode_cell({ r: writeR, c }), cell]);
+          }
+        }
+        writeR++;
+      }
+      for (let i = 0; i < keptCells.length; i++) {
+        ws[keptCells[i][0]] = keptCells[i][1];
+      }
+      while (currentRange.e.c > currentRange.s.c && dropCols.has(currentRange.e.c)) {
+        currentRange.e.c--;
+      }
+      maxRow = Math.max(currentRange.s.r, writeR - 1);
+    }
+
+    currentRange.e.r = maxRow;
+    ws['!ref'] = XLSX.utils.encode_range(currentRange);
+
+    const colCount = currentRange.e.c + 1;
+    ws['!cols'] = Array.from({ length: colCount }, () => ({ wch: 18 }));
+
+    const s = computeSbuYearSummaryData(enrichedRows);
+    const dateHeaderText = `Report Date: ${reportDateLabel}`;
+    const sub2226Label = `${s.sub2226.toLocaleString('en-US')}\n(${s.pct2226}%)`;
+    const sub1721Label = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
+    const sbuAoa: any[][] = [
+      [dateHeaderText],
+      [],
+      ['Last_Served_Year', 'Cohort', 'Ratio', 'Subtotal', 'Female', 'Second_Main_SBU', 'Third_Main_SBU', 'Fourth_Main_SBU'],
+      ...s.yearRows.map(yr => [
+        yr.year,
+        yr.cohort,
+        s.totalCohort > 0 ? Number((yr.cohort / s.totalCohort).toFixed(4)) : 0,
+        yr.year === 2026 ? sub2226Label : yr.year === 2021 ? sub1721Label : undefined,
+        yr.female,
+        yr.secondSbu,
+        yr.thirdSbu,
+        yr.fourthSbu,
+      ]),
+      ['Total', s.totalCohort, s.totalCohort > 0 ? 1 : 0, undefined, s.totalFemale, s.totalSecondSbu, s.totalThirdSbu, s.totalFourthSbu],
+      [],
+      ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Total'],
+      ...s.clmRows.map(clm => [clm.label, clm.y1721, clm.y2226, clm.y1721 + clm.y2226]),
+      ['Total', s.clmTotal1721, s.clmTotal2226, s.clmGrandTotal],
+    ];
+    const sbuWs = XLSX.utils.aoa_to_sheet(sbuAoa);
+    sbuWs['!merges'] = [
+      { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
+      { s: { r: 3, c: 3 }, e: { r: 7, c: 3 } },
+      { s: { r: 8, c: 3 }, e: { r: 12, c: 3 } },
+    ];
+    sbuWs['!cols'] = computeSbuYearSummaryColWidths(s, dateHeaderText).map(wch => ({ wch }));
+    (sbuWs as any)['!views'] = [{ showGridLines: false }];
+
+    const dndData = buildDndTabData();
+    const maxDndRows = Math.max(
+      dndData.dndRows.length,
+      dndData.acqRows.length,
+      dndData.retRows.length,
+      dndData.orderedRows.length
+    );
+    const toNumOrStr = (val: string): number | string => {
+      const trimmed = val.trim();
+      if (/^(0|[1-9]\d{0,14})$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isSafeInteger(num)) return num;
+      }
+      return trimmed;
+    };
+    const dndAoa: any[][] = [dndData.headers];
+    for (let i = 0; i < maxDndRows; i++) {
+      dndAoa.push([
+        dndData.dndRows[i] ? toNumOrStr(dndData.dndRows[i].msisdn) : undefined,
+        dndData.acqRows[i] ? toNumOrStr(dndData.acqRows[i].msisdn) : undefined,
+        dndData.retRows[i] ? toNumOrStr(dndData.retRows[i].msisdn) : undefined,
+        dndData.orderedRows[i] ? toNumOrStr(dndData.orderedRows[i].msisdn) : undefined,
+      ]);
+    }
+    const dndWs = XLSX.utils.aoa_to_sheet(dndAoa);
+    dndWs['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
+
+    // Enforce exact 3 tabs: main_cohort, SBU Year Summary, Dnd and clean stale workbook metadata
+    wb.SheetNames = ['main_cohort', 'SBU Year Summary', 'Dnd'];
+    wb.Sheets = {
+      main_cohort: ws,
+      'SBU Year Summary': sbuWs,
+      Dnd: dndWs,
+    };
+    if (wb.Workbook) {
+      wb.Workbook.Sheets = wb.SheetNames.map(name => ({ name, Hidden: 0 }));
+      delete wb.Workbook.Names;
+    }
+
+    setLoadingProgress(`Applying formatting & compressing ${exportFileName}...`);
+    const xlsxBytes = await recompressWorkbookZip(wb, 'main_cohort', enrichedRows, reportDateLabel);
+    triggerBlobDownload(xlsxBytes, exportFileName);
+  };
+
+  const downloadMainCohortExcel = (targetIndex?: number) => {
     setNoticeMsg(null);
     setErrorMsg(null);
 
-    if (!mainCohortFile?.mainCohortBuffer || !mainCohortFile.mainCohortSheetName) {
+    const validItems = mainCohortPerFile.filter(
+      item => (item.file.mainCohortFileObj || item.file.mainCohortBuffer) && item.file.mainCohortSheetName
+    );
+    if (validItems.length === 0) {
       setNoticeMsg({
         type: 'warning',
-        text: 'Please upload a "Main Cohort On..." Excel file containing a "main_cohort" tab first.'
+        text: 'Please upload a Lead Raw Excel file containing a "main_cohort" tab first.'
       });
       return;
     }
 
+    const targets =
+      targetIndex !== undefined
+        ? (validItems[targetIndex] ? [validItems[targetIndex]] : [validItems[0]])
+        : validItems;
+
     setIsLoading(true);
-    setLoadingProgress(`Enriching ${mainCohortFile.fileName} (main_cohort, SBU Year Summary & Dnd)...`);
+    setLoadingProgress(
+      targets.length > 1
+        ? `Enriching ${targets.length} Lead Raw files (main_cohort, SBU Year Summary & Dnd)...`
+        : `Enriching ${targets[0].file.fileName} (main_cohort, SBU Year Summary & Dnd)...`
+    );
     setTimeout(async () => {
       try {
-        const sheetName = mainCohortFile.mainCohortSheetName!;
-        const exportFileName = mainCohortFile.fileName.toLowerCase().endsWith('.xlsx')
-          ? mainCohortFile.fileName
-          : `${mainCohortFile.fileName.replace(/\.[^/.]+$/, '')}.xlsx`;
-
-        const patchedBytes = await patchMainCohortZipDirectly(
-          mainCohortFile.mainCohortBuffer!,
-          sheetName,
-          mainCohortEnrichedRows,
-          mainCohortReportDateLabel
-        );
-        if (patchedBytes) {
-          triggerBlobDownload(patchedBytes, exportFileName);
-          return;
-        }
-
-        // Fallback for legacy .xls or browsers without CompressionStream/DecompressionStream
-        const wb = readWorkbookSafely(mainCohortFile.mainCohortBuffer!, true);
-        const ws = wb.Sheets[sheetName];
-        if (!ws) {
-          throw new Error(`Sheet "${sheetName}" not found in workbook.`);
-        }
-
-        const currentRange = XLSX.utils.decode_range(ws['!ref'] || 'A1');
-        let maxRow = currentRange.e.r;
-
-        const removedRowIndices = new Set<number>();
-        for (let i = 0; i < mainCohortEnrichedRows.length; i++) {
-          const row = mainCohortEnrichedRows[i];
-          if (row.rowIndex > maxRow) maxRow = row.rowIndex;
-          if (!row.isHeader && (row.aa || row.ab || row.ac || row.ad)) {
-            removedRowIndices.add(row.rowIndex);
-            continue;
-          }
-
-          const colAAddr = XLSX.utils.encode_cell({ r: row.rowIndex, c: 0 });
-          const colACell = ws[colAAddr] as XLSX.CellObject | undefined;
-          if (colACell && colACell.t === 'n' && typeof colACell.v === 'number' && Number.isInteger(colACell.v)) {
-            if (!colACell.z || colACell.z === 'General') {
-              colACell.z = '0';
-            }
+        for (let i = 0; i < targets.length; i++) {
+          setLoadingProgress(
+            targets.length > 1
+              ? `Exporting ${i + 1} of ${targets.length}: ${targets[i].file.fileName}...`
+              : `Enriching ${targets[i].file.fileName} (main_cohort, SBU Year Summary & Dnd)...`
+          );
+          await exportSingleMainCohortFile(targets[i]);
+          if (i < targets.length - 1) {
+            await new Promise<void>(r => setTimeout(r, 250));
           }
         }
-
-        // Remove any pre-existing unnecessary DND lookup columns from main_cohort if present
-        const headerRowForDrop = mainCohortEnrichedRows.find(r => r.isHeader)?.rowIndex ?? currentRange.s.r;
-        const dropCols = new Set<number>();
-        for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
-          const hdrCell = ws[XLSX.utils.encode_cell({ r: headerRowForDrop, c })] as XLSX.CellObject | undefined;
-          const hdrVal = extractExactCellText(hdrCell);
-          if (hdrVal && isUnnecessaryMainCohortColHeader(hdrVal)) {
-            dropCols.add(c);
-          }
-        }
-        if (dropCols.size > 0 || removedRowIndices.size > 0) {
-          let writeR = currentRange.s.r;
-          const keptCells: Array<[string, XLSX.CellObject]> = [];
-          for (let r = currentRange.s.r; r <= maxRow; r++) {
-            if (removedRowIndices.has(r)) {
-              for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
-                delete ws[XLSX.utils.encode_cell({ r, c })];
-              }
-              continue;
-            }
-            for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
-              const oldAddr = XLSX.utils.encode_cell({ r, c });
-              const cell = ws[oldAddr] as XLSX.CellObject | undefined;
-              delete ws[oldAddr];
-              if (cell && !dropCols.has(c)) {
-                keptCells.push([XLSX.utils.encode_cell({ r: writeR, c }), cell]);
-              }
-            }
-            writeR++;
-          }
-          for (let i = 0; i < keptCells.length; i++) {
-            ws[keptCells[i][0]] = keptCells[i][1];
-          }
-          while (currentRange.e.c > currentRange.s.c && dropCols.has(currentRange.e.c)) {
-            currentRange.e.c--;
-          }
-          maxRow = Math.max(currentRange.s.r, writeR - 1);
-        }
-
-        currentRange.e.r = maxRow;
-        ws['!ref'] = XLSX.utils.encode_range(currentRange);
-
-        const colCount = currentRange.e.c + 1;
-        ws['!cols'] = Array.from({ length: colCount }, () => ({ wch: 18 }));
-
-        const s = computeSbuYearSummaryData(mainCohortEnrichedRows);
-        const dateHeaderText = `Report Date: ${mainCohortReportDateLabel}`;
-        const sub2226Label = `${s.sub2226.toLocaleString('en-US')}\n(${s.pct2226}%)`;
-        const sub1721Label = `${s.sub1721.toLocaleString('en-US')}\n(${s.pct1721}%)`;
-        const sbuAoa: any[][] = [
-          [dateHeaderText],
-          [],
-          ['Last_Served_Year', 'Cohort', 'Ratio', 'Subtotal', 'Female', 'Second_Main_SBU', 'Third_Main_SBU', 'Fourth_Main_SBU'],
-          ...s.yearRows.map(yr => [
-            yr.year,
-            yr.cohort,
-            s.totalCohort > 0 ? Number((yr.cohort / s.totalCohort).toFixed(4)) : 0,
-            yr.year === 2026 ? sub2226Label : yr.year === 2021 ? sub1721Label : undefined,
-            yr.female,
-            yr.secondSbu,
-            yr.thirdSbu,
-            yr.fourthSbu,
-          ]),
-          ['Total', s.totalCohort, s.totalCohort > 0 ? 1 : 0, undefined, s.totalFemale, s.totalSecondSbu, s.totalThirdSbu, s.totalFourthSbu],
-          [],
-          ['CLM_Mapping', '2017 - 2021', '2022 - 2026', 'Total'],
-          ...s.clmRows.map(clm => [clm.label, clm.y1721, clm.y2226, clm.y1721 + clm.y2226]),
-          ['Total', s.clmTotal1721, s.clmTotal2226, s.clmGrandTotal],
-        ];
-        const sbuWs = XLSX.utils.aoa_to_sheet(sbuAoa);
-        sbuWs['!merges'] = [
-          { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
-          { s: { r: 3, c: 3 }, e: { r: 7, c: 3 } },
-          { s: { r: 8, c: 3 }, e: { r: 12, c: 3 } },
-        ];
-        sbuWs['!cols'] = computeSbuYearSummaryColWidths(s, dateHeaderText).map(wch => ({ wch }));
-        (sbuWs as any)['!views'] = [{ showGridLines: false }];
-
-        const dndData = buildDndTabData();
-        const maxDndRows = Math.max(
-          dndData.dndRows.length,
-          dndData.acqRows.length,
-          dndData.retRows.length,
-          dndData.orderedRows.length
-        );
-        const toNumOrStr = (val: string): number | string => {
-          const trimmed = val.trim();
-          if (/^(0|[1-9]\d{0,14})$/.test(trimmed)) {
-            const num = Number(trimmed);
-            if (Number.isSafeInteger(num)) return num;
-          }
-          return trimmed;
-        };
-        const dndAoa: any[][] = [dndData.headers];
-        for (let i = 0; i < maxDndRows; i++) {
-          dndAoa.push([
-            dndData.dndRows[i] ? toNumOrStr(dndData.dndRows[i].msisdn) : undefined,
-            dndData.acqRows[i] ? toNumOrStr(dndData.acqRows[i].msisdn) : undefined,
-            dndData.retRows[i] ? toNumOrStr(dndData.retRows[i].msisdn) : undefined,
-            dndData.orderedRows[i] ? toNumOrStr(dndData.orderedRows[i].msisdn) : undefined,
-          ]);
-        }
-        const dndWs = XLSX.utils.aoa_to_sheet(dndAoa);
-        dndWs['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 24 }, { wch: 18 }];
-
-        // Enforce exact 3 tabs: main_cohort, SBU Year Summary, Dnd and clean stale workbook metadata
-        wb.SheetNames = ['main_cohort', 'SBU Year Summary', 'Dnd'];
-        wb.Sheets = {
-          main_cohort: ws,
-          'SBU Year Summary': sbuWs,
-          Dnd: dndWs,
-        };
-        if (wb.Workbook) {
-          wb.Workbook.Sheets = wb.SheetNames.map(name => ({ name, Hidden: 0 }));
-          delete wb.Workbook.Names;
-        }
-
-        setLoadingProgress('Applying formatting & compressing Main Cohort workbook...');
-        const xlsxBytes = await recompressWorkbookZip(wb, 'main_cohort', mainCohortEnrichedRows, mainCohortReportDateLabel);
-        triggerBlobDownload(xlsxBytes, exportFileName);
       } catch (err: any) {
         setErrorMsg('Main Cohort export failed: ' + err.message);
       } finally {
@@ -4800,27 +8635,68 @@ export default function App() {
           </div>
         )}
 
-        {/* STEP 1: Upload .xlsx Files (Part 1: 3 Upload Slots | Part 2: Upload Action & Progress) */}
+        {/* STEP 1: Upload .xlsx / .csv Files (Part 1: 3 Upload Slots | Part 2: Upload Action & Progress) */}
         {activeStep === 1 && (
           <div className="space-y-4">
-            {/* Part 1: 3 Distinct .xlsx Upload Sections */}
+            <input
+              type="file"
+              ref={folderInputRef}
+              onChange={handleFolderSelected}
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+              className="hidden"
+            />
+
+            {/* Part 1: 3 Distinct Upload Sections (Manual Upload + Path-Based Loading) */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-bold text-slate-900">Part 1: Select .xlsx Files</h2>
+                  <h2 className="text-sm font-bold text-slate-900">Part 1: Select .xlsx / .csv Files</h2>
                   <p className="text-xs text-slate-500">
-                    Choose `.xlsx` files across the 3 sections below. Nothing is processed until you click Upload in Part 2.
+                    Use manual file selection or load automatically using configured paths from ⋮ Mapping Settings. Nothing is processed until you click Upload in Part 2.
                   </p>
                 </div>
-                {uploadedFilesMap.size > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={clearAllFiles}
-                    className="text-xs text-rose-600 hover:text-rose-700 font-semibold"
+                    onClick={() => loadSlotFromConfiguredPath('all', false)}
+                    disabled={isLoadingFromPath !== null}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition"
+                    title="Filter and stage files for all slots using configured paths"
                   >
-                    Clear All Uploaded Files
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'all' ? 'animate-spin' : ''}`} />
+                    <span>{cachedFolderFiles.length > 0 ? 'Match All from Folder' : 'Load All from Paths'}</span>
                   </button>
-                )}
+                  {cachedFolderFiles.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => loadSlotFromConfiguredPath('all', true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition"
+                      title={`Currently scanning "${cachedFolderRootName}" (${cachedFolderFiles.length} files). Click to switch folder.`}
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Change Folder</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowMappingModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition"
+                    title="Edit configured file paths in Mapping Settings"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Configure Paths</span>
+                  </button>
+                  {uploadedFilesMap.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearAllFiles}
+                      className="text-xs text-rose-600 hover:text-rose-700 font-semibold px-2 py-1.5"
+                    >
+                      Clear All Uploaded Files
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -4843,11 +8719,11 @@ export default function App() {
                         </div>
                         <div>
                           <h3 className="text-sm font-bold text-slate-900">1. Lead Raw File</h3>
-                          <p className="text-[11px] text-slate-500">Main Cohort workbook (.xlsx only)</p>
+                          <p className="text-[11px] text-slate-500">Main Cohort files (.xlsx / .csv)</p>
                         </div>
                       </div>
                       <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
-                        {pendingSlotFiles.lead.length + uploadedBySlot.lead.length} file
+                        {pendingSlotFiles.lead.length + uploadedBySlot.lead.length} files
                       </span>
                     </div>
 
@@ -4858,23 +8734,81 @@ export default function App() {
                     >
                       <FolderOpen className="w-5 h-5 text-emerald-600" />
                       <span className="text-xs font-semibold text-slate-800">
-                        {pendingSlotFiles.lead.length > 0 ? 'Replace Lead Raw .xlsx' : 'Select Lead Raw .xlsx'}
+                        {pendingSlotFiles.lead.length > 0 ? 'Add More Lead Raw Files' : 'Select Lead Raw Files'}
                       </span>
-                      <span className="text-[11px] text-slate-400">Drag &amp; drop or browse (.xlsx)</span>
+                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx, .csv)</span>
                     </button>
 
                     <input
                       type="file"
                       ref={leadInputRef}
                       onChange={handleSlotFilesSelected('lead')}
-                      accept=".xlsx"
+                      multiple
+                      accept=".xlsx,.csv"
                       className="hidden"
                     />
+
+                    {/* Path-Based Loading Option (Lead Raw) */}
+                    {(() => {
+                      const leadEntries = getSlotConfiguredEntries(slotFilePaths, 'lead');
+                      return (
+                        <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              Path-Based Load {leadEntries.length > 0 ? `(${leadEntries.length})` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowMappingModal(true)}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
+                              title="Add or edit Lead Raw paths in Mapping Settings"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>{leadEntries.length > 0 ? 'Edit Paths' : 'Set Paths'}</span>
+                            </button>
+                          </div>
+                          {leadEntries.length === 0 ? (
+                            <p className="text-[11px] font-mono truncate text-slate-400 italic">
+                              No paths configured (set in ⋮ Mapping Settings)
+                            </p>
+                          ) : (
+                            <div className="max-h-16 overflow-y-auto space-y-0.5 pr-0.5">
+                              {leadEntries.map((p, idx) => (
+                                <p key={`${p}-${idx}`} className="text-[11px] font-mono truncate text-slate-700" title={p}>
+                                  {leadEntries.length > 1 ? `${idx + 1}. ` : ''}{p}
+                                </p>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => loadSlotFromConfiguredPath('lead', false)}
+                              disabled={isLoadingFromPath !== null}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-xs font-semibold transition"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'lead' ? 'animate-spin' : ''}`} />
+                              <span>{leadEntries.length > 1 ? 'Load from Paths' : 'Load from Path'}</span>
+                            </button>
+                            {cachedFolderFiles.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => loadSlotFromConfiguredPath('lead', true)}
+                                className="p-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
+                                title="Choose folder to scan for Lead Raw paths"
+                              >
+                                <FolderOpen className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {pendingSlotFiles.lead.length > 0 && (
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
-                          <span>Selected (Pending Upload)</span>
+                          <span>Selected ({pendingSlotFiles.lead.length})</span>
                           <button
                             type="button"
                             onClick={() => clearPendingSlotFiles('lead')}
@@ -4883,38 +8817,108 @@ export default function App() {
                             Clear
                           </button>
                         </div>
-                        {pendingSlotFiles.lead.map((file, idx) => (
-                          <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                            <span className="font-medium text-indigo-950 truncate">{file.name}</span>
-                            <button
-                              type="button"
-                              onClick={() => removePendingSlotFile('lead', idx)}
-                              className="text-indigo-400 hover:text-rose-600 shrink-0"
-                              title="Remove selection"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ))}
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                          {pendingSlotFiles.lead.map((file, idx) => (
+                            <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openFilePreviewModal({
+                                    title: file.name,
+                                    slotLabel: 'Lead Raw',
+                                    file,
+                                    sizeBytes: file.size,
+                                  })
+                                }
+                                className="font-medium text-indigo-950 hover:text-indigo-700 truncate text-left flex-1"
+                                title="Click to preview file"
+                              >
+                                {file.name}
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFilePreviewModal({
+                                      title: file.name,
+                                      slotLabel: 'Lead Raw',
+                                      file,
+                                      sizeBytes: file.size,
+                                    })
+                                  }
+                                  className="text-indigo-500 hover:text-indigo-700 p-0.5 rounded"
+                                  title="Preview file"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removePendingSlotFile('lead', idx)}
+                                  className="text-indigo-400 hover:text-rose-600 p-0.5 rounded"
+                                  title="Remove selection"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
 
                     {uploadedBySlot.lead.length > 0 && (
                       <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
-                        <span className="text-[11px] font-semibold text-emerald-700 block">Uploaded</span>
-                        {uploadedBySlot.lead.map(([key, stored]) => (
-                          <div key={key} className="bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                            <span className="font-medium text-slate-800 truncate">{stored.fileName}</span>
-                            <button
-                              type="button"
-                              onClick={() => removeFile(key)}
-                              className="text-slate-400 hover:text-rose-600 shrink-0"
-                              title="Remove uploaded file"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ))}
+                        <span className="text-[11px] font-semibold text-emerald-700 block">
+                          Uploaded ({uploadedBySlot.lead.length})
+                        </span>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                          {uploadedBySlot.lead.map(([key, stored]) => (
+                            <div key={key} className="bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openFilePreviewModal({
+                                    title: stored.fileName,
+                                    slotLabel: 'Lead Raw',
+                                    file: stored.rawFileObj ?? stored.mainCohortFileObj,
+                                    stored,
+                                    sizeBytes: (stored.rawFileObj ?? stored.mainCohortFileObj)?.size,
+                                  })
+                                }
+                                className="font-medium text-slate-800 hover:text-emerald-700 truncate text-left flex-1"
+                                title="Click to preview file"
+                              >
+                                {stored.fileName}
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFilePreviewModal({
+                                      title: stored.fileName,
+                                      slotLabel: 'Lead Raw',
+                                      file: stored.rawFileObj ?? stored.mainCohortFileObj,
+                                      stored,
+                                      sizeBytes: (stored.rawFileObj ?? stored.mainCohortFileObj)?.size,
+                                    })
+                                  }
+                                  className="text-emerald-600 hover:text-emerald-800 p-0.5 rounded"
+                                  title="Preview file"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeFile(key)}
+                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
+                                  title="Remove uploaded file"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -4939,7 +8943,7 @@ export default function App() {
                         </div>
                         <div>
                           <h3 className="text-sm font-bold text-slate-900">2. DND</h3>
-                          <p className="text-[11px] text-slate-500">KAM, Metabase, Ordered lists (.xlsx)</p>
+                          <p className="text-[11px] text-slate-500">KAM, Metabase, Ordered lists (.xlsx / .csv)</p>
                         </div>
                       </div>
                       <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
@@ -4954,9 +8958,9 @@ export default function App() {
                     >
                       <FolderOpen className="w-5 h-5 text-indigo-600" />
                       <span className="text-xs font-semibold text-slate-800">
-                        {pendingSlotFiles.dnd.length > 0 ? 'Add More DND .xlsx Files' : 'Select DND .xlsx Files'}
+                        {pendingSlotFiles.dnd.length > 0 ? 'Add More DND Files' : 'Select DND Files'}
                       </span>
-                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx)</span>
+                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx, .csv)</span>
                     </button>
 
                     <input
@@ -4964,9 +8968,66 @@ export default function App() {
                       ref={dndInputRef}
                       onChange={handleSlotFilesSelected('dnd')}
                       multiple
-                      accept=".xlsx"
+                      accept=".xlsx,.csv"
                       className="hidden"
                     />
+
+                    {/* Path-Based Loading Option (DND) */}
+                    {(() => {
+                      const dndEntries = getSlotConfiguredEntries(slotFilePaths, 'dnd');
+                      return (
+                        <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              Path-Based Load {dndEntries.length > 0 ? `(${dndEntries.length})` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowMappingModal(true)}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
+                              title="Add or edit DND paths in Mapping Settings"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>{dndEntries.length > 0 ? 'Edit Paths' : 'Set Paths'}</span>
+                            </button>
+                          </div>
+                          {dndEntries.length === 0 ? (
+                            <p className="text-[11px] font-mono truncate text-slate-400 italic">
+                              No paths configured (set in ⋮ Mapping Settings)
+                            </p>
+                          ) : (
+                            <div className="max-h-16 overflow-y-auto space-y-0.5 pr-0.5">
+                              {dndEntries.map((p, idx) => (
+                                <p key={`${p}-${idx}`} className="text-[11px] font-mono truncate text-slate-700" title={p}>
+                                  {dndEntries.length > 1 ? `${idx + 1}. ` : ''}{p}
+                                </p>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => loadSlotFromConfiguredPath('dnd', false)}
+                              disabled={isLoadingFromPath !== null}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-xs font-semibold transition"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'dnd' ? 'animate-spin' : ''}`} />
+                              <span>{dndEntries.length > 1 ? 'Load from Paths' : 'Load from Path'}</span>
+                            </button>
+                            {cachedFolderFiles.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => loadSlotFromConfiguredPath('dnd', true)}
+                                className="p-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
+                                title="Choose folder to scan for DND paths"
+                              >
+                                <FolderOpen className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {pendingSlotFiles.dnd.length > 0 && (
                       <div className="space-y-1.5">
@@ -4983,15 +9044,46 @@ export default function App() {
                         <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
                           {pendingSlotFiles.dnd.map((file, idx) => (
                             <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-indigo-950 truncate">{file.name}</span>
                               <button
                                 type="button"
-                                onClick={() => removePendingSlotFile('dnd', idx)}
-                                className="text-indigo-400 hover:text-rose-600 shrink-0"
-                                title="Remove selection"
+                                onClick={() =>
+                                  openFilePreviewModal({
+                                    title: file.name,
+                                    slotLabel: 'DND',
+                                    file,
+                                    sizeBytes: file.size,
+                                  })
+                                }
+                                className="font-medium text-indigo-950 hover:text-indigo-700 truncate text-left flex-1"
+                                title="Click to preview file"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                {file.name}
                               </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFilePreviewModal({
+                                      title: file.name,
+                                      slotLabel: 'DND',
+                                      file,
+                                      sizeBytes: file.size,
+                                    })
+                                  }
+                                  className="text-indigo-500 hover:text-indigo-700 p-0.5 rounded"
+                                  title="Preview file"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removePendingSlotFile('dnd', idx)}
+                                  className="text-indigo-400 hover:text-rose-600 p-0.5 rounded"
+                                  title="Remove selection"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -5006,15 +9098,48 @@ export default function App() {
                         <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
                           {uploadedBySlot.dnd.map(([key, stored]) => (
                             <div key={key} className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-slate-800 truncate">{stored.fileName}</span>
                               <button
                                 type="button"
-                                onClick={() => removeFile(key)}
-                                className="text-slate-400 hover:text-rose-600 shrink-0"
-                                title="Remove uploaded file"
+                                onClick={() =>
+                                  openFilePreviewModal({
+                                    title: stored.fileName,
+                                    slotLabel: 'DND',
+                                    file: stored.rawFileObj,
+                                    stored,
+                                    sizeBytes: stored.rawFileObj?.size,
+                                  })
+                                }
+                                className="font-medium text-slate-800 hover:text-indigo-700 truncate text-left flex-1"
+                                title="Click to preview file"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                {stored.fileName}
                               </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFilePreviewModal({
+                                      title: stored.fileName,
+                                      slotLabel: 'DND',
+                                      file: stored.rawFileObj,
+                                      stored,
+                                      sizeBytes: stored.rawFileObj?.size,
+                                    })
+                                  }
+                                  className="text-indigo-600 hover:text-indigo-800 p-0.5 rounded"
+                                  title="Preview file"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeFile(key)}
+                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
+                                  title="Remove uploaded file"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -5042,7 +9167,7 @@ export default function App() {
                         </div>
                         <div>
                           <h3 className="text-sm font-bold text-slate-900">3. Call Details</h3>
-                          <p className="text-[11px] text-slate-500">Dial &amp; Answer logs (.xlsx only)</p>
+                          <p className="text-[11px] text-slate-500">Dial &amp; Answer logs (.xlsx / .csv)</p>
                         </div>
                       </div>
                       <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
@@ -5057,9 +9182,9 @@ export default function App() {
                     >
                       <FolderOpen className="w-5 h-5 text-blue-600" />
                       <span className="text-xs font-semibold text-slate-800">
-                        {pendingSlotFiles.call.length > 0 ? 'Add More Call Details .xlsx' : 'Select Call Details .xlsx'}
+                        {pendingSlotFiles.call.length > 0 ? 'Add More Call Details Files' : 'Select Call Details Files'}
                       </span>
-                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx)</span>
+                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx, .csv)</span>
                     </button>
 
                     <input
@@ -5067,9 +9192,66 @@ export default function App() {
                       ref={callInputRef}
                       onChange={handleSlotFilesSelected('call')}
                       multiple
-                      accept=".xlsx"
+                      accept=".xlsx,.csv"
                       className="hidden"
                     />
+
+                    {/* Path-Based Loading Option (Call Details) */}
+                    {(() => {
+                      const callEntries = getSlotConfiguredEntries(slotFilePaths, 'call');
+                      return (
+                        <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              Path-Based Load {callEntries.length > 0 ? `(${callEntries.length})` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowMappingModal(true)}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
+                              title="Add or edit Call Details paths in Mapping Settings"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>{callEntries.length > 0 ? 'Edit Paths' : 'Set Paths'}</span>
+                            </button>
+                          </div>
+                          {callEntries.length === 0 ? (
+                            <p className="text-[11px] font-mono truncate text-slate-400 italic">
+                              No paths configured (set in ⋮ Mapping Settings)
+                            </p>
+                          ) : (
+                            <div className="max-h-16 overflow-y-auto space-y-0.5 pr-0.5">
+                              {callEntries.map((p, idx) => (
+                                <p key={`${p}-${idx}`} className="text-[11px] font-mono truncate text-slate-700" title={p}>
+                                  {callEntries.length > 1 ? `${idx + 1}. ` : ''}{p}
+                                </p>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => loadSlotFromConfiguredPath('call', false)}
+                              disabled={isLoadingFromPath !== null}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 text-xs font-semibold transition"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'call' ? 'animate-spin' : ''}`} />
+                              <span>{callEntries.length > 1 ? 'Load from Paths' : 'Load from Path'}</span>
+                            </button>
+                            {cachedFolderFiles.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => loadSlotFromConfiguredPath('call', true)}
+                                className="p-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
+                                title="Choose folder to scan for Call Details paths"
+                              >
+                                <FolderOpen className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {pendingSlotFiles.call.length > 0 && (
                       <div className="space-y-1.5">
@@ -5086,15 +9268,46 @@ export default function App() {
                         <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
                           {pendingSlotFiles.call.map((file, idx) => (
                             <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-indigo-950 truncate">{file.name}</span>
                               <button
                                 type="button"
-                                onClick={() => removePendingSlotFile('call', idx)}
-                                className="text-indigo-400 hover:text-rose-600 shrink-0"
-                                title="Remove selection"
+                                onClick={() =>
+                                  openFilePreviewModal({
+                                    title: file.name,
+                                    slotLabel: 'Call Details',
+                                    file,
+                                    sizeBytes: file.size,
+                                  })
+                                }
+                                className="font-medium text-indigo-950 hover:text-blue-700 truncate text-left flex-1"
+                                title="Click to preview file"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                {file.name}
                               </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFilePreviewModal({
+                                      title: file.name,
+                                      slotLabel: 'Call Details',
+                                      file,
+                                      sizeBytes: file.size,
+                                    })
+                                  }
+                                  className="text-blue-600 hover:text-blue-800 p-0.5 rounded"
+                                  title="Preview file"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removePendingSlotFile('call', idx)}
+                                  className="text-indigo-400 hover:text-rose-600 p-0.5 rounded"
+                                  title="Remove selection"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -5109,15 +9322,48 @@ export default function App() {
                         <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
                           {uploadedBySlot.call.map(([key, stored]) => (
                             <div key={key} className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-slate-800 truncate">{stored.fileName}</span>
                               <button
                                 type="button"
-                                onClick={() => removeFile(key)}
-                                className="text-slate-400 hover:text-rose-600 shrink-0"
-                                title="Remove uploaded file"
+                                onClick={() =>
+                                  openFilePreviewModal({
+                                    title: stored.fileName,
+                                    slotLabel: 'Call Details',
+                                    file: stored.rawFileObj,
+                                    stored,
+                                    sizeBytes: stored.rawFileObj?.size,
+                                  })
+                                }
+                                className="font-medium text-slate-800 hover:text-blue-700 truncate text-left flex-1"
+                                title="Click to preview file"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                {stored.fileName}
                               </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFilePreviewModal({
+                                      title: stored.fileName,
+                                      slotLabel: 'Call Details',
+                                      file: stored.rawFileObj,
+                                      stored,
+                                      sizeBytes: stored.rawFileObj?.size,
+                                    })
+                                  }
+                                  className="text-blue-600 hover:text-blue-800 p-0.5 rounded"
+                                  title="Preview file"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeFile(key)}
+                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
+                                  title="Remove uploaded file"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -5135,10 +9381,10 @@ export default function App() {
                   <h2 className="text-sm font-bold text-slate-900">Part 2: Upload &amp; Parse Files</h2>
                   <p className="text-xs text-slate-500">
                     {totalPendingCount > 0
-                      ? `${totalPendingCount} .xlsx file${totalPendingCount > 1 ? 's' : ''} staged (Lead: ${pendingSlotFiles.lead.length}, DND: ${pendingSlotFiles.dnd.length}, Call Details: ${pendingSlotFiles.call.length})`
+                      ? `${totalPendingCount} file${totalPendingCount > 1 ? 's' : ''} staged (Lead: ${pendingSlotFiles.lead.length}, DND: ${pendingSlotFiles.dnd.length}, Call Details: ${pendingSlotFiles.call.length})`
                       : uploadedFilesMap.size > 0
                         ? `${uploadedFilesMap.size} file${uploadedFilesMap.size > 1 ? 's' : ''} currently loaded and ready for Step 2.`
-                        : 'Select .xlsx files in Part 1 above, then click Upload.'}
+                        : 'Select .xlsx or .csv files in Part 1 above, then click Upload.'}
                   </p>
                 </div>
 
@@ -5536,6 +9782,20 @@ export default function App() {
                     </button>
                   </>
                 )}
+
+                {uploadedFilesMap.size > 0 && (
+                  <button
+                    onClick={() => { setActivePreviewTab('uploadedFiles'); setCurrentPage(1); }}
+                    className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                      activePreviewTab === 'uploadedFiles'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    <Eye className="w-4 h-4" />
+                    <span>Uploaded Files ({uploadedFilesMap.size})</span>
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
@@ -5581,28 +9841,72 @@ export default function App() {
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={!mainCohortFile || isLoading}
-                        onClick={() => {
-                          setShowExportDropdown(false);
-                          downloadMainCohortExcel();
-                        }}
-                        className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition flex items-start gap-2.5"
-                      >
-                        <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-slate-800 truncate">
-                            {mainCohortFile ? mainCohortFile.fileName : 'Main Cohort File (Not uploaded)'}
-                          </p>
-                          <p className="text-[11px] text-slate-500">
-                            {mainCohortFile
-                              ? 'main_cohort, SBU Year Summary & Dnd (.xlsx)'
-                              : 'Upload Lead Raw File in Step 1 first'}
-                          </p>
+                      {mainCohortPerFile.length === 0 ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled
+                          className="w-full px-3.5 py-2.5 text-left opacity-40 cursor-not-allowed flex items-start gap-2.5"
+                        >
+                          <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-800 truncate">
+                              Main Cohort File (Not uploaded)
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              Upload Lead Raw File in Step 1 first
+                            </p>
+                          </div>
+                        </button>
+                      ) : (
+                        <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                          {mainCohortPerFile.length > 1 && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={isLoading}
+                              onClick={() => {
+                                setShowExportDropdown(false);
+                                downloadMainCohortExcel();
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left bg-emerald-50/60 hover:bg-emerald-100/70 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-start gap-2.5"
+                            >
+                              <Download className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold text-emerald-900 truncate">
+                                  Export All Lead Raw Files ({mainCohortPerFile.length})
+                                </p>
+                                <p className="text-[11px] text-emerald-700">
+                                  Download all enriched Main Cohort workbooks
+                                </p>
+                              </div>
+                            </button>
+                          )}
+                          {mainCohortPerFile.map((item, idx) => (
+                            <button
+                              key={`${item.file.fileName}-${idx}`}
+                              type="button"
+                              role="menuitem"
+                              disabled={isLoading}
+                              onClick={() => {
+                                setShowExportDropdown(false);
+                                downloadMainCohortExcel(idx);
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-start gap-2.5"
+                            >
+                              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-slate-800 truncate">
+                                  {item.file.fileName}
+                                </p>
+                                <p className="text-[11px] text-slate-500">
+                                  main_cohort, SBU Year Summary &amp; Dnd (.xlsx)
+                                </p>
+                              </div>
+                            </button>
+                          ))}
                         </div>
-                      </button>
+                      )}
 
                       <button
                         type="button"
@@ -5635,7 +9939,124 @@ export default function App() {
             </div>
 
         {/* 6. Preview Data */}
-        {activePreviewTab === 'sbuSummary' ? (
+        {activePreviewTab === 'uploadedFiles' ? (
+          <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Uploaded File Preview</h3>
+                <p className="text-xs text-slate-500">
+                  Select any uploaded file to inspect its raw sheets and first 100 rows.
+                </p>
+              </div>
+              {previewState.rows.length > 0 && (
+                <span className="text-xs font-medium text-slate-500">
+                  Showing {previewState.rows.length} rows{previewState.truncated ? ' (first 100)' : ''}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => {
+                const slotLabel =
+                  stored.uploadSlot === 'lead' || stored.isMainCohort
+                    ? 'Lead Raw'
+                    : stored.uploadSlot === 'call' || stored.isCohort
+                      ? 'Call Details'
+                      : 'DND';
+                const active = key === selectedRawPreviewKey;
+                const fileSize = (stored.rawFileObj ?? stored.mainCohortFileObj)?.size;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setSelectedRawPreviewKey(key)}
+                    className={`px-3 py-2 rounded-lg border text-xs font-medium transition flex items-center gap-2 ${
+                      active
+                        ? 'bg-indigo-50 border-indigo-500 text-indigo-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold uppercase text-slate-600">
+                      {slotLabel}
+                    </span>
+                    <span className="max-w-[220px] truncate">{stored.fileName}</span>
+                    {fileSize ? (
+                      <span className="text-[10px] text-slate-400">{formatFileSize(fileSize)}</span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            {previewState.sheetNames.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-2">
+                {previewState.sheetNames.map(sName => (
+                  <button
+                    key={sName}
+                    type="button"
+                    onClick={() => {
+                      const stored = uploadedFilesMap.get(selectedRawPreviewKey);
+                      if (stored) {
+                        void loadFilePreviewData({ file: stored.rawFileObj ?? stored.mainCohortFileObj, stored }, sName);
+                      }
+                    }}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
+                      previewState.activeSheetName === sName
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {sName}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {previewState.loading ? (
+              <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-500">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                <span>Loading file preview...</span>
+              </div>
+            ) : previewState.error ? (
+              <div className="p-4 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                {previewState.error}
+              </div>
+            ) : previewState.rows.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-400">
+                No rows found in this sheet.
+              </div>
+            ) : (
+              <div className="overflow-auto max-h-[520px] border border-slate-200 rounded-xl">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-slate-100 z-10">
+                    <tr className="border-b border-slate-200 text-slate-600 font-bold">
+                      <th className="px-3 py-2 w-12 text-center border-r border-slate-200 bg-slate-100">#</th>
+                      {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
+                        <th key={cIdx} className="px-3 py-2 whitespace-nowrap border-r border-slate-200 last:border-r-0">
+                          {indexToColLetters(cIdx)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700">
+                    {previewState.rows.map((row, rIdx) => (
+                      <tr key={rIdx} className={rIdx === 0 ? 'bg-indigo-50/50 font-semibold text-slate-900' : 'hover:bg-slate-50'}>
+                        <td className="px-3 py-1.5 text-center text-[11px] font-semibold text-slate-400 border-r border-slate-100 bg-slate-50/70 tabular-nums">
+                          {rIdx + 1}
+                        </td>
+                        {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
+                          <td key={cIdx} className="px-3 py-1.5 whitespace-nowrap border-r border-slate-100 last:border-r-0 max-w-[260px] truncate" title={row[cIdx] || ''}>
+                            {row[cIdx] || ''}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : activePreviewTab === 'sbuSummary' ? (
           <div className="bg-white rounded-xl border border-slate-200 p-6 overflow-x-auto">
             <div className="inline-block min-w-max space-y-5">
               {/* Row 1: Active Report / Filter Date Header */}
@@ -5845,7 +10266,7 @@ export default function App() {
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-5 border border-slate-200 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-base font-bold text-slate-900">File-to-Status Mapping Settings</h3>
+              <h3 className="text-base font-bold text-slate-900">Mapping &amp; File Path Settings</h3>
               <button
                 onClick={() => setShowMappingModal(false)}
                 className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100"
@@ -5854,65 +10275,172 @@ export default function App() {
               </button>
             </div>
 
-            <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <input
-                  type="text"
-                  placeholder="Keyword"
-                  value={newKeyword}
-                  onChange={(e) => setNewKeyword(e.target.value)}
-                  required
-                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-                <input
-                  type="text"
-                  placeholder="Assigned Status"
-                  value={newStatus}
-                  onChange={(e) => setNewStatus(e.target.value)}
-                  required
-                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    placeholder="Priority"
-                    value={newPriority}
-                    onChange={(e) => setNewPriority(Number(e.target.value))}
-                    required
-                    className="w-20 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                  <button
-                    type="submit"
-                    className="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition"
-                  >
-                    Add
-                  </button>
+            {/* Persistent Configured File Paths (Multiple Paths Per Slot) */}
+            <div className="bg-indigo-50/50 p-4 rounded-xl border border-indigo-200/80 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">Configured File Paths (Multiple Paths · Auto-Saved)</h4>
+                  <p className="text-xs text-slate-500">
+                    Add as many file paths, folder paths, or URLs as needed per slot. Changes save automatically and load immediately.
+                  </p>
                 </div>
+                <button
+                  type="button"
+                  onClick={resetSlotFilePaths}
+                  className="text-xs font-semibold text-rose-600 hover:text-rose-700 shrink-0"
+                >
+                  Clear All Paths
+                </button>
               </div>
-            </form>
 
-            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-              {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
-                <div key={rule.id} className="p-3 flex items-center justify-between hover:bg-slate-50">
-                  <div className="flex items-center gap-3">
-                    <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">
-                      P{rule.priority}
-                    </span>
-                    <div>
-                      <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
-                      <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
+              <div className="space-y-3">
+                {([
+                  {
+                    slot: 'lead' as const,
+                    title: '1. Lead Raw File Paths',
+                    placeholder: 'e.g. C:\\Telesales\\Lead_Raw\\main_cohort.xlsx or Lead_Raw/',
+                  },
+                  {
+                    slot: 'dnd' as const,
+                    title: '2. DND File Paths',
+                    placeholder: 'e.g. C:\\Telesales\\DND\\kam.xlsx or DND/',
+                  },
+                  {
+                    slot: 'call' as const,
+                    title: '3. Call Details File Paths',
+                    placeholder: 'e.g. C:\\Telesales\\Call_Details\\ or call_details.xlsx',
+                  },
+                ]).map(({ slot, title, placeholder }) => {
+                  const rows = slotFilePaths[slot];
+                  const activeCount = getSlotConfiguredEntries(slotFilePaths, slot).length;
+                  return (
+                    <div key={slot} className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-slate-800">{title}</span>
+                          {activeCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700">
+                              {activeCount} {activeCount === 1 ? 'path' : 'paths'}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => addSlotFilePath(slot)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold transition"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Add Path</span>
+                        </button>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {rows.map((pathVal, idx) => (
+                          <div key={`${slot}-path-${idx}`} className="flex items-center gap-1.5">
+                            <span className="w-6 text-center text-[11px] font-semibold text-slate-400 shrink-0">
+                              #{idx + 1}
+                            </span>
+                            <input
+                              type="text"
+                              value={pathVal}
+                              onChange={(e) => updateSlotFilePathAt(slot, idx, e.target.value)}
+                              placeholder={placeholder}
+                              className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => removeSlotFilePathAt(slot, idx)}
+                              className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 shrink-0"
+                              title={rows.length > 1 ? 'Remove path' : 'Clear path'}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMappingModal(false);
+                    setActiveStep(1);
+                    void loadSlotFromConfiguredPath('all', false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Save &amp; Load Configured Paths</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <h4 className="text-sm font-bold text-slate-900">File-to-Status Mapping Rules</h4>
+              <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    placeholder="Keyword"
+                    value={newKeyword}
+                    onChange={(e) => setNewKeyword(e.target.value)}
+                    required
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Assigned Status"
+                    value={newStatus}
+                    onChange={(e) => setNewStatus(e.target.value)}
+                    required
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      placeholder="Priority"
+                      value={newPriority}
+                      onChange={(e) => setNewPriority(Number(e.target.value))}
+                      required
+                      className="w-20 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                    <button
+                      type="submit"
+                      className="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition"
+                    >
+                      Add
+                    </button>
                   </div>
-                  <button
-                    onClick={() => deleteRule(rule.id)}
-                    className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg"
-                    title="Delete rule"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
                 </div>
-              ))}
+              </form>
+
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
+                  <div key={rule.id} className="p-3 flex items-center justify-between hover:bg-slate-50">
+                    <div className="flex items-center gap-3">
+                      <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">
+                        P{rule.priority}
+                      </span>
+                      <div>
+                        <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
+                        <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => deleteRule(rule.id)}
+                      className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg"
+                      title="Delete rule"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-slate-100">
@@ -5921,11 +10449,125 @@ export default function App() {
                 onClick={resetMappingRules}
                 className="px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 rounded-lg"
               >
-                Reset to Defaults
+                Reset Rules to Defaults
               </button>
               <button
                 type="button"
                 onClick={() => setShowMappingModal(false)}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
+              >
+                Save &amp; Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* File Preview Modal (accessible from Step 1 Selected & Uploaded files) */}
+      {previewModalTarget && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-6xl w-full p-5 space-y-4 border border-slate-200 max-h-[90vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-bold uppercase">
+                    {previewModalTarget.slotLabel}
+                  </span>
+                  <h3 className="text-base font-bold text-slate-900 truncate">{previewModalTarget.title}</h3>
+                  {previewModalTarget.sizeBytes ? (
+                    <span className="text-xs font-medium text-slate-400">
+                      ({formatFileSize(previewModalTarget.sizeBytes)})
+                    </span>
+                  ) : null}
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {previewState.loading
+                    ? 'Reading preview rows...'
+                    : `Showing ${previewState.rows.length} rows${previewState.truncated ? ' (first 100 rows)' : ''}`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewModalTarget(null)}
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {previewState.sheetNames.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {previewState.sheetNames.map(sName => (
+                  <button
+                    key={sName}
+                    type="button"
+                    onClick={() =>
+                      void loadFilePreviewData(
+                        { file: previewModalTarget.file, stored: previewModalTarget.stored },
+                        sName
+                      )
+                    }
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
+                      previewState.activeSheetName === sName
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {sName}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+              {previewState.loading ? (
+                <div className="py-16 flex items-center justify-center gap-2 text-sm text-slate-500">
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
+                  <span>Loading file preview...</span>
+                </div>
+              ) : previewState.error ? (
+                <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700">
+                  {previewState.error}
+                </div>
+              ) : previewState.rows.length === 0 ? (
+                <div className="py-12 text-center text-sm text-slate-400">
+                  No previewable rows found in this sheet.
+                </div>
+              ) : (
+                <div className="overflow-auto flex-1 border border-slate-200 rounded-xl">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-100 z-10">
+                      <tr className="border-b border-slate-200 text-slate-600 font-bold">
+                        <th className="px-3 py-2 w-12 text-center border-r border-slate-200 bg-slate-100">#</th>
+                        {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
+                          <th key={cIdx} className="px-3 py-2 whitespace-nowrap border-r border-slate-200 last:border-r-0">
+                            {indexToColLetters(cIdx)}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-slate-700">
+                      {previewState.rows.map((row, rIdx) => (
+                        <tr key={rIdx} className={rIdx === 0 ? 'bg-indigo-50/50 font-semibold text-slate-900' : 'hover:bg-slate-50'}>
+                          <td className="px-3 py-1.5 text-center text-[11px] font-semibold text-slate-400 border-r border-slate-100 bg-slate-50/70 tabular-nums">
+                            {rIdx + 1}
+                          </td>
+                          {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
+                            <td key={cIdx} className="px-3 py-1.5 whitespace-nowrap border-r border-slate-100 last:border-r-0 max-w-[280px] truncate" title={row[cIdx] || ''}>
+                              {row[cIdx] || ''}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end pt-2 border-t border-slate-100 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPreviewModalTarget(null)}
                 className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
               >
                 Close
