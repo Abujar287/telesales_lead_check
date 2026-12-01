@@ -7,7 +7,8 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   FileSpreadsheet, Upload, Download,
   Trash2, FolderOpen, Layers, Settings,
-  AlertCircle, ChevronLeft, ChevronRight, MoreVertical, X, Loader2
+  AlertCircle, ChevronLeft, ChevronRight, MoreVertical, X, Loader2,
+  CheckCircle2, ArrowRight, ArrowLeft, ShieldBan, PhoneCall, ChevronDown
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -66,8 +67,11 @@ interface MainCohortEnrichedRow {
   ad: string;
 }
 
+type UploadSlot = 'lead' | 'dnd' | 'call';
+
 interface StoredFile {
   fileName: string;
+  uploadSlot?: UploadSlot;
   isCohort: boolean;
   isMainCohort?: boolean;
   msisdns?: string[];
@@ -184,12 +188,20 @@ export default function App() {
 
   const [showMappingModal, setShowMappingModal] = useState<boolean>(false);
   const [showMenuDropdown, setShowMenuDropdown] = useState<boolean>(false);
+  const [showExportDropdown, setShowExportDropdown] = useState<boolean>(false);
   const [newKeyword, setNewKeyword] = useState<string>('');
   const [newStatus, setNewStatus] = useState<string>('');
   const [newPriority, setNewPriority] = useState<number>(6);
 
+  const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
+  const [hasSubmitted, setHasSubmitted] = useState<boolean>(false);
+
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
-  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [pendingSlotFiles, setPendingSlotFiles] = useState<Record<UploadSlot, File[]>>({
+    lead: [],
+    dnd: [],
+    call: [],
+  });
   const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
 
   useEffect(() => {
@@ -247,13 +259,19 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<{ type: 'info' | 'warning' | 'success'; text: string } | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const leadInputRef = useRef<HTMLInputElement>(null);
+  const dndInputRef = useRef<HTMLInputElement>(null);
+  const callInputRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setShowMenuDropdown(false);
+      }
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setShowExportDropdown(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -1034,7 +1052,8 @@ export default function App() {
 
   const clearAllFiles = () => {
     setUploadedFilesMap(new Map());
-    setPendingFiles([]);
+    setPendingSlotFiles({ lead: [], dnd: [], call: [] });
+    setHasSubmitted(false);
     setNoticeMsg(null);
     setErrorMsg(null);
     if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary') {
@@ -1043,56 +1062,92 @@ export default function App() {
     }
   };
 
-  const stageSelectedFiles = (fileList: FileList | File[] | null | undefined) => {
+  const stageSlotFiles = (slot: UploadSlot, fileList: FileList | File[] | null | undefined) => {
     if (!fileList || fileList.length === 0) return;
     const incoming = Array.from(fileList);
-    setErrorMsg(null);
-    setPendingFiles(prev => {
-      const next = [...prev];
-      const byNameLower = new Map<string, number>();
-      for (let i = 0; i < next.length; i++) {
-        byNameLower.set(next[i].name.toLowerCase(), i);
+    const validXlsx: File[] = [];
+    const invalidNames: string[] = [];
+
+    for (let i = 0; i < incoming.length; i++) {
+      const f = incoming[i];
+      if (f.name.toLowerCase().endsWith('.xlsx')) {
+        validXlsx.push(f);
+      } else {
+        invalidNames.push(f.name);
       }
-      for (let i = 0; i < incoming.length; i++) {
-        const f = incoming[i];
+    }
+
+    if (invalidNames.length > 0) {
+      setErrorMsg(`Only .xlsx files are supported. Skipped: ${invalidNames.join(', ')}`);
+    } else {
+      setErrorMsg(null);
+    }
+
+    if (validXlsx.length === 0) return;
+
+    setPendingSlotFiles(prev => {
+      if (slot === 'lead') {
+        return { ...prev, lead: [validXlsx[validXlsx.length - 1]] };
+      }
+      const nextSlot = [...prev[slot]];
+      const byNameLower = new Map<string, number>();
+      for (let i = 0; i < nextSlot.length; i++) {
+        byNameLower.set(nextSlot[i].name.toLowerCase(), i);
+      }
+      for (let i = 0; i < validXlsx.length; i++) {
+        const f = validXlsx[i];
         const key = f.name.toLowerCase();
         const existingIdx = byNameLower.get(key);
         if (existingIdx !== undefined) {
-          next[existingIdx] = f;
+          nextSlot[existingIdx] = f;
         } else {
-          byNameLower.set(key, next.length);
-          next.push(f);
+          byNameLower.set(key, nextSlot.length);
+          nextSlot.push(f);
         }
       }
-      return next;
+      return { ...prev, [slot]: nextSlot };
     });
   };
 
-  const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    stageSelectedFiles(e.target.files);
+  const handleSlotFilesSelected = (slot: UploadSlot) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    stageSlotFiles(slot, e.target.files);
     e.target.value = '';
   };
 
-  const removePendingFile = (idx: number) => {
-    setPendingFiles(prev => prev.filter((_, i) => i !== idx));
+  const removePendingSlotFile = (slot: UploadSlot, idx: number) => {
+    setPendingSlotFiles(prev => ({
+      ...prev,
+      [slot]: prev[slot].filter((_, i) => i !== idx),
+    }));
   };
 
-  const clearPendingFiles = () => {
-    setPendingFiles([]);
+  const clearPendingSlotFiles = (slot?: UploadSlot) => {
+    if (slot) {
+      setPendingSlotFiles(prev => ({ ...prev, [slot]: [] }));
+    } else {
+      setPendingSlotFiles({ lead: [], dnd: [], call: [] });
+    }
   };
+
+  const totalPendingCount =
+    pendingSlotFiles.lead.length + pendingSlotFiles.dnd.length + pendingSlotFiles.call.length;
 
   const processPendingUpload = async () => {
-    if (pendingFiles.length === 0) return;
-    const files = pendingFiles;
+    const queued: Array<{ slot: UploadSlot; file: File }> = [
+      ...pendingSlotFiles.lead.map(file => ({ slot: 'lead' as const, file })),
+      ...pendingSlotFiles.dnd.map(file => ({ slot: 'dnd' as const, file })),
+      ...pendingSlotFiles.call.map(file => ({ slot: 'call' as const, file })),
+    ];
+    if (queued.length === 0) return;
 
     setIsLoading(true);
     setUploadProgress(0);
-    setLoadingProgress(`Starting upload of ${files.length} file${files.length > 1 ? 's' : ''}...`);
+    setLoadingProgress(`Starting upload of ${queued.length} .xlsx file${queued.length > 1 ? 's' : ''}...`);
     setErrorMsg(null);
     setNoticeMsg(null);
 
     const yieldFrame = () => new Promise<void>(r => setTimeout(r, 16));
-    const totalBytes = files.reduce((acc, f) => acc + Math.max(f.size, 1), 0) || 1;
+    const totalBytes = queued.reduce((acc, item) => acc + Math.max(item.file.size, 1), 0) || 1;
     let completedBytes = 0;
 
     try {
@@ -1100,10 +1155,11 @@ export default function App() {
       const newMap = new Map(uploadedFilesMap);
       let hasCohortFile = false;
       let hasMainCohortFile = false;
+      let hadFileError = false;
       const dateCache = new Map<string | number, { ymd: string; utc: number } | null>();
 
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
+      for (let i = 0; i < queued.length; i++) {
+        const { slot, file } = queued[i];
         const fileBytes = Math.max(file.size, 1);
         const setFileStageProgress = (fraction: number, message: string) => {
           const pct = Math.min(99, Math.max(0, Math.round(((completedBytes + fileBytes * fraction) / totalBytes) * 100)));
@@ -1111,14 +1167,14 @@ export default function App() {
           setLoadingProgress(message);
         };
 
-        setFileStageProgress(0.05, `Reading file ${i + 1} of ${files.length}: ${file.name}...`);
+        setFileStageProgress(0.05, `Reading file ${i + 1} of ${queued.length}: ${file.name}...`);
         await yieldFrame();
 
         const lowerName = file.name.toLowerCase();
-        const isMcFile = isMainCohortFileName(file.name);
+        const isMcFile = slot === 'lead' || isMainCohortFileName(file.name);
         const data = await file.arrayBuffer();
 
-        setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${files.length}: ${file.name}...`);
+        setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${queued.length}: ${file.name}...`);
         await yieldFrame();
 
         const workbook = readWorkbookSafely(data, isMcFile);
@@ -1127,29 +1183,32 @@ export default function App() {
         setFileStageProgress(0.55, `Extracting records from ${file.name}...`);
         await yieldFrame();
 
-        if (isMainCohortFileName(file.name)) {
+        if (isMcFile) {
           const mcSheetName =
             workbook.SheetNames.find(n => n.trim().toLowerCase() === 'main_cohort') ||
-            workbook.SheetNames.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort');
+            workbook.SheetNames.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort') ||
+            (slot === 'lead' ? workbook.SheetNames[0] : undefined);
 
           if (!mcSheetName) {
             setErrorMsg(`File "${file.name}" does not contain a "main_cohort" tab.`);
+            hadFileError = true;
             completedBytes += fileBytes;
             continue;
           }
 
-          setFileStageProgress(0.75, `Reading main_cohort tab from ${file.name}...`);
+          setFileStageProgress(0.75, `Reading ${mcSheetName} tab from ${file.name}...`);
           await yieldFrame();
 
           const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
           for (const [existingKey, existingStored] of Array.from(newMap.entries())) {
-            if (existingStored.isMainCohort) {
+            if (existingStored.isMainCohort || existingStored.uploadSlot === 'lead') {
               newMap.delete(existingKey);
             }
           }
 
           newMap.set(lowerName, {
             fileName: file.name,
+            uploadSlot: 'lead',
             isCohort: false,
             isMainCohort: true,
             mainCohortSheetName: mcSheetName,
@@ -1158,7 +1217,7 @@ export default function App() {
           });
           hasMainCohortFile = true;
           setFileStageProgress(0.95, `Loaded ${mcRows.length.toLocaleString()} rows from ${file.name}`);
-        } else if (isCohortWorkbook(lowerName, workbook)) {
+        } else if (slot === 'call' || isCohortWorkbook(lowerName, workbook)) {
           hasCohortFile = true;
           setFileStageProgress(0.65, `Parsing Sheet1 for ${file.name}...`);
           await yieldFrame();
@@ -1181,6 +1240,7 @@ export default function App() {
 
           newMap.set(lowerName, {
             fileName: file.name,
+            uploadSlot: 'call',
             isCohort: true,
             cohortRows: s1Rows.concat(s2Rows)
           });
@@ -1192,6 +1252,7 @@ export default function App() {
 
           newMap.set(lowerName, {
             fileName: file.name,
+            uploadSlot: 'dnd',
             isCohort: false,
             msisdns
           });
@@ -1206,7 +1267,7 @@ export default function App() {
       await new Promise<void>(r => setTimeout(r, 180));
 
       setUploadedFilesMap(newMap);
-      setPendingFiles([]);
+      setPendingSlotFiles({ lead: [], dnd: [], call: [] });
       if (hasMainCohortFile) {
         setActivePreviewTab('mainCohort');
         setCurrentPage(1);
@@ -1230,7 +1291,7 @@ export default function App() {
         if (nextCohortRows.length === 0) {
           setNoticeMsg({
             type: 'warning',
-            text: 'Cohort file was loaded, but 0 rows were found in Sheet1 / Sheet2.'
+            text: 'Call Details file was loaded, but 0 rows were found in Sheet1 / Sheet2.'
           });
         } else {
           const diag = getCohortMatchDiagnostic(nextCohortRows, submittedCohortSegments, todayYMD, nextMasterSet);
@@ -1239,6 +1300,14 @@ export default function App() {
           }
         }
       }
+
+      if (!hadFileError && newMap.size > 0) {
+        setNoticeMsg(prev => prev ?? {
+          type: 'success',
+          text: `Uploaded ${queued.length} .xlsx file${queued.length > 1 ? 's' : ''}. Configure DND criteria and click Submit.`
+        });
+        setActiveStep(2);
+      }
     } catch (err: any) {
       console.error(err);
       setErrorMsg('Error processing files: ' + (err.message || 'Unknown error'));
@@ -1246,7 +1315,9 @@ export default function App() {
       setIsLoading(false);
       setUploadProgress(null);
       setLoadingProgress('');
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (leadInputRef.current) leadInputRef.current.value = '';
+      if (dndInputRef.current) dndInputRef.current.value = '';
+      if (callInputRef.current) callInputRef.current.value = '';
     }
   };
 
@@ -1609,21 +1680,21 @@ export default function App() {
     return out;
   }, [mainCohortFile, visibleMainRows, filteredCohortRows, cohortLookupLabels]);
 
-  const mainCohortDataRows = useMemo(
-    () => mainCohortEnrichedRows.filter(r => !r.isHeader),
-    [mainCohortEnrichedRows]
-  );
-
   const dndCheckRemoveCount = useMemo(() => {
     let removed = 0;
-    for (let i = 0; i < mainCohortDataRows.length; i++) {
-      const r = mainCohortDataRows[i];
-      if (r.aa || r.ab || r.ac || r.ad) {
+    for (let i = 0; i < mainCohortEnrichedRows.length; i++) {
+      const r = mainCohortEnrichedRows[i];
+      if (!r.isHeader && (r.aa || r.ab || r.ac || r.ad)) {
         removed++;
       }
     }
     return removed;
-  }, [mainCohortDataRows]);
+  }, [mainCohortEnrichedRows]);
+
+  const mainCohortDataRows = useMemo(
+    () => mainCohortEnrichedRows.filter(r => !r.isHeader && !(r.aa || r.ab || r.ac || r.ad)),
+    [mainCohortEnrichedRows]
+  );
 
   const visibleCohortRows = useMemo(() => {
     if (segmentFilter === 'ALL') return filteredCohortRows;
@@ -1839,6 +1910,7 @@ export default function App() {
       setSubmittedCohortSegments(committed);
       localStorage.setItem('ts_cohort_submitted_segments', JSON.stringify(committed));
       setCurrentPage(1);
+      setHasSubmitted(true);
 
       const diag = getCohortMatchDiagnostic(cohortRows, committed, todayYMD, masterMsisdnSet);
       if (diag) {
@@ -1846,13 +1918,14 @@ export default function App() {
       } else {
         setNoticeMsg({
           type: 'success',
-          text: 'Submitted all Acquisition and Retention date filters.'
+          text: 'DND criteria & date filters applied. Ready to review and export.'
         });
       }
 
       setCalcProgress(100);
       setCalcStatus('Calculation complete');
       await new Promise<void>(r => setTimeout(r, 260));
+      setActiveStep(3);
     } finally {
       setIsCalculating(false);
       setCalcProgress(0);
@@ -3643,7 +3716,8 @@ export default function App() {
     const excludedColIndices = new Set<number>();
     let headerMaxCol = 0;
     let maxEmittedCol = 0;
-    let maxEmittedRow = maxRowNum;
+    let maxEmittedRow = 1;
+    let outRowNum = 0;
 
     const extractCellDisplayText = (openTag: string, inner: string): string => {
       const tTypeM = /\bt=['"]([^'"]+)['"]/i.exec(openTag);
@@ -3693,8 +3767,11 @@ export default function App() {
           enriched &&
           (enriched.aa || enriched.ab || enriched.ac || enriched.ad)
         );
+        if (hasDnd) {
+          continue;
+        }
 
-        const rowCells = new Map<number, string>();
+        const rawRowCells = new Map<number, { openTag: string; inner: string }>();
         let rowMaxCol = headerMaxCol;
         let rowHasAnyData = false;
         let cCursor = 0;
@@ -3746,56 +3823,47 @@ export default function App() {
             headerMaxCol = colIdx;
           }
 
-          const cellCoord = `${indexToColLetters(colIdx)}${rowNum}`;
-          let finalOpenTag = /\br=['"][A-Za-z]+\d+['"]/i.test(openTag)
-            ? openTag.replace(/\br=['"][A-Za-z]+\d+['"]/i, `r="${cellCoord}"`)
-            : openTag.slice(0, -1) + ` r="${cellCoord}">`;
-          const isNumeric =
-            !/\bt=['"](?:s|str|inlineStr|b|e)['"]/.test(finalOpenTag);
-          const sMatch = /\bs=['"](\d+)['"]/.exec(finalOpenTag);
-          const origS = sMatch ? Number(sMatch[1]) : 0;
-
-          if (isRowHeader) {
-            finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.headerXfId);
-          } else if (hasDnd) {
-            const hlXf = stylesInfo.getHighlightXf(origS, colIdx === 0 && isNumeric);
-            finalOpenTag = setCellStyleAttr(finalOpenTag, hlXf);
-          } else {
-            const borderedXf = stylesInfo.getBorderedXf(origS, colIdx === 0 && isNumeric);
-            finalOpenTag = setCellStyleAttr(finalOpenTag, borderedXf);
-          }
-
-          const cellXml = finalOpenTag + inner + '</c>';
-          rowCells.set(colIdx, cellXml);
+          rawRowCells.set(colIdx, { openTag, inner });
           if (colIdx > rowMaxCol) rowMaxCol = colIdx;
         }
 
-        if (!isRowHeader && !hasDnd && !rowHasAnyData) {
+        if (!isRowHeader && !rowHasAnyData) {
           continue;
         }
 
-        if (rowNum > maxEmittedRow) maxEmittedRow = rowNum;
+        outRowNum += 1;
+        if (outRowNum > maxEmittedRow) maxEmittedRow = outRowNum;
 
-        const blankXf = isRowHeader
-          ? stylesInfo.headerXfId
-          : hasDnd
-            ? stylesInfo.highlightLookupXfId
-            : stylesInfo.lookupCellXfId;
+        const blankXf = isRowHeader ? stylesInfo.headerXfId : stylesInfo.lookupCellXfId;
 
         const fillEndCol = Math.max(headerMaxCol, rowMaxCol);
         if (fillEndCol > maxEmittedCol) maxEmittedCol = fillEndCol;
         const rowParts: string[] = [];
         for (let c = 0; c <= fillEndCol; c++) {
           if (excludedColIndices.has(c)) continue;
-          const existingCell = rowCells.get(c);
-          if (existingCell) {
-            rowParts.push(existingCell);
+          const existing = rawRowCells.get(c);
+          if (existing) {
+            const cellCoord = `${indexToColLetters(c)}${outRowNum}`;
+            let finalOpenTag = /\br=['"][A-Za-z]+\d+['"]/i.test(existing.openTag)
+              ? existing.openTag.replace(/\br=['"][A-Za-z]+\d+['"]/i, `r="${cellCoord}"`)
+              : existing.openTag.slice(0, -1) + ` r="${cellCoord}">`;
+            const isNumeric = !/\bt=['"](?:s|str|inlineStr|b|e)['"]/.test(finalOpenTag);
+            const sMatch = /\bs=['"](\d+)['"]/.exec(finalOpenTag);
+            const origS = sMatch ? Number(sMatch[1]) : 0;
+
+            if (isRowHeader) {
+              finalOpenTag = setCellStyleAttr(finalOpenTag, stylesInfo.headerXfId);
+            } else {
+              const borderedXf = stylesInfo.getBorderedXf(origS, c === 0 && isNumeric);
+              finalOpenTag = setCellStyleAttr(finalOpenTag, borderedXf);
+            }
+            rowParts.push(finalOpenTag + existing.inner + '</c>');
           } else {
-            rowParts.push(`<c r="${indexToColLetters(c)}${rowNum}" s="${blankXf}"/>`);
+            rowParts.push(`<c r="${indexToColLetters(c)}${outRowNum}" s="${blankXf}"/>`);
           }
         }
 
-        chunk += `<row r="${rowNum}">${rowParts.join('')}</row>`;
+        chunk += `<row r="${outRowNum}">${rowParts.join('')}</row>`;
 
         if (chunk.length >= 65536) {
           outParts.push(chunk);
@@ -3813,7 +3881,12 @@ export default function App() {
       );
     }
 
-    outParts.push(isEmptySheetData ? '</sheetData>' + suffix : suffix);
+    const updatedSuffix = suffix.replace(
+      /(<autoFilter\b[^>]*\bref=["'])([A-Za-z]+\d+:[A-Za-z]+)\d+(["'][^>]*>)/i,
+      `$1$2${Math.max(maxEmittedRow, 1)}$3`
+    );
+
+    outParts.push(isEmptySheetData ? '</sheetData>' + updatedSuffix : updatedSuffix);
     return outParts.join('');
   };
 
@@ -4513,9 +4586,14 @@ export default function App() {
         const currentRange = XLSX.utils.decode_range(ws['!ref'] || 'A1');
         let maxRow = currentRange.e.r;
 
+        const removedRowIndices = new Set<number>();
         for (let i = 0; i < mainCohortEnrichedRows.length; i++) {
           const row = mainCohortEnrichedRows[i];
           if (row.rowIndex > maxRow) maxRow = row.rowIndex;
+          if (!row.isHeader && (row.aa || row.ab || row.ac || row.ad)) {
+            removedRowIndices.add(row.rowIndex);
+            continue;
+          }
 
           const colAAddr = XLSX.utils.encode_cell({ r: row.rowIndex, c: 0 });
           const colACell = ws[colAAddr] as XLSX.CellObject | undefined;
@@ -4536,15 +4614,33 @@ export default function App() {
             dropCols.add(c);
           }
         }
-        if (dropCols.size > 0) {
-          for (let c of dropCols) {
-            for (let r = currentRange.s.r; r <= maxRow; r++) {
-              delete ws[XLSX.utils.encode_cell({ r, c })];
+        if (dropCols.size > 0 || removedRowIndices.size > 0) {
+          let writeR = currentRange.s.r;
+          const keptCells: Array<[string, XLSX.CellObject]> = [];
+          for (let r = currentRange.s.r; r <= maxRow; r++) {
+            if (removedRowIndices.has(r)) {
+              for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
+                delete ws[XLSX.utils.encode_cell({ r, c })];
+              }
+              continue;
             }
+            for (let c = currentRange.s.c; c <= currentRange.e.c; c++) {
+              const oldAddr = XLSX.utils.encode_cell({ r, c });
+              const cell = ws[oldAddr] as XLSX.CellObject | undefined;
+              delete ws[oldAddr];
+              if (cell && !dropCols.has(c)) {
+                keptCells.push([XLSX.utils.encode_cell({ r: writeR, c }), cell]);
+              }
+            }
+            writeR++;
+          }
+          for (let i = 0; i < keptCells.length; i++) {
+            ws[keptCells[i][0]] = keptCells[i][1];
           }
           while (currentRange.e.c > currentRange.s.c && dropCols.has(currentRange.e.c)) {
             currentRange.e.c--;
           }
+          maxRow = Math.max(currentRange.s.r, writeR - 1);
         }
 
         currentRange.e.r = maxRow;
@@ -4701,6 +4797,42 @@ export default function App() {
   const acquisitionSegments = cohortSegments.filter(s => s.group === 'Acquisition');
   const retentionSegments = cohortSegments.filter(s => s.group === 'Retention');
 
+  const uploadedBySlot = useMemo(() => {
+    const grouped: Record<UploadSlot, Array<[string, StoredFile]>> = {
+      lead: [],
+      dnd: [],
+      call: [],
+    };
+    uploadedFilesMap.forEach((stored, key) => {
+      const slot: UploadSlot =
+        stored.uploadSlot ??
+        (stored.isMainCohort ? 'lead' : stored.isCohort ? 'call' : 'dnd');
+      grouped[slot].push([key, stored]);
+    });
+    return grouped;
+  }, [uploadedFilesMap]);
+
+  const stepsMeta = [
+    {
+      step: 1 as const,
+      title: 'Step 1: Upload',
+      subtitle: `${uploadedFilesMap.size} file${uploadedFilesMap.size === 1 ? '' : 's'} loaded`,
+      done: uploadedFilesMap.size > 0,
+    },
+    {
+      step: 2 as const,
+      title: 'Step 2: DND Criteria & Submit',
+      subtitle: hasSubmitted ? 'Calculated & ready' : 'Configure criteria & dates',
+      done: hasSubmitted,
+    },
+    {
+      step: 3 as const,
+      title: 'Step 3: Export',
+      subtitle: `${summaryStats.allDndUniqueCount.toLocaleString()} DND · ${dndCheckRemoveCount.toLocaleString()} removed`,
+      done: hasSubmitted && uploadedFilesMap.size > 0,
+    },
+  ];
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col">
       {/* Minimal Header */}
@@ -4710,7 +4842,7 @@ export default function App() {
             <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white">
               <FileSpreadsheet className="w-4 h-4" />
             </div>
-            <h1 className="text-base font-bold text-slate-900">MSISDN Deduplicator Pro</h1>
+            <h1 className="text-base font-bold text-slate-900">Telesales Lead Management</h1>
           </div>
 
           <div className="relative" ref={menuRef}>
@@ -4739,6 +4871,54 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Step Navigation Bar Below Header */}
+      <nav aria-label="Workflow steps" className="bg-white border-b border-slate-200 sticky top-14 z-20">
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {stepsMeta.map((item) => {
+              const isActive = activeStep === item.step;
+              return (
+                <button
+                  key={item.step}
+                  type="button"
+                  onClick={() => setActiveStep(item.step)}
+                  className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-left transition ${
+                    isActive
+                      ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
+                      : item.done
+                        ? 'bg-emerald-50/70 border-emerald-200 text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/40'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-100/70'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span
+                      className={`w-7 h-7 rounded-lg text-xs font-bold flex items-center justify-center shrink-0 ${
+                        isActive
+                          ? 'bg-white text-indigo-700'
+                          : item.done
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {item.done && !isActive ? <CheckCircle2 className="w-4 h-4" /> : item.step}
+                    </span>
+                    <div className="min-w-0">
+                      <p className={`text-sm font-bold truncate ${isActive ? 'text-white' : 'text-slate-900'}`}>
+                        {item.title}
+                      </p>
+                      <p className={`text-[11px] truncate ${isActive ? 'text-indigo-100' : 'text-slate-500'}`}>
+                        {item.subtitle}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className={`w-4 h-4 shrink-0 ${isActive ? 'text-indigo-100' : 'text-slate-400'}`} />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </nav>
 
       {/* Loading Overlay */}
       {isLoading && (
@@ -4790,147 +4970,427 @@ export default function App() {
         )}
 
         {errorMsg && (
-          <div className="px-4 py-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-sm flex items-center gap-2.5">
-            <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-500" />
-            <span>{errorMsg}</span>
+          <div className="px-4 py-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-sm flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-500" />
+              <span>{errorMsg}</span>
+            </div>
+            <button onClick={() => setErrorMsg(null)} className="p-1 hover:bg-black/5 rounded" aria-label="Dismiss error">
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 
-        {/* Compact Two-Step File Select & Upload */}
-        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-          <div
-            className="border border-dashed border-slate-300 rounded-xl px-4 py-3 hover:border-indigo-500 transition cursor-pointer bg-slate-50/50 flex flex-wrap items-center justify-between gap-3"
-            onClick={() => fileInputRef.current?.click()}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                stageSelectedFiles(e.dataTransfer.files);
-              }
-            }}
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 bg-indigo-100 text-indigo-600 rounded-lg flex items-center justify-center">
-                <FolderOpen className="w-4 h-4" />
-              </div>
-              <div>
-                <p className="text-sm font-semibold text-slate-800">Select Excel / CSV Files</p>
-                <p className="text-xs text-slate-500">Select multiple files from one or more folders, then click Upload</p>
-              </div>
-            </div>
-            <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition">
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>{pendingFiles.length > 0 ? 'Add More Files' : 'Select Files'}</span>
-            </span>
-          </div>
-
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFilesSelected}
-            multiple
-            accept=".xlsx, .xls, .csv"
-            className="hidden"
-          />
-
-          {pendingFiles.length > 0 && (
-            <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-3 space-y-2.5">
+        {/* STEP 1: Upload .xlsx Files (Part 1: 3 Upload Slots | Part 2: Upload Action & Progress) */}
+        {activeStep === 1 && (
+          <div className="space-y-4">
+            {/* Part 1: 3 Distinct .xlsx Upload Sections */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-indigo-900">
-                  Selected Files ({pendingFiles.length}) — Ready to Upload
-                </span>
-                <div className="flex items-center gap-2.5">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">Part 1: Select .xlsx Files</h2>
+                  <p className="text-xs text-slate-500">
+                    Choose `.xlsx` files across the 3 sections below. Nothing is processed until you click Upload in Part 2.
+                  </p>
+                </div>
+                {uploadedFilesMap.size > 0 && (
                   <button
                     type="button"
-                    onClick={clearPendingFiles}
-                    disabled={isLoading}
-                    className="text-xs text-slate-600 hover:text-rose-600 font-semibold disabled:opacity-50"
+                    onClick={clearAllFiles}
+                    className="text-xs text-rose-600 hover:text-rose-700 font-semibold"
                   >
-                    Clear Selection
+                    Clear All Uploaded Files
                   </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                {/* Slot 1: Lead Raw File */}
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      stageSlotFiles('lead', e.dataTransfer.files);
+                    }
+                  }}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-indigo-400 transition"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                          <FileSpreadsheet className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">1. Lead Raw File</h3>
+                          <p className="text-[11px] text-slate-500">Main Cohort workbook (.xlsx only)</p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                        {pendingSlotFiles.lead.length + uploadedBySlot.lead.length} file
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => leadInputRef.current?.click()}
+                      className="w-full border border-dashed border-slate-300 hover:border-emerald-500 bg-white rounded-xl px-3 py-4 text-center transition cursor-pointer flex flex-col items-center gap-1.5"
+                    >
+                      <FolderOpen className="w-5 h-5 text-emerald-600" />
+                      <span className="text-xs font-semibold text-slate-800">
+                        {pendingSlotFiles.lead.length > 0 ? 'Replace Lead Raw .xlsx' : 'Select Lead Raw .xlsx'}
+                      </span>
+                      <span className="text-[11px] text-slate-400">Drag &amp; drop or browse (.xlsx)</span>
+                    </button>
+
+                    <input
+                      type="file"
+                      ref={leadInputRef}
+                      onChange={handleSlotFilesSelected('lead')}
+                      accept=".xlsx"
+                      className="hidden"
+                    />
+
+                    {pendingSlotFiles.lead.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
+                          <span>Selected (Pending Upload)</span>
+                          <button
+                            type="button"
+                            onClick={() => clearPendingSlotFiles('lead')}
+                            className="text-slate-500 hover:text-rose-600"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        {pendingSlotFiles.lead.map((file, idx) => (
+                          <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-indigo-950 truncate">{file.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => removePendingSlotFile('lead', idx)}
+                              className="text-indigo-400 hover:text-rose-600 shrink-0"
+                              title="Remove selection"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {uploadedBySlot.lead.length > 0 && (
+                      <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
+                        <span className="text-[11px] font-semibold text-emerald-700 block">Uploaded</span>
+                        {uploadedBySlot.lead.map(([key, stored]) => (
+                          <div key={key} className="bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-slate-800 truncate">{stored.fileName}</span>
+                            <button
+                              type="button"
+                              onClick={() => removeFile(key)}
+                              className="text-slate-400 hover:text-rose-600 shrink-0"
+                              title="Remove uploaded file"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Slot 2: DND */}
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      stageSlotFiles('dnd', e.dataTransfer.files);
+                    }
+                  }}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-indigo-400 transition"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                          <ShieldBan className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">2. DND</h3>
+                          <p className="text-[11px] text-slate-500">KAM, Metabase, Ordered lists (.xlsx)</p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                        {pendingSlotFiles.dnd.length + uploadedBySlot.dnd.length} files
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => dndInputRef.current?.click()}
+                      className="w-full border border-dashed border-slate-300 hover:border-indigo-500 bg-white rounded-xl px-3 py-4 text-center transition cursor-pointer flex flex-col items-center gap-1.5"
+                    >
+                      <FolderOpen className="w-5 h-5 text-indigo-600" />
+                      <span className="text-xs font-semibold text-slate-800">
+                        {pendingSlotFiles.dnd.length > 0 ? 'Add More DND .xlsx Files' : 'Select DND .xlsx Files'}
+                      </span>
+                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx)</span>
+                    </button>
+
+                    <input
+                      type="file"
+                      ref={dndInputRef}
+                      onChange={handleSlotFilesSelected('dnd')}
+                      multiple
+                      accept=".xlsx"
+                      className="hidden"
+                    />
+
+                    {pendingSlotFiles.dnd.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
+                          <span>Selected ({pendingSlotFiles.dnd.length})</span>
+                          <button
+                            type="button"
+                            onClick={() => clearPendingSlotFiles('dnd')}
+                            className="text-slate-500 hover:text-rose-600"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                          {pendingSlotFiles.dnd.map((file, idx) => (
+                            <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-indigo-950 truncate">{file.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => removePendingSlotFile('dnd', idx)}
+                                className="text-indigo-400 hover:text-rose-600 shrink-0"
+                                title="Remove selection"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {uploadedBySlot.dnd.length > 0 && (
+                      <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
+                        <span className="text-[11px] font-semibold text-emerald-700 block">
+                          Uploaded ({uploadedBySlot.dnd.length})
+                        </span>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                          {uploadedBySlot.dnd.map(([key, stored]) => (
+                            <div key={key} className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-slate-800 truncate">{stored.fileName}</span>
+                              <button
+                                type="button"
+                                onClick={() => removeFile(key)}
+                                className="text-slate-400 hover:text-rose-600 shrink-0"
+                                title="Remove uploaded file"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Slot 3: Call Details */}
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      stageSlotFiles('call', e.dataTransfer.files);
+                    }
+                  }}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-indigo-400 transition"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+                          <PhoneCall className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">3. Call Details</h3>
+                          <p className="text-[11px] text-slate-500">Dial &amp; Answer logs (.xlsx only)</p>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                        {pendingSlotFiles.call.length + uploadedBySlot.call.length} files
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => callInputRef.current?.click()}
+                      className="w-full border border-dashed border-slate-300 hover:border-blue-500 bg-white rounded-xl px-3 py-4 text-center transition cursor-pointer flex flex-col items-center gap-1.5"
+                    >
+                      <FolderOpen className="w-5 h-5 text-blue-600" />
+                      <span className="text-xs font-semibold text-slate-800">
+                        {pendingSlotFiles.call.length > 0 ? 'Add More Call Details .xlsx' : 'Select Call Details .xlsx'}
+                      </span>
+                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx)</span>
+                    </button>
+
+                    <input
+                      type="file"
+                      ref={callInputRef}
+                      onChange={handleSlotFilesSelected('call')}
+                      multiple
+                      accept=".xlsx"
+                      className="hidden"
+                    />
+
+                    {pendingSlotFiles.call.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
+                          <span>Selected ({pendingSlotFiles.call.length})</span>
+                          <button
+                            type="button"
+                            onClick={() => clearPendingSlotFiles('call')}
+                            className="text-slate-500 hover:text-rose-600"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                          {pendingSlotFiles.call.map((file, idx) => (
+                            <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-indigo-950 truncate">{file.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => removePendingSlotFile('call', idx)}
+                                className="text-indigo-400 hover:text-rose-600 shrink-0"
+                                title="Remove selection"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {uploadedBySlot.call.length > 0 && (
+                      <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
+                        <span className="text-[11px] font-semibold text-emerald-700 block">
+                          Uploaded ({uploadedBySlot.call.length})
+                        </span>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                          {uploadedBySlot.call.map(([key, stored]) => (
+                            <div key={key} className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-slate-800 truncate">{stored.fileName}</span>
+                              <button
+                                type="button"
+                                onClick={() => removeFile(key)}
+                                className="text-slate-400 hover:text-rose-600 shrink-0"
+                                title="Remove uploaded file"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Part 2: Upload Action & Real-Time Progress Indicator */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">Part 2: Upload &amp; Parse Files</h2>
+                  <p className="text-xs text-slate-500">
+                    {totalPendingCount > 0
+                      ? `${totalPendingCount} .xlsx file${totalPendingCount > 1 ? 's' : ''} staged (Lead: ${pendingSlotFiles.lead.length}, DND: ${pendingSlotFiles.dnd.length}, Call Details: ${pendingSlotFiles.call.length})`
+                      : uploadedFilesMap.size > 0
+                        ? `${uploadedFilesMap.size} file${uploadedFilesMap.size > 1 ? 's' : ''} currently loaded and ready for Step 2.`
+                        : 'Select .xlsx files in Part 1 above, then click Upload.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {totalPendingCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => clearPendingSlotFiles()}
+                      disabled={isLoading}
+                      className="px-3.5 py-2 border border-slate-300 hover:border-rose-300 text-slate-600 hover:text-rose-600 rounded-lg text-xs font-semibold transition disabled:opacity-50"
+                    >
+                      Clear Selected
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={processPendingUpload}
-                    disabled={isLoading}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition shadow-xs"
+                    disabled={isLoading || totalPendingCount === 0}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white rounded-lg text-sm font-semibold transition shadow-xs"
                   >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Upload ({pendingFiles.length})</span>
+                    <Upload className="w-4 h-4" />
+                    <span>
+                      {isLoading
+                        ? `Uploading (${uploadProgress ?? 0}%)...`
+                        : totalPendingCount > 0
+                          ? `Upload (${totalPendingCount})`
+                          : 'Upload'}
+                    </span>
                   </button>
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {pendingFiles.map((file, idx) => (
-                  <div
-                    key={`${file.name}-${idx}`}
-                    className="bg-white border border-indigo-200 rounded-lg px-2.5 py-1 flex items-center gap-2 text-xs"
-                  >
-                    <span className="font-medium text-slate-700">{file.name}</span>
+
+                  {uploadedFilesMap.size > 0 && (
                     <button
                       type="button"
-                      onClick={() => removePendingFile(idx)}
-                      className="text-slate-400 hover:text-rose-600 transition"
-                      title="Remove from selection"
+                      onClick={() => setActiveStep(2)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold transition"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <span>Next: DND Criteria</span>
+                      <ArrowRight className="w-4 h-4" />
                     </button>
+                  )}
+                </div>
+              </div>
+
+              {uploadProgress !== null && (
+                <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-indigo-900 truncate">
+                      {loadingProgress || 'Uploading & parsing files...'}
+                    </span>
+                    <span className="font-bold text-indigo-700 tabular-nums shrink-0">
+                      {uploadProgress}%
+                    </span>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {uploadProgress !== null && (
-            <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-indigo-900 truncate">
-                  {loadingProgress || 'Uploading & parsing files...'}
-                </span>
-                <span className="font-bold text-indigo-700 tabular-nums shrink-0">
-                  {uploadProgress}%
-                </span>
-              </div>
-              <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-indigo-200/80">
-                <div
-                  className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
-                  style={{ width: `${uploadProgress}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {uploadedFilesMap.size > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-slate-500">Uploaded:</span>
-                {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => (
-                  <div key={key} className="bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1 flex items-center gap-2 text-xs">
-                    <span className="font-medium text-slate-700">{stored.fileName}</span>
-                    <button
-                      onClick={() => removeFile(key)}
-                      className="text-slate-400 hover:text-rose-600 transition"
-                      title="Remove file"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                  <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-indigo-200/80">
+                    <div
+                      className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                      style={{ width: `${uploadProgress}%` }}
+                    />
                   </div>
-                ))}
-              </div>
-              <button
-                onClick={clearAllFiles}
-                className="text-xs text-rose-600 hover:text-rose-700 font-semibold"
-              >
-                Clear All
-              </button>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        {/* 1. Acquisition, 2. Retention, 4 KPI Cards & 3. Summary + Single Submit Button */}
-        <div className="bg-white rounded-xl border border-slate-200 p-3.5 sm:p-4 space-y-3">
-          <div className="flex flex-col xl:flex-row xl:items-stretch gap-5 xl:gap-8">
-            {/* Left Side: Acquisition & Retention + 4 Summary Cards underneath */}
-            <div className="flex-1 min-w-0 flex flex-col justify-between gap-4">
+        {/* STEP 2: Date Filter & Submit */}
+        {activeStep === 2 && (
+          <div className="space-y-4">
+            {/* 1. Acquisition & 2. Retention Date Filters + Submit Button */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
               <div className="flex flex-col lg:flex-row lg:items-start gap-5 xl:gap-8">
                 {/* 1. Acquisition */}
                 <div className="space-y-1.5 shrink-0">
@@ -5013,241 +5473,347 @@ export default function App() {
                 </div>
               </div>
 
-              {/* 5 KPI Summary Cards under Acquisition & Retention */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                  <p className="text-[11px] font-semibold uppercase text-indigo-600">All DND</p>
-                  <p className="text-xl font-bold text-indigo-600 mt-1 tabular-nums">
-                    {summaryStats.allDndUniqueCount.toLocaleString()}
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">KAM, Metabase, Manual &amp; Recent Ordered</p>
+              {/* Calculation Progress Bar on Submit */}
+              {isCalculating && (
+                <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
+                      <span className="font-semibold text-indigo-900 truncate">
+                        {calcStatus || 'Calculating...'}
+                      </span>
+                    </div>
+                    <span className="font-bold text-indigo-700 tabular-nums shrink-0">
+                      {calcProgress}%
+                    </span>
+                  </div>
+                  <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-indigo-200/80">
+                    <div
+                      className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                      style={{ width: `${calcProgress}%` }}
+                    />
+                  </div>
                 </div>
-                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                  <p className="text-[11px] font-semibold uppercase text-blue-600">Acquisition Called DND</p>
-                  <p className="text-xl font-bold text-blue-600 mt-1 tabular-nums">
-                    {summaryStats.acquisitionCalledCount.toLocaleString()}
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
-                </div>
-                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                  <p className="text-[11px] font-semibold uppercase text-purple-600">Retention Called DND</p>
-                  <p className="text-xl font-bold text-purple-600 mt-1 tabular-nums">
-                    {summaryStats.retentionCalledCount.toLocaleString()}
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
-                </div>
-                <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                  <p className="text-[11px] font-semibold uppercase text-emerald-600">Ordered Customer Count</p>
-                  <p className="text-xl font-bold text-emerald-600 mt-1 tabular-nums">
-                    {summaryStats.orderedCustomerCount.toLocaleString()}
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Ordered MSISDNs</p>
-                </div>
-                <div className="bg-rose-50/60 px-4 py-3 rounded-xl border border-rose-200/80">
-                  <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove Count</p>
-                  <p className="text-xl font-bold text-rose-600 mt-1 tabular-nums">
-                    {dndCheckRemoveCount.toLocaleString()}
-                  </p>
-                  <p className="text-[11px] text-rose-400 mt-0.5 truncate">Removed from Main Cohort</p>
+              )}
+
+              {/* Navigation & Submit Bar */}
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveStep(1)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-sm font-medium transition"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to Upload</span>
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {hasSubmitted && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveStep(3)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 border border-indigo-300 text-indigo-700 hover:bg-indigo-50 rounded-lg text-sm font-semibold transition"
+                    >
+                      <span>View Export Step</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleGlobalSubmit}
+                    disabled={isCalculating}
+                    className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-semibold transition shadow-xs"
+                  >
+                    {isCalculating ? `Calculating (${calcProgress}%)...` : 'Submit'}
+                  </button>
                 </div>
               </div>
             </div>
+          </div>
+        )}
 
-            {/* 3. Summary Table beside Retention */}
-            <div className="space-y-1.5 w-full xl:w-[300px] shrink-0">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">3. Summary</h2>
-              <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50/70">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-100/90 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      <th className="px-3 py-1.5">Source</th>
-                      <th className="px-3 py-1.5 text-right">DND Count</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200/70 text-xs">
-                    <tr className="hover:bg-white/80 transition">
-                      <td className="px-3 py-1.5 font-medium text-slate-700">KAM Tagged Customer</td>
-                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
-                        {summaryStats.kamCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition">
-                      <td className="px-3 py-1.5 font-medium text-slate-700">Metabase DND</td>
-                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
-                        {summaryStats.metabaseCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition">
-                      <td className="px-3 py-1.5 font-medium text-slate-700">Manual Exclude List</td>
-                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
-                        {summaryStats.manualExcludeCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition">
-                      <td className="px-3 py-1.5 font-medium text-slate-700">Recent Ordered Customer</td>
-                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
-                        {summaryStats.recentOrderedCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition bg-indigo-50/40">
-                      <td className="px-3 py-1.5 font-semibold text-indigo-800">Acquisition Called DND</td>
-                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-indigo-700">
+        {/* STEP 3: Summary, Preview Tabs & Export */}
+        {activeStep === 3 && (
+          <div className="space-y-4">
+            {/* Summary KPI Cards + 3. Summary Table */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3.5 sm:p-4 space-y-3">
+              <div className="flex flex-col xl:flex-row xl:items-start gap-5 xl:gap-8">
+                {/* 5 KPI Summary Cards */}
+                <div className="flex-1 min-w-0 flex flex-col justify-start gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">Results Summary &amp; Export</h2>
+                      <p className="text-xs text-slate-500">
+                        Review deduplicated DND metrics, inspect tabs below, and export clean .xlsx workbooks.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveStep(2)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Back to Date Filter</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                    <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                      <p className="text-[11px] font-semibold uppercase text-indigo-600">All DND</p>
+                      <p className="text-xl font-bold text-indigo-600 mt-1 tabular-nums">
+                        {summaryStats.allDndUniqueCount.toLocaleString()}
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">KAM, Metabase, Manual &amp; Recent Ordered</p>
+                    </div>
+                    <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                      <p className="text-[11px] font-semibold uppercase text-blue-600">Acquisition Called DND</p>
+                      <p className="text-xl font-bold text-blue-600 mt-1 tabular-nums">
                         {summaryStats.acquisitionCalledCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition bg-purple-50/40">
-                      <td className="px-3 py-1.5 font-semibold text-purple-800">Retention Called DND</td>
-                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-purple-700">
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
+                    </div>
+                    <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                      <p className="text-[11px] font-semibold uppercase text-purple-600">Retention Called DND</p>
+                      <p className="text-xl font-bold text-purple-600 mt-1 tabular-nums">
                         {summaryStats.retentionCalledCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition bg-emerald-50/40">
-                      <td className="px-3 py-1.5 font-semibold text-emerald-800">Ordered Customer Count</td>
-                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-emerald-700">
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
+                    </div>
+                    <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
+                      <p className="text-[11px] font-semibold uppercase text-emerald-600">Ordered Customer Count</p>
+                      <p className="text-xl font-bold text-emerald-600 mt-1 tabular-nums">
                         {summaryStats.orderedCustomerCount.toLocaleString()}
-                      </td>
-                    </tr>
-                    <tr className="hover:bg-white/80 transition bg-rose-50/50">
-                      <td className="px-3 py-1.5 font-semibold text-rose-800">DND Check Remove Count</td>
-                      <td className="px-3 py-1.5 text-right font-bold tabular-nums text-rose-700">
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Ordered MSISDNs</p>
+                    </div>
+                    <div className="bg-rose-50/60 px-4 py-3 rounded-xl border border-rose-200/80">
+                      <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove Count</p>
+                      <p className="text-xl font-bold text-rose-600 mt-1 tabular-nums">
                         {dndCheckRemoveCount.toLocaleString()}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          {/* Calculation Progress Bar on Submit */}
-          {isCalculating && (
-            <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
-                  <span className="font-semibold text-indigo-900 truncate">
-                    {calcStatus || 'Calculating...'}
-                  </span>
+                      </p>
+                      <p className="text-[11px] text-rose-400 mt-0.5 truncate">Removed from Main Cohort</p>
+                    </div>
+                  </div>
                 </div>
-                <span className="font-bold text-indigo-700 tabular-nums shrink-0">
-                  {calcProgress}%
-                </span>
-              </div>
-              <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-indigo-200/80">
-                <div
-                  className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
-                  style={{ width: `${calcProgress}%` }}
-                />
+
+                {/* 3. Summary Table */}
+                <div className="space-y-1.5 w-full xl:w-[300px] shrink-0">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">3. Summary</h2>
+                  <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50/70">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-100/90 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="px-3 py-1.5">Source</th>
+                          <th className="px-3 py-1.5 text-right">DND Count</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/70 text-xs">
+                        <tr className="hover:bg-white/80 transition">
+                          <td className="px-3 py-1.5 font-medium text-slate-700">KAM Tagged Customer</td>
+                          <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                            {summaryStats.kamCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition">
+                          <td className="px-3 py-1.5 font-medium text-slate-700">Metabase DND</td>
+                          <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                            {summaryStats.metabaseCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition">
+                          <td className="px-3 py-1.5 font-medium text-slate-700">Manual Exclude List</td>
+                          <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                            {summaryStats.manualExcludeCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition">
+                          <td className="px-3 py-1.5 font-medium text-slate-700">Recent Ordered Customer</td>
+                          <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                            {summaryStats.recentOrderedCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition bg-indigo-50/40">
+                          <td className="px-3 py-1.5 font-semibold text-indigo-800">Acquisition Called DND</td>
+                          <td className="px-3 py-1.5 text-right font-bold tabular-nums text-indigo-700">
+                            {summaryStats.acquisitionCalledCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition bg-purple-50/40">
+                          <td className="px-3 py-1.5 font-semibold text-purple-800">Retention Called DND</td>
+                          <td className="px-3 py-1.5 text-right font-bold tabular-nums text-purple-700">
+                            {summaryStats.retentionCalledCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition bg-emerald-50/40">
+                          <td className="px-3 py-1.5 font-semibold text-emerald-800">Ordered Customer Count</td>
+                          <td className="px-3 py-1.5 text-right font-bold tabular-nums text-emerald-700">
+                            {summaryStats.orderedCustomerCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-white/80 transition bg-rose-50/50">
+                          <td className="px-3 py-1.5 font-semibold text-rose-800">DND Check Remove Count</td>
+                          <td className="px-3 py-1.5 text-right font-bold tabular-nums text-rose-700">
+                            {dndCheckRemoveCount.toLocaleString()}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               </div>
             </div>
-          )}
 
-          {/* Single Submit Button below all inputs */}
-          <div className="pt-2.5 border-t border-slate-100 flex justify-end">
-            <button
-              type="button"
-              onClick={handleGlobalSubmit}
-              disabled={isCalculating}
-              className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-semibold transition shadow-xs"
-            >
-              {isCalculating ? `Calculating (${calcProgress}%)...` : 'Submit'}
-            </button>
-          </div>
-        </div>
-
-        {/* 5. Tabs, Filter Segment, and Export to XLSX in the same row */}
-        <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
-              className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                activePreviewTab === 'main'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              <Layers className="w-4 h-4" />
-              <span>Master Priority List ({deduplicatedRecords.length.toLocaleString()})</span>
-            </button>
-
-            <button
-              onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
-              className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                activePreviewTab === 'cohort'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              <FileSpreadsheet className="w-4 h-4" />
-              <span>Filter Call Details ({filteredCohortRows.length.toLocaleString()})</span>
-            </button>
-
-            {mainCohortFile && (
-              <>
+            {/* Tabs, Filter Segment, and Export to XLSX */}
+            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
+                  onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
                   className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                    activePreviewTab === 'mainCohort'
+                    activePreviewTab === 'main'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  <Layers className="w-4 h-4" />
+                  <span>Master Priority List ({deduplicatedRecords.length.toLocaleString()})</span>
+                </button>
+
+                <button
+                  onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
+                  className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                    activePreviewTab === 'cohort'
                       ? 'bg-indigo-600 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
                   <FileSpreadsheet className="w-4 h-4" />
-                  <span>Main Cohort Lookup ({mainCohortDataRows.length.toLocaleString()})</span>
+                  <span>Filter Call Details ({filteredCohortRows.length.toLocaleString()})</span>
                 </button>
-                <button
-                  onClick={() => { setActivePreviewTab('sbuSummary'); setCurrentPage(1); }}
-                  className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                    activePreviewTab === 'sbuSummary'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
+
+                {mainCohortFile && (
+                  <>
+                    <button
+                      onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
+                      className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                        activePreviewTab === 'mainCohort'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      <FileSpreadsheet className="w-4 h-4" />
+                      <span>Main Cohort Lookup ({mainCohortDataRows.length.toLocaleString()})</span>
+                    </button>
+                    <button
+                      onClick={() => { setActivePreviewTab('sbuSummary'); setCurrentPage(1); }}
+                      className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                        activePreviewTab === 'sbuSummary'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      <FileSpreadsheet className="w-4 h-4" />
+                      <span>SBU Year Summary</span>
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <select
+                  value={segmentFilter}
+                  onChange={(e) => {
+                    setSegmentFilter(e.target.value);
+                    setActivePreviewTab('cohort');
+                    setCurrentPage(1);
+                  }}
+                  aria-label="Filter Segment"
+                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  <FileSpreadsheet className="w-4 h-4" />
-                  <span>SBU Year Summary</span>
-                </button>
-              </>
-            )}
-          </div>
+                  <option value="ALL">Filter Segment: All</option>
+                  {submittedCohortSegments.map(seg => (
+                    <option key={seg.id} value={seg.label}>{seg.label}</option>
+                  ))}
+                </select>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <select
-              value={segmentFilter}
-              onChange={(e) => {
-                setSegmentFilter(e.target.value);
-                setActivePreviewTab('cohort');
-                setCurrentPage(1);
-              }}
-              aria-label="Filter Segment"
-              className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            >
-              <option value="ALL">Filter Segment: All</option>
-              {submittedCohortSegments.map(seg => (
-                <option key={seg.id} value={seg.label}>{seg.label}</option>
-              ))}
-            </select>
+                <div className="relative" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setShowExportDropdown(prev => !prev)}
+                    disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                    aria-expanded={showExportDropdown}
+                    aria-haspopup="menu"
+                    title={uploadedFilesMap.size === 0 ? 'Upload files in Step 1 first' : 'Export Excel file'}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium transition flex items-center gap-2 shadow-xs"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Export</span>
+                    <ChevronDown className={`w-4 h-4 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
+                  </button>
 
-            {mainCohortFile && (
-              <button
-                onClick={downloadMainCohortExcel}
-                disabled={isLoading}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition flex items-center gap-2"
-              >
-                <Download className="w-4 h-4" />
-                <span>Export Main Cohort</span>
-              </button>
-            )}
+                  {showExportDropdown && uploadedFilesMap.size > 0 && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40"
+                    >
+                      <div className="px-3.5 py-1.5 border-b border-slate-100">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                          Select File to Export
+                        </p>
+                      </div>
 
-            <button
-              onClick={downloadFinalExcel}
-              disabled={isLoading}
-              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition flex items-center gap-2"
-            >
-              <Download className="w-4 h-4" />
-              <span>Export to XLSX</span>
-            </button>
-          </div>
-        </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!mainCohortFile || isLoading}
+                        onClick={() => {
+                          setShowExportDropdown(false);
+                          downloadMainCohortExcel();
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition flex items-start gap-2.5"
+                      >
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-800 truncate">
+                            {mainCohortFile ? mainCohortFile.fileName : 'Main Cohort File (Not uploaded)'}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {mainCohortFile
+                              ? 'main_cohort, SBU Year Summary & Dnd (.xlsx)'
+                              : 'Upload Lead Raw File in Step 1 first'}
+                          </p>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                        onClick={() => {
+                          setShowExportDropdown(false);
+                          downloadFinalExcel();
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-indigo-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition flex items-start gap-2.5 border-t border-slate-100"
+                      >
+                        <FileSpreadsheet className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-800 truncate">
+                            {visibleMainRows.length > 0 || filteredCohortRows.length > 0
+                              ? 'DND File'
+                              : 'DND File (Not uploaded)'}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {visibleMainRows.length > 0 || filteredCohortRows.length > 0
+                              ? `TS_Cohort_Export_${todayYMD}.xlsx`
+                              : 'Upload DND or Call Details files in Step 1 first'}
+                          </p>
+                        </div>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
 
         {/* 6. Preview Data */}
         {activePreviewTab === 'sbuSummary' ? (
@@ -5456,6 +6022,8 @@ export default function App() {
             </div>
           )}
         </div>
+        )}
+          </div>
         )}
       </main>
 
