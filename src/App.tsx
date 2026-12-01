@@ -9968,9 +9968,9 @@ export default function App() {
           </button>
         </div>
 
-        {/* Page 1 / Page 2 / Page 3 Navigation Bar */}
+        {/* Page Navigation Bar */}
         <div className="w-full px-4 sm:px-6 lg:px-8 py-2 bg-slate-50/80 border-t border-slate-200/80">
-          <nav aria-label="Workflow pages" className="inline-flex items-center gap-1 bg-slate-200/70 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
+          <nav aria-label="Workflow pages" className="inline-flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
             {stepsMeta.map((tab) => {
               const isActive = activeStep === tab.step;
               return (
@@ -9978,10 +9978,11 @@ export default function App() {
                   key={tab.step}
                   type="button"
                   onClick={() => setActiveStep(tab.step)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`px-3.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
                     isActive
-                      ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white'
                   }`}
                 >
                   {tab.label}
