@@ -315,28 +315,19 @@ const DEFAULT_TARGET_DATE_YMD = '2026-12-02';
 const PATH_CONFIG_STORAGE_KEY = 'telesales_path_mapping_config_v1';
 
 type SegmentGroupId =
-  | 'retention'
-  | 'acquisition'
+  | 'main_cohort'
   | 'system_exclude'
-  | 'called_customers'
-  | 'acq_exclude';
+  | 'called_customers';
 
 type SegmentLocalKey =
   | 'main_cohort'
-  | 'internal_cold_lead'
-  | 'external_cold_lead'
-  | 'plus_80_sec_lead'
-  | 'info_call_lead'
-  | 'ib_call_lead'
-  | 'reg_this_month'
   | 'metabase_DND'
   | 'kam'
   | 'recent_ordered_customer'
   | 'extra_dnd_list_lead'
   | 'manual_exclude_xlsx'
-  | 'previous_month'
   | 'ordered_customer'
-  | 'acq_exclude_list';
+  | 'previous_month';
 
 interface PathMappingConfig {
   baseFolder: string;
@@ -349,7 +340,7 @@ interface SegmentLocalSpec {
   key: SegmentLocalKey;
   variableName: string;
   segmentId: SegmentGroupId;
-  segmentNumber: 1 | 2 | 3 | 4 | 5;
+  segmentNumber: 1 | 2 | 3;
   segmentLabel: string;
   slot: UploadSlot;
   label: string;
@@ -363,51 +354,35 @@ interface SegmentLocalSpec {
 
 const SEGMENT_GROUP_META: Array<{
   id: SegmentGroupId;
-  number: 1 | 2 | 3 | 4 | 5;
+  number: 1 | 2 | 3;
   pillTitle: string;
   modalTitle: string;
   totalPaths: number;
   description: string;
 }> = [
   {
-    id: 'retention',
+    id: 'main_cohort',
     number: 1,
-    pillTitle: 'Retention',
-    modalTitle: 'Segment 1: Retention',
+    pillTitle: 'Main Cohort',
+    modalTitle: 'Segment 1: Main Cohort',
     totalPaths: 1,
     description: 'Dynamic Main Cohort workbook resolved by Base Folder & Target Date.',
   },
   {
-    id: 'acquisition',
-    number: 2,
-    pillTitle: 'Acquisition',
-    modalTitle: 'Segment 2: Acquisition',
-    totalPaths: 6,
-    description: 'Acquisition lead source sheets matched inside Base Folder or subfolders.',
-  },
-  {
     id: 'system_exclude',
-    number: 3,
-    pillTitle: 'System Exclude',
-    modalTitle: 'Segment 3: System Exclude File',
-    totalPaths: 6,
-    description: '5 local exclude files plus 1 fixed/editable Auto Google Sheet CSV source.',
+    number: 2,
+    pillTitle: 'System Exclude File',
+    modalTitle: 'Segment 2: System Exclude File',
+    totalPaths: 7,
+    description: '6 local exclude files plus 1 fixed/editable Auto Google Sheet CSV source.',
   },
   {
     id: 'called_customers',
-    number: 4,
-    pillTitle: 'Called Customers',
-    modalTitle: 'Segment 4: Telesales Called Customers File',
+    number: 3,
+    pillTitle: 'Telesales Called Customers File',
+    modalTitle: 'Segment 3: Telesales Called Customers File',
     totalPaths: 1,
     description: 'Call history workbook containing Sheet1 (Dialed) and Sheet2 (Answered).',
-  },
-  {
-    id: 'acq_exclude',
-    number: 5,
-    pillTitle: 'Acq Exclude',
-    modalTitle: 'Segment 5: For Acquisition Lead Exclude File',
-    totalPaths: 2,
-    description: 'Partner ordered & acquisition-specific exclusion files.',
   },
 ];
 
@@ -425,13 +400,13 @@ const resolveFolderSubPath = (baseFolder: string, relativePath: string): string 
 };
 
 const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
-  // Segment 1: Retention (1 path)
+  // Segment 1: Main Cohort (1 path)
   {
     key: 'main_cohort',
     variableName: 'main_cohort',
-    segmentId: 'retention',
+    segmentId: 'main_cohort',
     segmentNumber: 1,
-    segmentLabel: 'Retention',
+    segmentLabel: 'Main Cohort',
     slot: 'lead',
     label: 'Main Cohort Input',
     typeTag: 'XLSX',
@@ -440,98 +415,13 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     getDefaultPath: (baseFolder: string, targetDateYMD: string) => resolveMainCohortPath(baseFolder, targetDateYMD),
     readPrefix: 'pd.read_excel',
   },
-  // Segment 2: Acquisition (6 paths)
-  {
-    key: 'internal_cold_lead',
-    variableName: 'internal_cold_lead',
-    segmentId: 'acquisition',
-    segmentNumber: 2,
-    segmentLabel: 'Acquisition',
-    slot: 'acq',
-    label: 'Internal Cold Lead',
-    typeTag: 'XLSX',
-    subfolder: 'Acquisition_Lead',
-    getFileName: () => 'internal_cold_lead.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/internal_cold_lead.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  {
-    key: 'external_cold_lead',
-    variableName: 'external_cold_lead',
-    segmentId: 'acquisition',
-    segmentNumber: 2,
-    segmentLabel: 'Acquisition',
-    slot: 'acq',
-    label: 'External Cold Lead',
-    typeTag: 'XLSX',
-    subfolder: 'Acquisition_Lead',
-    getFileName: () => 'external_cold_lead.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/external_cold_lead.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  {
-    key: 'plus_80_sec_lead',
-    variableName: 'plus_80_sec_lead',
-    segmentId: 'acquisition',
-    segmentNumber: 2,
-    segmentLabel: 'Acquisition',
-    slot: 'acq',
-    label: 'Plus 80 Sec Lead',
-    typeTag: 'XLSX',
-    subfolder: 'Acquisition_Lead',
-    getFileName: () => 'plus_80_sec_lead.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/plus_80_sec_lead.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  {
-    key: 'info_call_lead',
-    variableName: 'info_call_lead',
-    segmentId: 'acquisition',
-    segmentNumber: 2,
-    segmentLabel: 'Acquisition',
-    slot: 'acq',
-    label: 'Info Call Lead',
-    typeTag: 'XLSX',
-    subfolder: 'Acquisition_Lead',
-    getFileName: () => 'info_call_lead.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/info_call_lead.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  {
-    key: 'ib_call_lead',
-    variableName: 'ib_call_lead',
-    segmentId: 'acquisition',
-    segmentNumber: 2,
-    segmentLabel: 'Acquisition',
-    slot: 'acq',
-    label: 'IB Call Lead',
-    typeTag: 'XLSX',
-    subfolder: 'Acquisition_Lead',
-    getFileName: () => 'ib_call_lead.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/ib_call_lead.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  {
-    key: 'reg_this_month',
-    variableName: 'reg_this_month',
-    segmentId: 'acquisition',
-    segmentNumber: 2,
-    segmentLabel: 'Acquisition',
-    slot: 'acq',
-    label: 'Reg This Month',
-    typeTag: 'XLSX',
-    subfolder: 'Acquisition_Lead',
-    getFileName: () => 'reg_this_month.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/reg_this_month.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  // Segment 3: System Exclude File (5 local + 1 auto Google Sheet = 6 paths)
+  // Segment 2: System Exclude File (6 local + 1 auto Google Sheet = 7 paths)
   {
     key: 'metabase_DND',
     variableName: 'metabase_DND',
     segmentId: 'system_exclude',
-    segmentNumber: 3,
-    segmentLabel: 'System Exclude',
+    segmentNumber: 2,
+    segmentLabel: 'System Exclude File',
     slot: 'dnd',
     label: 'Metabase DND List',
     typeTag: 'XLSX',
@@ -543,8 +433,8 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     key: 'kam',
     variableName: 'kam',
     segmentId: 'system_exclude',
-    segmentNumber: 3,
-    segmentLabel: 'System Exclude',
+    segmentNumber: 2,
+    segmentLabel: 'System Exclude File',
     slot: 'dnd',
     label: 'KAM Tagged Customer List',
     typeTag: 'XLSX',
@@ -556,8 +446,8 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     key: 'recent_ordered_customer',
     variableName: 'recent_ordered_customer',
     segmentId: 'system_exclude',
-    segmentNumber: 3,
-    segmentLabel: 'System Exclude',
+    segmentNumber: 2,
+    segmentLabel: 'System Exclude File',
     slot: 'dnd',
     label: 'Recent Ordered Customer',
     typeTag: 'XLSX',
@@ -569,8 +459,8 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     key: 'extra_dnd_list_lead',
     variableName: 'extra_dnd_list_lead',
     segmentId: 'system_exclude',
-    segmentNumber: 3,
-    segmentLabel: 'System Exclude',
+    segmentNumber: 2,
+    segmentLabel: 'System Exclude File',
     slot: 'dnd',
     label: 'Extra DND List Lead',
     typeTag: 'XLSX',
@@ -582,8 +472,8 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     key: 'manual_exclude_xlsx',
     variableName: 'manual_exclude_xlsx',
     segmentId: 'system_exclude',
-    segmentNumber: 3,
-    segmentLabel: 'System Exclude',
+    segmentNumber: 2,
+    segmentLabel: 'System Exclude File',
     slot: 'dnd',
     label: 'Manual Exclude List (Excel)',
     typeTag: 'XLSX',
@@ -591,29 +481,12 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Manual Exclude list.xlsx'),
     readPrefix: 'pd.read_excel',
   },
-  // Segment 4: Telesales Called Customers File (1 path)
-  {
-    key: 'previous_month',
-    variableName: 'previous_month',
-    segmentId: 'called_customers',
-    segmentNumber: 4,
-    segmentLabel: 'Called Customers',
-    slot: 'call',
-    label: 'Previous Month Call Details',
-    typeTag: 'XLSX',
-    sheetHint: 'Sheet1 = Dialed | Sheet2 = Answered',
-    subfolder: 'Extra_File',
-    getFileName: () => 'Call_Details_For_TS_Cohort.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Extra_File/Call_Details_For_TS_Cohort.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  // Segment 5: For Acquisition Lead Exclude File (2 paths)
   {
     key: 'ordered_customer',
     variableName: 'ordered_customer',
-    segmentId: 'acq_exclude',
-    segmentNumber: 5,
-    segmentLabel: 'Acq Exclude',
+    segmentId: 'system_exclude',
+    segmentNumber: 2,
+    segmentLabel: 'System Exclude File',
     slot: 'dnd',
     label: 'Partner Ordered Customer List',
     typeTag: 'XLSX',
@@ -621,18 +494,20 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Partner Ordered Customer list.xlsx'),
     readPrefix: 'pd.read_excel',
   },
+  // Segment 3: Telesales Called Customers File (1 path)
   {
-    key: 'acq_exclude_list',
-    variableName: 'acq_exclude_list',
-    segmentId: 'acq_exclude',
-    segmentNumber: 5,
-    segmentLabel: 'Acq Exclude',
-    slot: 'dnd',
-    label: 'Acquisition Ordered Exclude List',
+    key: 'previous_month',
+    variableName: 'previous_month',
+    segmentId: 'called_customers',
+    segmentNumber: 3,
+    segmentLabel: 'Telesales Called Customers File',
+    slot: 'call',
+    label: 'Previous Month Call Details',
     typeTag: 'XLSX',
+    sheetHint: 'Sheet1 = Dialed | Sheet2 = Answered',
     subfolder: 'Extra_File',
-    getFileName: () => 'Ordered_Customer.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Extra_File/Ordered_Customer.xlsx'),
+    getFileName: () => 'Call_Details_For_TS_Cohort.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Extra_File/Call_Details_For_TS_Cohort.xlsx'),
     readPrefix: 'pd.read_excel',
   },
 ];
@@ -723,11 +598,20 @@ const formatFileSize = (bytes?: number): string => {
 };
 
 interface QueueRowProgress {
-  status: 'idle' | 'processing' | 'done' | 'error';
+  status: 'idle' | 'processing' | 'done' | 'error' | 'cancelled';
   pct: number;
   doneRatio: number;
   totalRatio: number;
   detail?: string;
+}
+
+interface LiveQueueRowState {
+  status: QueueRowProgress['status'];
+  targetPct: number;
+  displayPct: number;
+  doneRatio: number;
+  totalRatio: number;
+  detail: string;
 }
 
 interface ActiveProcessBanner {
@@ -777,7 +661,6 @@ export default function App() {
   const [isQueueProcessing, setIsQueueProcessing] = useState<boolean>(false);
   const [queueProgressMap, setQueueProgressMap] = useState<Record<string, QueueRowProgress>>({});
   const [activeProcessBanner, setActiveProcessBanner] = useState<ActiveProcessBanner | null>(null);
-  const [showManualDropPanel, setShowManualDropPanel] = useState<boolean>(false);
 
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
   const [pendingSlotFiles, setPendingSlotFiles] = useState<Record<UploadSlot, File[]>>({
@@ -877,6 +760,20 @@ export default function App() {
   const rowBrowseKeyRef = useRef<SegmentLocalKey | null>(null);
   const configImportInputRef = useRef<HTMLInputElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const queueCancelRequestedRef = useRef<boolean>(false);
+  const queueAbortControllerRef = useRef<AbortController | null>(null);
+  const queueRafIdRef = useRef<number | null>(null);
+  const liveQueueStateRef = useRef<{
+    active: boolean;
+    startedAt: number;
+    totalCount: number;
+    activeItemId: string | null;
+    activeLabel: string;
+    stageText: string;
+    completedCount: number;
+    itemOrder: string[];
+    rows: Record<string, LiveQueueRowState>;
+  } | null>(null);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -885,7 +782,17 @@ export default function App() {
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      if (queueRafIdRef.current !== null) {
+        window.cancelAnimationFrame(queueRafIdRef.current);
+        queueRafIdRef.current = null;
+      }
+      if (queueAbortControllerRef.current) {
+        queueAbortControllerRef.current.abort();
+        queueAbortControllerRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -902,7 +809,7 @@ export default function App() {
     } catch { /* ignore storage quota */ }
   }, [pathConfig]);
 
-  // Keep slotFilePaths in sync with resolved 5-segment paths
+  // Keep slotFilePaths in sync with resolved 3-segment paths
   useEffect(() => {
     const getEff = (key: SegmentLocalKey): string => {
       const spec = SEGMENT_LOCAL_SPECS.find(s => s.key === key)!;
@@ -910,7 +817,7 @@ export default function App() {
     };
 
     const nextLead = [getEff('main_cohort')];
-    const nextAcq = SEGMENT_LOCAL_SPECS.filter(s => s.slot === 'acq').map(s => getEff(s.key));
+    const nextAcq: string[] = [];
     const nextDnd = SEGMENT_LOCAL_SPECS.filter(s => s.slot === 'dnd').map(s => getEff(s.key));
     if (pathConfig.manualExcludeUrl.trim()) {
       nextDnd.push(pathConfig.manualExcludeUrl.trim());
@@ -1039,6 +946,11 @@ export default function App() {
 
   const deleteRule = (id: string) => {
     setMappingRules(mappingRules.filter(r => r.id !== id));
+  };
+
+  const updateRulePriority = (id: string, nextPriority: number) => {
+    const safePriority = Number.isFinite(nextPriority) && nextPriority >= 1 ? Math.floor(nextPriority) : 1;
+    setMappingRules(prev => prev.map(r => (r.id === id ? { ...r, priority: safePriority } : r)));
   };
 
   const getStatusAndPriority = (fileName: string): { status: string; priority: number } => {
@@ -1823,11 +1735,44 @@ export default function App() {
     }
   };
 
-  const clearAllFiles = () => {
-    setUploadedFilesMap(new Map());
-    setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
+  const stopQueueRafLoop = () => {
+    if (queueRafIdRef.current !== null) {
+      window.cancelAnimationFrame(queueRafIdRef.current);
+      queueRafIdRef.current = null;
+    }
+    if (liveQueueStateRef.current) {
+      liveQueueStateRef.current.active = false;
+    }
+  };
+
+  const resetQueueProgressState = () => {
+    stopQueueRafLoop();
+    liveQueueStateRef.current = null;
     setQueueProgressMap({});
     setActiveProcessBanner(null);
+  };
+
+  const handleCancelUnifiedProcess = () => {
+    if (!isQueueProcessing) return;
+    queueCancelRequestedRef.current = true;
+    if (queueAbortControllerRef.current) {
+      queueAbortControllerRef.current.abort();
+    }
+    if (liveQueueStateRef.current) {
+      liveQueueStateRef.current.stageText = 'Cancelling...';
+    }
+    setActiveProcessBanner(prev =>
+      prev ? { ...prev, stageText: 'Cancelling...' } : prev
+    );
+  };
+
+  const clearAllFiles = () => {
+    if (isQueueProcessing) {
+      handleCancelUnifiedProcess();
+    }
+    setUploadedFilesMap(new Map());
+    setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
+    resetQueueProgressState();
     setHasSubmitted(false);
     setShowExportDropdown(false);
     setPreviewModalTarget(null);
@@ -2285,7 +2230,7 @@ export default function App() {
         const nameExact = folderFiles.find(f => f.name.trim().toLowerCase() === expectedNameLower);
         if (nameExact) return { file: nameExact, source: 'folder' };
 
-        if (spec.segmentId !== 'retention') {
+        if (spec.segmentId !== 'main_cohort') {
           const stemMatch = folderFiles.find(f => normalizeNameStem(f.name) === expectedStem);
           if (stemMatch) return { file: stemMatch, source: 'folder' };
         }
@@ -2347,11 +2292,9 @@ export default function App() {
     const totalLocalCount = localItems.length;
 
     const readinessBySegment: Record<SegmentGroupId, { total: number; ready: number }> = {
-      retention: { total: 1, ready: 0 },
-      acquisition: { total: 6, ready: 0 },
-      system_exclude: { total: 6, ready: 1 }, // 1 Auto Google Sheet is always counted ready
+      main_cohort: { total: 1, ready: 0 },
+      system_exclude: { total: 7, ready: 1 }, // 1 Auto Google Sheet is always counted ready
       called_customers: { total: 1, ready: 0 },
-      acq_exclude: { total: 2, ready: 0 },
     };
 
     for (const item of localItems) {
@@ -2457,22 +2400,17 @@ export default function App() {
     return items;
   }, [segmentValidation.localItems, pendingSlotFiles, uploadedFilesMap]);
 
-  const queueCompletedCount = useMemo(() => {
-    let count = 0;
-    for (const item of unifiedQueueItems) {
-      const prog = queueProgressMap[item.id];
-      if (prog?.status === 'done') {
-        count++;
-      } else if (item.kind === 'local' && uploadedFilesMap.has(item.fileName.toLowerCase())) {
-        count++;
-      } else if (item.kind === 'auto_gsheet' && uploadedFilesMap.has('manual exclude list (google sheet).csv')) {
-        count++;
-      }
-    }
-    return count;
-  }, [unifiedQueueItems, queueProgressMap, uploadedFilesMap]);
+  const getQueueItemTotalRatio = (item: Pick<UnifiedQueueItem, 'kind' | 'slot'>): number => {
+    if (item.kind === 'auto_gsheet') return 2;
+    if (item.slot === 'lead' || item.slot === 'call') return 3;
+    return 1;
+  };
 
-  const fetchGoogleSheetExcludeCsv = async (urlToFetch?: string, quiet = false): Promise<File | null> => {
+  const fetchGoogleSheetExcludeCsv = async (
+    urlToFetch?: string,
+    quiet = false,
+    signal?: AbortSignal
+  ): Promise<File | null> => {
     const rawUrl = (urlToFetch ?? pathConfig.manualExcludeUrl).trim();
     if (!isValidHttpUrl(rawUrl)) {
       if (!quiet) {
@@ -2485,12 +2423,20 @@ export default function App() {
     const candidates = resolveGoogleSheetCsvUrls(rawUrl);
 
     for (const candidateUrl of candidates) {
+      if (signal?.aborted) {
+        setGsheetFetchState({ status: 'idle' });
+        return null;
+      }
       try {
-        const res = await fetch(candidateUrl);
+        const res = await fetch(candidateUrl, { signal });
         if (!res.ok) continue;
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         if (contentType.includes('text/html')) continue;
         const text = await res.text();
+        if (signal?.aborted) {
+          setGsheetFetchState({ status: 'idle' });
+          return null;
+        }
         if (!text || /^\s*<!doctype\s+html/i.test(text) || /^\s*<html\b/i.test(text)) continue;
 
         const file = new File([text], 'Manual Exclude List (Google Sheet).csv', { type: 'text/csv' });
@@ -2501,9 +2447,18 @@ export default function App() {
           message: `Fetched ${text.split(/\r?\n/).filter(Boolean).length.toLocaleString()} lines from Google Sheet`,
         });
         return file;
-      } catch {
+      } catch (err: any) {
+        if (signal?.aborted || err?.name === 'AbortError') {
+          setGsheetFetchState({ status: 'idle' });
+          return null;
+        }
         // Try next candidate URL
       }
+    }
+
+    if (signal?.aborted) {
+      setGsheetFetchState({ status: 'idle' });
+      return null;
     }
 
     const errText = 'Could not fetch Google Sheet CSV directly (check that the sheet is shared publicly / published as CSV). Link preserved.';
@@ -2542,8 +2497,7 @@ export default function App() {
       await fetchGoogleSheetExcludeCsv(configToUse.manualExcludeUrl, true);
     }
 
-    setQueueProgressMap({});
-    setActiveProcessBanner(null);
+    resetQueueProgressState();
     setErrorMsg(null);
     setNoticeMsg({
       type: matchedLocalCount === SEGMENT_LOCAL_SPECS.length ? 'success' : 'info',
@@ -2603,8 +2557,12 @@ export default function App() {
 
   const handleTargetDateChange = (nextYMD: string) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(nextYMD)) return;
+    if (isQueueProcessing) {
+      handleCancelUnifiedProcess();
+    }
     const nextConfig: PathMappingConfig = { ...pathConfig, targetDateYMD: nextYMD };
     setPathConfig(nextConfig);
+    resetQueueProgressState();
 
     if (cachedFolderFiles.length > 0 && !nextConfig.overrides.main_cohort) {
       const mcSpec = SEGMENT_LOCAL_SPECS[0];
@@ -2734,17 +2692,21 @@ export default function App() {
     targetMap: Map<string, StoredFile>,
     dateCache: Map<string | number, { ymd: string; utc: number } | null>,
     onFileProgress: (frac: number, stageMsg: string) => void,
-    meta?: { specKey?: SegmentLocalKey; specLabel?: string }
-  ): Promise<{ ok: boolean; error?: string; hasCohort?: boolean; hasMainCohort?: boolean }> => {
-    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 12));
+    meta?: { specKey?: SegmentLocalKey; specLabel?: string },
+    shouldCancel?: () => boolean
+  ): Promise<{ ok: boolean; cancelled?: boolean; error?: string; hasCohort?: boolean; hasMainCohort?: boolean }> => {
+    const yieldFrame = () => new Promise<void>(r => window.requestAnimationFrame(() => r()));
     const lowerName = file.name.toLowerCase();
     const isCsv = lowerName.endsWith('.csv');
+
+    if (shouldCancel?.()) return { ok: false, cancelled: true };
 
     // Segment 1: Main Cohort
     if (slot === 'lead' || (slot !== 'acq' && slot !== 'call' && isMainCohortFileName(file.name))) {
       if (isCsv) {
         onFileProgress(0.15, 'Streaming CSV');
         const csvMc = await streamExtractMainCohortFromCsv(file, (frac, msg) => onFileProgress(frac, msg));
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
         if (!csvMc) {
           return { ok: false, error: `Unable to read Main Cohort CSV file "${file.name}".` };
         }
@@ -2765,6 +2727,7 @@ export default function App() {
       if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
         onFileProgress(0.15, 'Reading file');
         streamedMc = await streamExtractMainCohortFromXlsx(file, (frac, msg) => onFileProgress(frac, msg), true);
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
       }
       if (streamedMc) {
         targetMap.set(lowerName, {
@@ -2780,9 +2743,15 @@ export default function App() {
         return { ok: true, hasMainCohort: true };
       }
 
-      onFileProgress(0.25, 'Parsing workbook');
+      onFileProgress(0.22, 'Reading file');
       await yieldFrame();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
       const data = await file.arrayBuffer();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
+
+      onFileProgress(0.45, 'Parsing workbook');
+      await yieldFrame();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
       const workbook = readWorkbookSafely(data, true);
       const validSheets = workbook.SheetNames.filter(n => Boolean(workbook.Sheets[n]?.['!ref']));
       const mcSheetName =
@@ -2796,7 +2765,10 @@ export default function App() {
 
       onFileProgress(0.75, `Extracting ${mcSheetName}`);
       await yieldFrame();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
       const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
+      onFileProgress(0.95, 'Indexing cohort rows');
+      await yieldFrame();
       targetMap.set(lowerName, {
         fileName: file.name,
         uploadSlot: 'lead',
@@ -2811,10 +2783,11 @@ export default function App() {
       return { ok: true, hasMainCohort: true };
     }
 
-    // Segment 2: Acquisition Lead Files (extracted as MSISDN lead list, excluded from DND set)
+    // Acquisition Lead Files (if any manually staged)
     if (slot === 'acq') {
       if (isCsv) {
         const csvMsisdns = await streamExtractDndFromCsv(file, (frac, msg) => onFileProgress(frac, msg));
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
         if (!csvMsisdns) {
           return { ok: false, error: `Unable to read Acquisition Lead CSV file "${file.name}".` };
         }
@@ -2833,6 +2806,7 @@ export default function App() {
 
       if (file.size >= 15 * 1024 * 1024 && lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
         const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) => onFileProgress(frac, msg));
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
         if (streamedMsisdns) {
           targetMap.set(lowerName, {
             fileName: file.name,
@@ -2848,13 +2822,19 @@ export default function App() {
         }
       }
 
-      onFileProgress(0.3, 'Reading file');
+      onFileProgress(0.28, 'Reading file');
       await yieldFrame();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
       const data = await file.arrayBuffer();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
+      onFileProgress(0.6, 'Parsing workbook');
+      await yieldFrame();
       const workbook = readWorkbookSafely(data, false);
       const validSheetNames = workbook.SheetNames.filter(n => Boolean(workbook.Sheets[n]?.['!ref']));
       const firstSheetName = validSheetNames[0];
       const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
+      onFileProgress(0.85, 'Extracting MSISDNs');
+      await yieldFrame();
       const msisdns = extractStandardMsisdns(worksheet);
       targetMap.set(lowerName, {
         fileName: file.name,
@@ -2873,6 +2853,7 @@ export default function App() {
     if (isCsv) {
       if (slot === 'call') {
         const csvCohortRows = await streamExtractCohortFromCsv(file, dateCache, (frac, msg) => onFileProgress(frac, msg));
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
         if (!csvCohortRows) {
           return { ok: false, error: `Unable to read Call Details CSV file "${file.name}".` };
         }
@@ -2886,6 +2867,7 @@ export default function App() {
         return { ok: true, hasCohort: true };
       }
       const csvMsisdns = await streamExtractDndFromCsv(file, (frac, msg) => onFileProgress(frac, msg));
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
       if (!csvMsisdns) {
         return { ok: false, error: `Unable to read Exclude CSV file "${file.name}".` };
       }
@@ -2903,6 +2885,7 @@ export default function App() {
     if (file.size >= 15 * 1024 * 1024 && lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
       if (slot === 'call') {
         const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) => onFileProgress(frac, msg));
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
         if (streamedRows) {
           targetMap.set(lowerName, {
             fileName: file.name,
@@ -2915,6 +2898,7 @@ export default function App() {
         }
       } else {
         const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) => onFileProgress(frac, msg));
+        if (shouldCancel?.()) return { ok: false, cancelled: true };
         if (streamedMsisdns) {
           targetMap.set(lowerName, {
             fileName: file.name,
@@ -2928,9 +2912,15 @@ export default function App() {
       }
     }
 
-    onFileProgress(0.25, 'Reading file');
+    onFileProgress(0.24, 'Reading file');
     await yieldFrame();
+    if (shouldCancel?.()) return { ok: false, cancelled: true };
     const data = await file.arrayBuffer();
+    if (shouldCancel?.()) return { ok: false, cancelled: true };
+
+    onFileProgress(0.45, 'Parsing workbook');
+    await yieldFrame();
+    if (shouldCancel?.()) return { ok: false, cancelled: true };
     let workbook: XLSX.WorkBook | null = null;
     try {
       workbook = readWorkbookSafely(data, false);
@@ -2942,6 +2932,7 @@ export default function App() {
       if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
         if (slot === 'call') {
           const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) => onFileProgress(frac, msg));
+          if (shouldCancel?.()) return { ok: false, cancelled: true };
           if (streamedRows) {
             targetMap.set(lowerName, {
               fileName: file.name,
@@ -2954,6 +2945,7 @@ export default function App() {
           }
         } else {
           const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) => onFileProgress(frac, msg));
+          if (shouldCancel?.()) return { ok: false, cancelled: true };
           if (streamedMsisdns) {
             targetMap.set(lowerName, {
               fileName: file.name,
@@ -2970,8 +2962,9 @@ export default function App() {
     }
 
     const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
-    onFileProgress(0.6, 'Extracting records');
+    onFileProgress(0.62, 'Extracting records');
     await yieldFrame();
+    if (shouldCancel?.()) return { ok: false, cancelled: true };
 
     if (slot === 'call' || isCohortWorkbook(lowerName, workbook)) {
       const sheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
@@ -2985,9 +2978,12 @@ export default function App() {
         sheetNames.find(n => n !== s1Name);
 
       const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache, date1904) : [];
-      onFileProgress(0.82, 'Parsing Sheet2');
+      onFileProgress(0.84, 'Parsing Sheet2');
       await yieldFrame();
+      if (shouldCancel?.()) return { ok: false, cancelled: true };
       const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache, date1904) : [];
+      onFileProgress(0.95, 'Finalizing records');
+      await yieldFrame();
 
       targetMap.set(lowerName, {
         fileName: file.name,
@@ -3003,6 +2999,8 @@ export default function App() {
     const firstSheetName = validSheetNames[0];
     const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
     const msisdns = extractStandardMsisdns(worksheet);
+    onFileProgress(0.92, 'Indexing MSISDNs');
+    await yieldFrame();
     targetMap.set(lowerName, {
       fileName: file.name,
       uploadSlot: 'dnd',
@@ -3018,34 +3016,164 @@ export default function App() {
     const items = unifiedQueueItems;
     if (items.length === 0) return;
 
+    stopQueueRafLoop();
     const totalCount = items.length;
     const startedAt = performance.now();
+    const abortController = new AbortController();
+    queueAbortControllerRef.current = abortController;
+    queueCancelRequestedRef.current = false;
+
     setIsQueueProcessing(true);
     setErrorMsg(null);
     setNoticeMsg(null);
 
-    const initMap: Record<string, QueueRowProgress> = {};
+    const liveRows: Record<string, LiveQueueRowState> = {};
+    const initProgressMap: Record<string, QueueRowProgress> = {};
+    const itemOrder: string[] = [];
+
     for (const it of items) {
-      initMap[it.id] = { status: 'idle', pct: 0, doneRatio: 0, totalRatio: 1 };
+      const totalRatio = getQueueItemTotalRatio(it);
+      itemOrder.push(it.id);
+      liveRows[it.id] = {
+        status: 'idle',
+        targetPct: 0,
+        displayPct: 0,
+        doneRatio: 0,
+        totalRatio,
+        detail: 'Queued',
+      };
+      initProgressMap[it.id] = {
+        status: 'idle',
+        pct: 0,
+        doneRatio: 0,
+        totalRatio,
+        detail: 'Queued',
+      };
     }
-    setQueueProgressMap(initMap);
+
+    liveQueueStateRef.current = {
+      active: true,
+      startedAt,
+      totalCount,
+      activeItemId: items[0].id,
+      activeLabel: items[0].displayName,
+      stageText: 'Starting queue...',
+      completedCount: 0,
+      itemOrder,
+      rows: liveRows,
+    };
+
+    setQueueProgressMap(initProgressMap);
     setActiveProcessBanner({
       isRunning: true,
       activeLabel: items[0].displayName,
-      stageText: 'Reading file',
+      stageText: 'Starting queue...',
       completedCount: 0,
       totalCount,
       overallPct: 0,
       elapsedMs: 0,
     });
 
-    const elapsedTimer = window.setInterval(() => {
-      setActiveProcessBanner(prev =>
-        prev && prev.isRunning ? { ...prev, elapsedMs: Math.round(performance.now() - startedAt) } : prev
-      );
-    }, 100);
+    const flushLiveSnapshot = (isRunning: boolean) => {
+      const live = liveQueueStateRef.current;
+      if (!live) return;
 
-    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 16));
+      const nextProgMap: Record<string, QueueRowProgress> = {};
+      let pctSum = 0;
+
+      for (const id of live.itemOrder) {
+        const r = live.rows[id];
+        if (!r) continue;
+        let shownPct: number;
+        let doneRatio: number;
+
+        if (r.status === 'done') {
+          if (r.displayPct >= 99.5) {
+            r.displayPct = 100;
+            shownPct = 100;
+            doneRatio = r.totalRatio;
+          } else {
+            shownPct = Math.min(99, Math.max(0, Math.round(r.displayPct)));
+            doneRatio = Math.min(r.totalRatio - 1, Math.floor((shownPct / 100) * r.totalRatio));
+          }
+        } else if (r.status === 'error' || r.status === 'cancelled' || r.status === 'idle') {
+          shownPct = 0;
+          doneRatio = 0;
+        } else {
+          shownPct = Math.min(99, Math.max(0, Math.round(r.displayPct)));
+          doneRatio = Math.min(r.totalRatio - 1, Math.floor((shownPct / 100) * r.totalRatio));
+        }
+
+        r.doneRatio = doneRatio;
+        pctSum += r.status === 'error' || r.status === 'cancelled' ? 0 : r.displayPct;
+        nextProgMap[id] = {
+          status: r.status,
+          pct: shownPct,
+          doneRatio,
+          totalRatio: r.totalRatio,
+          detail: r.detail,
+        };
+      }
+
+      const overallPct = live.totalCount > 0 ? Math.min(100, Math.max(0, pctSum / live.totalCount)) : 0;
+
+      setQueueProgressMap(nextProgMap);
+      setActiveProcessBanner({
+        isRunning,
+        activeLabel: live.activeLabel,
+        stageText: live.stageText,
+        completedCount: live.completedCount,
+        totalCount: live.totalCount,
+        overallPct,
+        elapsedMs: Math.round(performance.now() - live.startedAt),
+      });
+    };
+
+    let lastRafTime = performance.now();
+    const runRafTick = (now: number) => {
+      const live = liveQueueStateRef.current;
+      if (!live || !live.active) return;
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastRafTime) / 1000));
+      lastRafTime = now;
+
+      let hasAnimatingRows = false;
+      for (const id of live.itemOrder) {
+        const r = live.rows[id];
+        if (!r) continue;
+
+        if (r.status === 'processing') {
+          hasAnimatingRows = true;
+          const creepTarget = Math.min(94, Math.max(r.targetPct, Math.min(90, r.targetPct + 14)));
+          if (r.displayPct < r.targetPct) {
+            const catchUp = Math.max(dt * 42, (r.targetPct - r.displayPct) * Math.min(1, dt * 11));
+            r.displayPct = Math.min(r.targetPct, r.displayPct + catchUp);
+          } else if (r.displayPct < creepTarget) {
+            const creepRate = (creepTarget - r.displayPct) * Math.min(1, dt * 1.8) + dt * 5;
+            r.displayPct = Math.min(creepTarget, r.displayPct + creepRate);
+          }
+        } else if (r.status === 'done' && r.displayPct < 100) {
+          hasAnimatingRows = true;
+          const finishStep = Math.max(dt * 240, (100 - r.displayPct) * Math.min(1, dt * 20));
+          r.displayPct = Math.min(100, r.displayPct + finishStep);
+          if (100 - r.displayPct < 0.35) {
+            r.displayPct = 100;
+          }
+        }
+      }
+
+      flushLiveSnapshot(true);
+
+      if (live.active || hasAnimatingRows) {
+        queueRafIdRef.current = window.requestAnimationFrame(runRafTick);
+      } else {
+        queueRafIdRef.current = null;
+      }
+    };
+
+    queueRafIdRef.current = window.requestAnimationFrame(runRafTick);
+
+    const yieldFrame = () => new Promise<void>(r => window.requestAnimationFrame(() => r()));
     const nextMap = new Map(uploadedFilesMap);
     const dateCache = new Map<string | number, { ymd: string; utc: number } | null>();
     let completedCount = 0;
@@ -3054,69 +3182,105 @@ export default function App() {
 
     try {
       for (let idx = 0; idx < items.length; idx++) {
-        const item = items[idx];
-        const updateRowAndBanner = (pct: number, stageText: string, status: QueueRowProgress['status'] = 'processing', doneRatio = 0) => {
-          const clampedPct = Math.min(100, Math.max(0, Math.round(pct)));
-          setQueueProgressMap(prev => ({
-            ...prev,
-            [item.id]: {
-              status,
-              pct: clampedPct,
-              doneRatio,
-              totalRatio: 1,
-              detail: stageText,
-            },
-          }));
-          const overall = ((completedCount + clampedPct / 100) / totalCount) * 100;
-          setActiveProcessBanner({
-            isRunning: true,
-            activeLabel: item.displayName,
-            stageText,
-            completedCount,
-            totalCount,
-            overallPct: Math.min(99.9, status === 'done' ? ((completedCount + 1) / totalCount) * 100 : overall),
-            elapsedMs: Math.round(performance.now() - startedAt),
-          });
-        };
+        if (queueCancelRequestedRef.current) break;
 
-        updateRowAndBanner(8, 'Reading file');
+        const item = items[idx];
+        const live = liveQueueStateRef.current;
+        if (live) {
+          live.activeItemId = item.id;
+          live.activeLabel = item.displayName;
+          live.stageText = 'Reading file';
+          const rowState = live.rows[item.id];
+          if (rowState) {
+            rowState.status = 'processing';
+            rowState.targetPct = 10;
+            rowState.displayPct = Math.max(rowState.displayPct, 2);
+            rowState.detail = 'Reading file';
+          }
+        }
         await yieldFrame();
+        if (queueCancelRequestedRef.current) break;
 
         let fileToParse = item.file;
         if (item.kind === 'auto_gsheet') {
           if (isValidHttpUrl(pathConfig.manualExcludeUrl)) {
-            updateRowAndBanner(20, 'Fetching Google Sheet CSV');
-            const fetched = await fetchGoogleSheetExcludeCsv(pathConfig.manualExcludeUrl, true);
+            if (liveQueueStateRef.current) {
+              liveQueueStateRef.current.stageText = 'Fetching Google Sheet CSV';
+              const rowState = liveQueueStateRef.current.rows[item.id];
+              if (rowState) {
+                rowState.targetPct = 28;
+                rowState.detail = 'Fetching Google Sheet CSV';
+              }
+            }
+            const fetched = await fetchGoogleSheetExcludeCsv(
+              pathConfig.manualExcludeUrl,
+              true,
+              abortController.signal
+            );
+            if (queueCancelRequestedRef.current) break;
+
             if (fetched) {
               fileToParse = fetched;
+              if (liveQueueStateRef.current) {
+                liveQueueStateRef.current.stageText = 'Extracting CSV records';
+                const rowState = liveQueueStateRef.current.rows[item.id];
+                if (rowState) {
+                  rowState.targetPct = 55;
+                  rowState.detail = 'Extracting CSV records';
+                }
+              }
             } else {
               errorCount++;
-              lastError = 'Could not fetch Google Sheet CSV (check public/CSV link in ⋮ Path Settings).';
-              setQueueProgressMap(prev => ({
-                ...prev,
-                [item.id]: { status: 'error', pct: 0, doneRatio: 0, totalRatio: 1, detail: 'Fetch failed' },
-              }));
+              lastError = 'Could not fetch Google Sheet CSV (check public/CSV link in Settings).';
               completedCount++;
+              if (liveQueueStateRef.current) {
+                liveQueueStateRef.current.completedCount = completedCount;
+                const rowState = liveQueueStateRef.current.rows[item.id];
+                if (rowState) {
+                  rowState.status = 'error';
+                  rowState.targetPct = 0;
+                  rowState.displayPct = 0;
+                  rowState.doneRatio = 0;
+                  rowState.detail = 'Fetch failed';
+                }
+              }
               continue;
             }
           } else {
             completedCount++;
-            setQueueProgressMap(prev => ({
-              ...prev,
-              [item.id]: { status: 'done', pct: 100, doneRatio: 1, totalRatio: 1, detail: 'No URL configured' },
-            }));
+            if (liveQueueStateRef.current) {
+              liveQueueStateRef.current.completedCount = completedCount;
+              const rowState = liveQueueStateRef.current.rows[item.id];
+              if (rowState) {
+                rowState.status = 'done';
+                rowState.targetPct = 100;
+                rowState.displayPct = 100;
+                rowState.doneRatio = rowState.totalRatio;
+                rowState.detail = 'No URL configured';
+              }
+            }
             continue;
           }
         }
 
         if (!fileToParse) {
           completedCount++;
-          setQueueProgressMap(prev => ({
-            ...prev,
-            [item.id]: { status: 'error', pct: 0, doneRatio: 0, totalRatio: 1, detail: 'File unavailable' },
-          }));
+          if (liveQueueStateRef.current) {
+            liveQueueStateRef.current.completedCount = completedCount;
+            const rowState = liveQueueStateRef.current.rows[item.id];
+            if (rowState) {
+              rowState.status = 'error';
+              rowState.targetPct = 0;
+              rowState.displayPct = 0;
+              rowState.doneRatio = 0;
+              rowState.detail = 'File unavailable';
+            }
+          }
           continue;
         }
+
+        const baseFracOffset = item.kind === 'auto_gsheet' ? 55 : 12;
+        const fracSpan = item.kind === 'auto_gsheet' ? 40 : 83;
 
         const res = await parseSingleFileIntoMap(
           fileToParse,
@@ -3124,39 +3288,127 @@ export default function App() {
           nextMap,
           dateCache,
           (frac, stageMsg) => {
-            updateRowAndBanner(10 + frac * 85, stageMsg || 'Reading file');
+            const liveInner = liveQueueStateRef.current;
+            if (!liveInner || queueCancelRequestedRef.current) return;
+            const target = Math.min(96, Math.max(baseFracOffset, baseFracOffset + frac * fracSpan));
+            const label = stageMsg || 'Reading file';
+            liveInner.stageText = label;
+            const rowState = liveInner.rows[item.id];
+            if (rowState && rowState.status === 'processing') {
+              rowState.targetPct = Math.max(rowState.targetPct, target);
+              rowState.detail = label;
+            }
           },
-          { specKey: item.specKey, specLabel: item.specLabel }
+          { specKey: item.specKey, specLabel: item.specLabel },
+          () => queueCancelRequestedRef.current
         );
 
-        completedCount++;
-        if (res.ok) {
-          setQueueProgressMap(prev => ({
-            ...prev,
-            [item.id]: { status: 'done', pct: 100, doneRatio: 1, totalRatio: 1, detail: 'Completed' },
-          }));
-        } else {
-          errorCount++;
-          lastError = res.error || `Failed to parse ${item.displayName}`;
-          setQueueProgressMap(prev => ({
-            ...prev,
-            [item.id]: { status: 'error', pct: 0, doneRatio: 0, totalRatio: 1, detail: res.error || 'Error' },
-          }));
+        if (queueCancelRequestedRef.current || res.cancelled) {
+          break;
         }
+
+        completedCount++;
+        if (liveQueueStateRef.current) {
+          liveQueueStateRef.current.completedCount = completedCount;
+          const rowState = liveQueueStateRef.current.rows[item.id];
+          if (rowState) {
+            if (res.ok) {
+              rowState.status = 'done';
+              rowState.targetPct = 100;
+              rowState.detail = 'Completed';
+            } else {
+              errorCount++;
+              lastError = res.error || `Failed to parse ${item.displayName}`;
+              rowState.status = 'error';
+              rowState.targetPct = 0;
+              rowState.displayPct = 0;
+              rowState.doneRatio = 0;
+              rowState.detail = res.error || 'Error';
+            }
+          }
+        }
+        await yieldFrame();
       }
 
+      if (queueCancelRequestedRef.current) {
+        stopQueueRafLoop();
+        const finalElapsed = Math.round(performance.now() - startedAt);
+        const cancelledMap: Record<string, QueueRowProgress> = {};
+        for (const it of items) {
+          const totalRatio = getQueueItemTotalRatio(it);
+          cancelledMap[it.id] = {
+            status: 'cancelled',
+            pct: 0,
+            doneRatio: 0,
+            totalRatio,
+            detail: 'Cancelled',
+          };
+        }
+        liveQueueStateRef.current = null;
+        setQueueProgressMap(cancelledMap);
+        setActiveProcessBanner({
+          isRunning: false,
+          activeLabel: 'Queue cancelled',
+          stageText: 'Cancelled',
+          completedCount,
+          totalCount,
+          overallPct: 0,
+          elapsedMs: finalElapsed,
+        });
+        setNoticeMsg({
+          type: 'warning',
+          text: `Processing cancelled after ${(finalElapsed / 1000).toFixed(1)}s. Progress has been reset.`,
+        });
+        return;
+      }
+
+      // Let all completed bars smoothly glide to 100% before finalizing banner
+      const settleStart = performance.now();
+      while (
+        !queueCancelRequestedRef.current &&
+        performance.now() - settleStart < 450 &&
+        items.some(it => {
+          const r = liveQueueStateRef.current?.rows[it.id];
+          return r && r.status === 'done' && r.displayPct < 100;
+        })
+      ) {
+        await yieldFrame();
+      }
+
+      if (liveQueueStateRef.current) {
+        for (const id of liveQueueStateRef.current.itemOrder) {
+          const r = liveQueueStateRef.current.rows[id];
+          if (r && r.status === 'done') {
+            r.targetPct = 100;
+            r.displayPct = 100;
+            r.doneRatio = r.totalRatio;
+          }
+        }
+        liveQueueStateRef.current.activeLabel = 'All queued sources';
+        liveQueueStateRef.current.stageText =
+          errorCount > 0 ? `Completed with ${errorCount} warning(s)` : 'Processing complete';
+        liveQueueStateRef.current.completedCount = totalCount;
+        flushLiveSnapshot(false);
+      }
+
+      stopQueueRafLoop();
       setUploadedFilesMap(nextMap);
       setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
       setHasSubmitted(true);
 
       const finalElapsed = Math.round(performance.now() - startedAt);
+      const finalOverallPct =
+        errorCount === 0
+          ? 100
+          : Math.round((((totalCount - errorCount) / Math.max(1, totalCount)) * 100) * 10) / 10;
+
       setActiveProcessBanner({
         isRunning: false,
         activeLabel: 'All queued sources',
         stageText: errorCount > 0 ? `Completed with ${errorCount} warning(s)` : 'Processing complete',
         completedCount: totalCount,
         totalCount,
-        overallPct: 100,
+        overallPct: finalOverallPct,
         elapsedMs: finalElapsed,
       });
 
@@ -3169,9 +3421,16 @@ export default function App() {
         });
       }
     } catch (err: any) {
-      setErrorMsg('Error processing queue: ' + (err?.message || 'Unknown error'));
+      stopQueueRafLoop();
+      if (queueCancelRequestedRef.current || err?.name === 'AbortError') {
+        setNoticeMsg({ type: 'warning', text: 'Processing cancelled.' });
+      } else {
+        setErrorMsg('Error processing queue: ' + (err?.message || 'Unknown error'));
+      }
     } finally {
-      window.clearInterval(elapsedTimer);
+      stopQueueRafLoop();
+      queueAbortControllerRef.current = null;
+      queueCancelRequestedRef.current = false;
       setIsQueueProcessing(false);
     }
   };
@@ -9678,114 +9937,54 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Top Header & Navigation Tabs */}
+      {/* Top Header: Title (left) + 3-dot Path Settings (far right), followed by Page 1 / Page 2 / Page 3 tabs */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="w-full px-3 sm:px-5 lg:px-6 py-2.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5">
-          {/* Left: Title + Step Tabs */}
-          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 sm:gap-4 min-w-0">
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white">
-                <FileSpreadsheet className="w-4 h-4" />
-              </div>
-              <h1 className="text-sm sm:text-base font-bold text-slate-900 whitespace-nowrap">Telesales Lead Engine</h1>
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-2.5 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white shrink-0">
+              <FileSpreadsheet className="w-4 h-4" />
             </div>
-
-            <nav aria-label="Workflow steps" className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
-              {stepsMeta.map((tab) => {
-                const isActive = activeStep === tab.step;
-                return (
-                  <button
-                    key={tab.step}
-                    type="button"
-                    onClick={() => setActiveStep(tab.step)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
-                      isActive
-                        ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
-                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </nav>
+            <h1 className="text-base font-bold text-slate-900 whitespace-nowrap truncate">Telesales Lead Check</h1>
           </div>
 
-          {/* Right Controls (Path Settings pinned at far right) */}
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
-            {selectedFolderBadgeName && (
-              <span
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold whitespace-nowrap shrink-0"
-                title={pathConfig.baseFolder}
-              >
-                <FolderOpen className="w-3.5 h-3.5 text-emerald-600" />
-                <span>{selectedFolderBadgeName}</span>
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={handleSelectBaseFolder}
-              disabled={isLoadingFromPath !== null || isQueueProcessing}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 transition disabled:opacity-50"
-            >
-              {isLoadingFromPath === 'base' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
-              ) : (
-                <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
-              )}
-              <span>Select Folder</span>
-            </button>
-
-            <span className="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold tabular-nums whitespace-nowrap shrink-0">
-              {segmentValidation.foundLocalCount} out of {segmentValidation.totalLocalCount} · 1 Auto
-            </span>
-
-            <button
-              type="button"
-              onClick={runUnifiedProcess}
-              disabled={isQueueProcessing || isLoading || unifiedQueueItems.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition shadow-xs"
-            >
-              {isQueueProcessing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Play className="w-3.5 h-3.5 fill-current" />
-              )}
-              <span>{isQueueProcessing ? 'Processing...' : 'Process'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setModalSegmentFocus('all');
-                setMappingModalTab('segments');
-                setShowMappingModal(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 transition"
-              title="Path Settings (Edit all 16 source paths)"
-              aria-label="Path Settings"
-            >
-              <MoreVertical className="w-3.5 h-3.5 text-slate-500" />
-              <span>Path Settings</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setModalSegmentFocus('all');
+              setMappingModalTab('segments');
+              setShowMappingModal(true);
+            }}
+            className="ml-auto inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 transition"
+            title="Settings"
+            aria-label="Settings"
+          >
+            <MoreVertical className="w-4 h-4 text-slate-600" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
         </div>
 
-        {/* Scan Summary Line */}
-        {folderScanMeta && (
-          <div className="w-full px-4 sm:px-6 lg:px-8 py-1.5 bg-slate-50 border-t border-slate-200/80 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
-            <span className="tabular-nums font-medium">
-              Scanned {folderScanMeta.totalFiles.toLocaleString()} files across folder &amp; subfolders in {folderScanMeta.durationMs}ms ·{' '}
-              <strong className="text-slate-900">
-                {segmentValidation.foundLocalCount} of {segmentValidation.totalLocalCount} local matched + 1 Auto
-              </strong>
-            </span>
-            <span className="font-mono text-[11px] text-slate-500 truncate max-w-xl" title={pathConfig.baseFolder}>
-              {pathConfig.baseFolder}
-            </span>
-          </div>
-        )}
+        {/* Page 1 / Page 2 / Page 3 Navigation Bar */}
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-2 bg-slate-50/80 border-t border-slate-200/80">
+          <nav aria-label="Workflow pages" className="inline-flex items-center gap-1 bg-slate-200/70 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
+            {stepsMeta.map((tab) => {
+              const isActive = activeStep === tab.step;
+              return (
+                <button
+                  key={tab.step}
+                  type="button"
+                  onClick={() => setActiveStep(tab.step)}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                    isActive
+                      ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
       </header>
 
       {/* Loading Overlay */}
@@ -9852,6 +10051,79 @@ export default function App() {
         {/* STEP 1: 1. Processing & Paths */}
         {activeStep === 1 && (
           <div className="space-y-4">
+            {/* Page 1 Action Bar: Select Folder, Counter (0 out of 15 · 1 Auto), Process */}
+            <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                {selectedFolderBadgeName ? (
+                  <span
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold whitespace-nowrap shrink-0"
+                    title={pathConfig.baseFolder}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>{selectedFolderBadgeName}</span>
+                  </span>
+                ) : null}
+
+                {folderScanMeta ? (
+                  <span className="text-xs text-slate-600 tabular-nums font-medium">
+                    Scanned {folderScanMeta.totalFiles.toLocaleString()} files across folder &amp; subfolders in {folderScanMeta.durationMs}ms ·{' '}
+                    <strong className="text-slate-900">
+                      {segmentValidation.foundLocalCount} of {segmentValidation.totalLocalCount} local matched + 1 Auto
+                    </strong>
+                  </span>
+                ) : (
+                  <span className="text-xs text-slate-500">
+                    Select your base folder to auto-match local files across all 3 segments, then click Process.
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleSelectBaseFolder}
+                  disabled={isLoadingFromPath !== null || isQueueProcessing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 transition disabled:opacity-50"
+                >
+                  {isLoadingFromPath === 'base' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                  ) : (
+                    <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span>Select Folder</span>
+                </button>
+
+                <span className="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold tabular-nums whitespace-nowrap shrink-0">
+                  {segmentValidation.foundLocalCount} out of {segmentValidation.totalLocalCount} · 1 Auto
+                </span>
+
+                <button
+                  type="button"
+                  onClick={runUnifiedProcess}
+                  disabled={isQueueProcessing || isLoading || unifiedQueueItems.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition shadow-xs"
+                >
+                  {isQueueProcessing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  )}
+                  <span>{isQueueProcessing ? 'Processing...' : 'Process'}</span>
+                </button>
+
+                {isQueueProcessing && (
+                  <button
+                    type="button"
+                    onClick={handleCancelUnifiedProcess}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition shadow-xs"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Cancel</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Segment Readiness Pills Row */}
             <div className="flex flex-wrap items-center gap-2">
               {SEGMENT_GROUP_META.map((group) => {
@@ -9871,7 +10143,7 @@ export default function App() {
                         ? 'bg-white border-emerald-200 hover:border-emerald-300 text-slate-800'
                         : 'bg-white border-slate-200 hover:border-blue-300 text-slate-700'
                     }`}
-                    title={`Configure ${group.modalTitle} in Path Settings`}
+                    title={`Configure ${group.modalTitle} in Settings`}
                   >
                     <span>{group.pillTitle} · <span className="tabular-nums">{counts.total}</span></span>
                     <span className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
@@ -9886,119 +10158,33 @@ export default function App() {
               })}
             </div>
 
-            {/* Dynamic Main Cohort Date Selection & Base Folder Bar */}
-            <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-                <div className="lg:col-span-5 space-y-1">
-                  <label className="text-xs font-bold text-slate-700 block">Base Folder Path</label>
-                  <input
-                    type="text"
-                    value={pathConfig.baseFolder}
-                    onChange={(e) => setPathConfig(prev => ({ ...prev, baseFolder: e.target.value }))}
-                    placeholder={DEFAULT_BASE_FOLDER}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
-
-                <div className="lg:col-span-4 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="text-xs font-bold text-slate-700">Main Cohort Target Date (DD-MMMM-YYYY)</label>
-                    <button
-                      type="button"
-                      onClick={() => handleTargetDateChange(todayYMD)}
-                      className="text-[11px] font-semibold text-blue-600 hover:text-blue-800"
-                    >
-                      Today
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="date"
-                      value={pathConfig.targetDateYMD}
-                      onChange={(e) => handleTargetDateChange(e.target.value)}
-                      className="flex-1 min-w-0 px-3 py-2 border border-slate-300 rounded-lg text-xs font-medium bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      aria-label="Target Date"
-                    />
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold shrink-0 tabular-nums">
-                      <Calendar className="w-3.5 h-3.5 text-blue-600" />
-                      <span>{formatYMDToDDMMMMYYYY(pathConfig.targetDateYMD)}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="lg:col-span-3 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-slate-700 font-mono">main_cohort</span>
-                    {mainCohortSpecItem.isFound ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
-                        Found ✓
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[11px] font-bold">
-                        Missing ✗
-                      </span>
-                    )}
-                  </div>
-                  <p
-                    className="px-2.5 py-2 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-700 truncate"
-                    title={mainCohortSpecItem.effectivePath}
-                  >
-                    {mainCohortSpecItem.effectivePath}
-                  </p>
-                </div>
-              </div>
+            {/* Main Cohort Target Date = Input date {file name} */}
+            <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center gap-3">
+              <label htmlFor="main-cohort-target-date" className="text-xs font-bold text-slate-800 whitespace-nowrap">
+                Main Cohort Target Date =
+              </label>
+              <input
+                id="main-cohort-target-date"
+                type="date"
+                value={pathConfig.targetDateYMD}
+                onChange={(e) => handleTargetDateChange(e.target.value)}
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-medium bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <span className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-mono font-medium text-slate-700">
+                {mainCohortSpecItem.spec.getFileName(pathConfig.targetDateYMD)}
+              </span>
             </div>
 
-            {/* Unified Processing Queue Card & Live Progress */}
+            {/* Queue Table: File Name | Size | Process & Ratio | Preview */}
             <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <h2 className="text-sm font-bold text-slate-900">
-                    Unified Processing Queue (Google Sheet + XLSX + CSV)
-                  </h2>
-                  <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 tabular-nums">
-                    ({queueCompletedCount}/{unifiedQueueItems.length})
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowManualDropPanel(prev => !prev)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition"
-                  >
-                    <Upload className="w-3.5 h-3.5 text-slate-500" />
-                    <span>{showManualDropPanel ? 'Hide Manual Upload' : 'Manual Upload'}</span>
-                  </button>
-                  {uploadedFilesMap.size > 0 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={clearAllFiles}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:border-rose-300 text-xs font-semibold text-rose-600 transition"
-                      >
-                        Clear Loaded
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveStep(2)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
-                      >
-                        <span>DND &amp; Ready MSISDN</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Active Progress Banner */}
               {activeProcessBanner && (
                 <div className="px-4 sm:px-5 py-3 bg-blue-50/80 border-b border-blue-200 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2 min-w-0">
                       {activeProcessBanner.isRunning ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                      ) : activeProcessBanner.stageText === 'Cancelled' ? (
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                       ) : (
                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                       )}
@@ -10011,27 +10197,44 @@ export default function App() {
                         </span>
                       </span>
                     </div>
-                    <span className="font-bold text-blue-700 tabular-nums shrink-0">
-                      {activeProcessBanner.overallPct.toFixed(1)}% · {(activeProcessBanner.elapsedMs / 1000).toFixed(1)}s
-                    </span>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="font-bold text-blue-700 tabular-nums">
+                        {activeProcessBanner.overallPct.toFixed(1)}% · {(activeProcessBanner.elapsedMs / 1000).toFixed(1)}s
+                      </span>
+                      {activeProcessBanner.isRunning && (
+                        <button
+                          type="button"
+                          onClick={handleCancelUnifiedProcess}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition"
+                        >
+                          <X className="w-3 h-3" />
+                          <span>Cancel</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-blue-200">
                     <div
-                      className="h-full bg-blue-600 transition-all duration-150 ease-out rounded-full"
+                      className={`h-full transition-none rounded-full ${
+                        activeProcessBanner.stageText === 'Cancelled'
+                          ? 'bg-amber-500'
+                          : !activeProcessBanner.isRunning && activeProcessBanner.overallPct >= 100
+                            ? 'bg-emerald-500'
+                            : 'bg-blue-600'
+                      }`}
                       style={{ width: `${Math.min(100, Math.max(0, activeProcessBanner.overallPct))}%` }}
                     />
                   </div>
                 </div>
               )}
 
-              {/* 4-Column Queue Table */}
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                       <th className="px-4 sm:px-5 py-2.5">File Name</th>
                       <th className="px-4 py-2.5 w-32">Size</th>
-                      <th className="px-4 py-2.5 w-64">Progress &amp; Ratio</th>
+                      <th className="px-4 py-2.5 w-64">Process &amp; Ratio</th>
                       <th className="px-4 sm:px-5 py-2.5 w-28 text-right">Preview</th>
                     </tr>
                   </thead>
@@ -10039,10 +10242,12 @@ export default function App() {
                     {unifiedQueueItems.map((item) => {
                       const stored = uploadedFilesMap.get(item.fileName.toLowerCase());
                       const rowProg = queueProgressMap[item.id];
-                      const isDone = rowProg?.status === 'done' || Boolean(stored);
+                      const isDone = rowProg ? rowProg.status === 'done' : Boolean(stored);
                       const isErr = rowProg?.status === 'error';
+                      const isCancelled = rowProg?.status === 'cancelled';
+                      const totalRatio = rowProg?.totalRatio ?? getQueueItemTotalRatio(item);
                       const pct = rowProg ? rowProg.pct : stored ? 100 : 0;
-                      const doneRatio = rowProg ? rowProg.doneRatio : stored ? 1 : 0;
+                      const doneRatio = rowProg ? rowProg.doneRatio : stored ? totalRatio : 0;
                       const canPreview = Boolean(stored || (item.kind === 'auto_gsheet' && item.file && isDone));
 
                       return (
@@ -10061,9 +10266,6 @@ export default function App() {
                               <span className="px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-500 text-[10px] font-medium">
                                 {item.segmentLabel}
                               </span>
-                              <span className="font-mono text-[11px] text-slate-400">
-                                {item.variableName}
-                              </span>
                             </div>
                           </td>
                           <td className="px-4 py-3 text-slate-600 font-medium tabular-nums whitespace-nowrap">
@@ -10073,16 +10275,16 @@ export default function App() {
                             <div className="flex items-center gap-2.5">
                               <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden border border-slate-200/70 min-w-[90px]">
                                 <div
-                                  className={`h-full transition-all duration-150 rounded-full ${
-                                    isErr ? 'bg-rose-500' : isDone ? 'bg-emerald-500' : 'bg-blue-600'
+                                  className={`h-full transition-none rounded-full ${
+                                    isErr ? 'bg-rose-500' : isCancelled ? 'bg-amber-500' : isDone ? 'bg-emerald-500' : 'bg-blue-600'
                                   }`}
                                   style={{ width: `${pct}%` }}
                                 />
                               </div>
                               <span className={`font-semibold tabular-nums whitespace-nowrap ${
-                                isErr ? 'text-rose-600' : isDone ? 'text-emerald-700' : 'text-slate-600'
+                                isErr ? 'text-rose-600' : isCancelled ? 'text-amber-600' : isDone ? 'text-emerald-700' : 'text-slate-600'
                               }`}>
-                                {pct}% ({doneRatio}/1)
+                                {pct}% ({doneRatio}/{totalRatio})
                               </span>
                             </div>
                           </td>
@@ -10118,66 +10320,6 @@ export default function App() {
                 </table>
               </div>
             </div>
-
-            {/* Optional Collapsible Manual Upload Dropzone */}
-            {showManualDropPanel && (
-              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                      Manual File Staging (.xlsx / .csv)
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Drop or select individual files to add them to the Unified Processing Queue above.
-                    </p>
-                  </div>
-                  {totalPendingCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => clearPendingSlotFiles()}
-                      className="text-xs font-semibold text-rose-600 hover:text-rose-700"
-                    >
-                      Clear Staged ({totalPendingCount})
-                    </button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  {[
-                    { slot: 'lead' as const, title: 'Main Cohort / Lead Raw', ref: leadInputRef, icon: FileSpreadsheet },
-                    { slot: 'dnd' as const, title: 'Exclude / DND Files', ref: dndInputRef, icon: ShieldBan },
-                    { slot: 'call' as const, title: 'Call Details Workbook', ref: callInputRef, icon: PhoneCall },
-                  ].map(({ slot, title, ref, icon: Icon }) => (
-                    <div
-                      key={slot}
-                      onDragOver={(e) => e.preventDefault()}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        if (e.dataTransfer.files?.length) stageSlotFiles(slot, e.dataTransfer.files);
-                      }}
-                      className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 p-3 flex items-center justify-between gap-2"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Icon className="w-4 h-4 text-blue-600 shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-slate-800 truncate">{title}</p>
-                          <p className="text-[11px] text-slate-500 tabular-nums">
-                            {pendingSlotFiles[slot].length} staged · {uploadedBySlot[slot].length} loaded
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => ref.current?.click()}
-                        className="px-2.5 py-1.5 rounded-md bg-white border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 shrink-0"
-                      >
-                        Choose
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
         )}
 
@@ -10615,9 +10757,9 @@ export default function App() {
             <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-bold text-slate-900">Ready Lead Lists (Retention &amp; Acquisition)</h2>
+                  <h2 className="text-sm font-bold text-slate-900">Ready Lead Lists (Main Cohort)</h2>
                   <p className="text-xs text-slate-500">
-                    Export filtered Acquisition CSV lists and enriched Retention Main Cohort workbooks.
+                    Export enriched Main Cohort workbooks and DND Summary workbooks.
                   </p>
                 </div>
 
@@ -10714,53 +10856,6 @@ export default function App() {
                   </div>
                 </div>
               </div>
-
-              {acquisitionLeadSummaries.length > 0 ? (
-                <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        <th className="px-4 py-2.5">Segment 2 Lead List</th>
-                        <th className="px-4 py-2.5">Source File</th>
-                        <th className="px-4 py-2.5 text-right">Raw Rows</th>
-                        <th className="px-4 py-2.5 text-right">Excluded (DND/Called)</th>
-                        <th className="px-4 py-2.5 text-right">Ready MSISDNs</th>
-                        <th className="px-4 py-2.5 text-right">Export</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {acquisitionLeadSummaries.map((item) => (
-                        <tr key={item.fileName} className="hover:bg-slate-50/80">
-                          <td className="px-4 py-2.5 font-semibold text-slate-900">{item.label}</td>
-                          <td className="px-4 py-2.5 font-mono text-slate-600">{item.fileName}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-slate-700">{item.rawCount.toLocaleString()}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-rose-600 font-medium">{item.excludedCount.toLocaleString()}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums font-bold text-emerald-700">{item.readyMsisdns.length.toLocaleString()}</td>
-                          <td className="px-4 py-2.5 text-right">
-                            <button
-                              type="button"
-                              disabled={item.readyMsisdns.length === 0}
-                              onClick={() => {
-                                const csv = `\uFEFFMSISDN\n${item.readyMsisdns.join('\n')}`;
-                                const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-                                triggerBlobDownload(blob, `Ready_${item.fileName.replace(/\.[^/.]+$/, '')}.csv`);
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:border-blue-400 hover:text-blue-700 disabled:opacity-40 text-xs font-semibold text-slate-700 transition"
-                            >
-                              <Download className="w-3 h-3" />
-                              <span>CSV</span>
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-500">
-                  No Segment 2 Acquisition Lead files loaded yet. Select Base Folder and click Process in Tab 1 to compute filtered Ready Lead Lists.
-                </div>
-              )}
             </div>
 
             {/* Retention Main Cohort & Inspector Tabs */}
@@ -11053,17 +11148,18 @@ export default function App() {
         )}
       </main>
 
-      {/* Path Settings Modal (3-Dot Menu) */}
+      {/* Settings Modal (3-Dot Menu) */}
       {showMappingModal && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-4xl w-full p-6 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Path Settings</h3>
-                <p className="text-xs text-slate-500">
-                  Edit all 16 source paths across the 5 segments. Saved to <span className="font-mono">localStorage</span> and <span className="font-mono">config.json</span>.
-                </p>
-              </div>
+        <div
+          onClick={() => setShowMappingModal(false)}
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full p-5 sm:p-6 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">Settings</h3>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -11085,15 +11181,15 @@ export default function App() {
                   type="button"
                   onClick={() => setShowMappingModal(false)}
                   className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100"
-                  aria-label="Close Path Settings"
+                  aria-label="Close Settings"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            {/* Modal Tabs */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+            {/* Modal Tabs: Path Mapping | Status Mapping */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -11104,7 +11200,7 @@ export default function App() {
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  Source Paths (16)
+                  Path Mapping
                 </button>
                 <button
                   type="button"
@@ -11115,7 +11211,7 @@ export default function App() {
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  Status Mapping Rules
+                  Status Mapping
                 </button>
               </div>
 
@@ -11125,109 +11221,67 @@ export default function App() {
                   onClick={() => setModalSegmentFocus('all')}
                   className="text-xs font-semibold text-blue-600 hover:text-blue-800"
                 >
-                  Show All 5 Segments (16 paths)
+                  Show All Segments
                 </button>
               )}
             </div>
 
             {mappingModalTab === 'segments' ? (
               <div className="space-y-4">
-                {/* Base Folder & Target Date Controls */}
-                <div className="bg-blue-50/50 border border-blue-200/80 rounded-xl p-4">
-                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-                    <div className="md:col-span-7 space-y-1">
-                      <label className="text-xs font-bold text-slate-800 block">Base Folder</label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={pathConfig.baseFolder}
-                          onChange={(e) => setPathConfig(prev => ({ ...prev, baseFolder: e.target.value }))}
-                          className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleSelectBaseFolder}
-                          disabled={isLoadingFromPath !== null}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                          <span>Select Folder</span>
-                        </button>
-                      </div>
-                    </div>
-                    <div className="md:col-span-5 space-y-1">
-                      <label className="text-xs font-bold text-slate-800 block">
-                        Target Date ({formatYMDToDDMMMMYYYY(pathConfig.targetDateYMD)})
-                      </label>
+                {/* Base Folder & Target Date */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                  <div className="md:col-span-8 space-y-1">
+                    <label className="text-xs font-semibold text-slate-700 block">Base Folder</label>
+                    <div className="flex items-center gap-2">
                       <input
-                        type="date"
-                        value={pathConfig.targetDateYMD}
-                        onChange={(e) => handleTargetDateChange(e.target.value)}
-                        className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        type="text"
+                        value={pathConfig.baseFolder}
+                        onChange={(e) => setPathConfig(prev => ({ ...prev, baseFolder: e.target.value }))}
+                        className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                       />
+                      <button
+                        type="button"
+                        onClick={handleSelectBaseFolder}
+                        disabled={isLoadingFromPath !== null}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Select Folder</span>
+                      </button>
                     </div>
+                  </div>
+                  <div className="md:col-span-4 space-y-1">
+                    <label className="text-xs font-semibold text-slate-700 block">Target Date</label>
+                    <input
+                      type="date"
+                      value={pathConfig.targetDateYMD}
+                      onChange={(e) => handleTargetDateChange(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
                   </div>
                 </div>
 
-                {/* All 5 Segments */}
+                {/* Clean Segment Path Inputs */}
                 {SEGMENT_GROUP_META.filter(g => modalSegmentFocus === 'all' || g.id === modalSegmentFocus).map((group) => {
                   const groupLocalItems = segmentValidation.localItems.filter(i => i.spec.segmentId === group.id);
-                  const counts = segmentValidation.readinessBySegment[group.id];
 
                   return (
-                    <div key={group.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h4 className="text-sm font-bold text-slate-900">{group.modalTitle}</h4>
-                          <p className="text-xs text-slate-500">{group.description}</p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-700 tabular-nums">
-                            {counts.ready}/{counts.total} ready
-                          </span>
-                          <span className="text-xs font-semibold text-slate-600 tabular-nums">
-                            {group.totalPaths} {group.totalPaths === 1 ? 'path' : 'paths'}
-                          </span>
-                        </div>
-                      </div>
+                    <div key={group.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700">{group.modalTitle}</h4>
 
                       <div className="space-y-2">
                         {groupLocalItems.map((item) => (
-                          <div key={item.spec.key} className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-800 font-mono text-xs font-bold">
-                                  {item.spec.variableName}
-                                </span>
-                                <span className="text-xs font-semibold text-slate-700">{item.spec.label}</span>
-                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px] font-bold">
-                                  {item.spec.typeTag}
-                                </span>
-                                {item.spec.sheetHint && (
-                                  <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-semibold">
-                                    {item.spec.sheetHint}
-                                  </span>
-                                )}
-                                {item.isOverridden && (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold">
-                                    Override
-                                  </span>
-                                )}
-                              </div>
+                          <div key={item.spec.key} className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-800">{item.spec.label}</span>
                               {item.isFound ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">
-                                  <Check className="w-3.5 h-3.5" />
-                                  <span>Found ✓</span>
-                                </span>
+                                <span className="text-[11px] font-bold text-emerald-700">Found ✓</span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-xs font-bold">
-                                  <X className="w-3.5 h-3.5" />
-                                  <span>Missing ✗</span>
-                                </span>
+                                <span className="text-[11px] font-bold text-rose-600">Missing ✗</span>
                               )}
                             </div>
 
-                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                            <div className="flex items-center gap-2">
                               <input
                                 type="text"
                                 value={item.effectivePath}
@@ -11245,10 +11299,9 @@ export default function App() {
                                   rowBrowseKeyRef.current = item.spec.key;
                                   rowBrowseInputRef.current?.click();
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
+                                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
                               >
-                                <FolderOpen className="w-3.5 h-3.5" />
-                                <span>Browse</span>
+                                Browse
                               </button>
                               {item.isOverridden && (
                                 <button
@@ -11265,47 +11318,24 @@ export default function App() {
                                       return { ...prev, overrides: nextOverrides };
                                     });
                                   }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 shrink-0"
+                                  className="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 shrink-0"
                                 >
-                                  <RotateCcw className="w-3.5 h-3.5" />
-                                  <span>Reset</span>
+                                  Reset
                                 </button>
                               )}
                             </div>
                           </div>
                         ))}
 
-                        {/* Segment 3 includes the fixed/editable Auto Google Sheet CSV source (manual_exclude) */}
                         {group.id === 'system_exclude' && (
-                          <div className="bg-blue-50/40 rounded-lg border border-blue-200 p-3 space-y-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="px-2 py-0.5 rounded bg-blue-100 border border-blue-200 text-blue-800 font-mono text-xs font-bold">
-                                  manual_exclude
-                                </span>
-                                <span className="text-xs font-semibold text-slate-800">Manual Exclude (Google Sheet)</span>
-                                <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 font-mono text-[10px] font-bold">
-                                  CSV
-                                </span>
-                                <span className="px-1.5 py-0.5 rounded bg-white border border-blue-200 text-blue-700 font-mono text-[10px] font-bold">
-                                  URL
-                                </span>
-                                <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[10px] font-semibold">
-                                  Auto Google Sheet · loaded with .astype(str)
-                                </span>
-                              </div>
+                          <div className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-800">Manual Exclude (Google Sheet)</span>
                               {segmentValidation.isGsheetLinked ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 text-xs font-bold">
-                                  <Link2 className="w-3.5 h-3.5" />
-                                  <span>Linked 🔗</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">
-                                  <span>Auto Ready</span>
-                                </span>
-                              )}
+                                <span className="text-[11px] font-bold text-blue-700">Linked 🔗</span>
+                              ) : null}
                             </div>
-                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                            <div className="flex items-center gap-2">
                               <input
                                 type="url"
                                 value={pathConfig.manualExcludeUrl}
@@ -11313,20 +11343,15 @@ export default function App() {
                                   setPathConfig(prev => ({ ...prev, manualExcludeUrl: e.target.value }))
                                 }
                                 placeholder="https://docs.google.com/spreadsheets/d/.../export?format=csv"
-                                className="flex-1 min-w-0 px-3 py-1.5 border border-blue-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                               />
                               <button
                                 type="button"
                                 onClick={() => void fetchGoogleSheetExcludeCsv()}
                                 disabled={!segmentValidation.isGsheetLinked || gsheetFetchState.status === 'fetching'}
-                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold shrink-0"
+                                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold shrink-0"
                               >
-                                {gsheetFetchState.status === 'fetching' ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <RefreshCw className="w-3.5 h-3.5" />
-                                )}
-                                <span>Fetch CSV</span>
+                                {gsheetFetchState.status === 'fetching' ? 'Fetching...' : 'Fetch CSV'}
                               </button>
                             </div>
                             {gsheetFetchState.message && (
@@ -11357,7 +11382,7 @@ export default function App() {
                     }}
                     className="px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg"
                   >
-                    Reset Local Paths to Defaults
+                    Reset Defaults
                   </button>
                   <div className="flex items-center gap-2">
                     <button
@@ -11371,10 +11396,9 @@ export default function App() {
                           void loadSlotFromConfiguredPath('all', false);
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition"
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Save &amp; Match All Files</span>
+                      Save &amp; Match
                     </button>
                     <button
                       type="button"
@@ -11387,163 +11411,89 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="space-y-5">
-                <div className="bg-blue-50/50 p-4 rounded-xl border border-blue-200/80 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-sm font-bold text-slate-900">Extra Slot Path Overrides</h4>
-                      <p className="text-xs text-slate-500">
-                        Optional custom file paths, folder paths, or URLs per slot.
-                      </p>
-                    </div>
+              <div className="space-y-4">
+                <form onSubmit={handleAddRule} className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+                    <input
+                      type="text"
+                      placeholder="Keyword"
+                      value={newKeyword}
+                      onChange={(e) => setNewKeyword(e.target.value)}
+                      required
+                      className="sm:col-span-4 px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Assigned Status"
+                      value={newStatus}
+                      onChange={(e) => setNewStatus(e.target.value)}
+                      required
+                      className="sm:col-span-4 px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      placeholder="Priority"
+                      value={newPriority}
+                      onChange={(e) => setNewPriority(Number(e.target.value))}
+                      required
+                      className="sm:col-span-2 px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
                     <button
-                      type="button"
-                      onClick={resetSlotFilePaths}
-                      className="text-xs font-semibold text-rose-600 hover:text-rose-700 shrink-0"
+                      type="submit"
+                      className="sm:col-span-2 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition"
                     >
-                      Clear All Paths
+                      Add
                     </button>
                   </div>
+                </form>
 
-                  <div className="space-y-3">
-                    {([
-                      { slot: 'lead' as const, title: '1. Main Cohort File Paths', placeholder: 'e.g. Output_All_File/Main Cohort On (02-December-2026).xlsx' },
-                      { slot: 'acq' as const, title: '2. Acquisition Lead Paths', placeholder: 'e.g. Acquisition_Lead/internal_cold_lead.xlsx' },
-                      { slot: 'dnd' as const, title: '3. Exclude / DND Paths', placeholder: 'e.g. KAM Tagged Customer List.xlsx' },
-                      { slot: 'call' as const, title: '4. Call Details Paths', placeholder: 'e.g. Extra_File/Call_Details_For_TS_Cohort.xlsx' },
-                    ]).map(({ slot, title, placeholder }) => {
-                      const rows = slotFilePaths[slot];
-                      const activeCount = getSlotConfiguredEntries(slotFilePaths, slot).length;
-                      return (
-                        <div key={slot} className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-bold text-slate-800">{title}</span>
-                              {activeCount > 0 && (
-                                <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[10px] font-bold text-blue-700 tabular-nums">
-                                  {activeCount} {activeCount === 1 ? 'path' : 'paths'}
-                                </span>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => addSlotFilePath(slot)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold transition"
-                            >
-                              <Plus className="w-3 h-3" />
-                              <span>Add Path</span>
-                            </button>
-                          </div>
-
-                          <div className="space-y-1.5">
-                            {rows.map((pathVal, idx) => (
-                              <div key={`${slot}-path-${idx}`} className="flex items-center gap-1.5">
-                                <span className="w-6 text-center text-[11px] font-semibold text-slate-400 shrink-0 tabular-nums">
-                                  #{idx + 1}
-                                </span>
-                                <input
-                                  type="text"
-                                  value={pathVal}
-                                  onChange={(e) => updateSlotFilePathAt(slot, idx, e.target.value)}
-                                  placeholder={placeholder}
-                                  className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => removeSlotFilePathAt(slot, idx)}
-                                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 shrink-0"
-                                  title={rows.length > 1 ? 'Remove path' : 'Clear path'}
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ))}
-                          </div>
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                  {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
+                    <div key={rule.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[11px] font-semibold text-slate-500">Priority</span>
+                          <input
+                            type="number"
+                            min={1}
+                            value={rule.priority}
+                            onChange={(e) => updateRulePriority(rule.id, Number(e.target.value))}
+                            className="w-14 px-2 py-1 border border-slate-300 rounded-md text-xs font-bold text-center text-blue-700 bg-white tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            aria-label={`Priority for ${rule.status}`}
+                          />
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="space-y-3">
-                  <h4 className="text-sm font-bold text-slate-900">File-to-Status Mapping Rules</h4>
-                  <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <input
-                        type="text"
-                        placeholder="Keyword"
-                        value={newKeyword}
-                        onChange={(e) => setNewKeyword(e.target.value)}
-                        required
-                        className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Assigned Status"
-                        value={newStatus}
-                        onChange={(e) => setNewStatus(e.target.value)}
-                        required
-                        className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="number"
-                          min={1}
-                          placeholder="Priority"
-                          value={newPriority}
-                          onChange={(e) => setNewPriority(Number(e.target.value))}
-                          required
-                          className="w-20 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                        <button
-                          type="submit"
-                          className="flex-1 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition"
-                        >
-                          Add
-                        </button>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 truncate">{rule.status}</p>
+                          <p className="text-[11px] text-slate-500 font-mono truncate">{rule.keyword}</p>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => deleteRule(rule.id)}
+                        className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg shrink-0"
+                        title="Delete rule"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
-                  </form>
-
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                    {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
-                      <div key={rule.id} className="p-3 flex items-center justify-between hover:bg-slate-50">
-                        <div className="flex items-center gap-3">
-                          <span className="w-6 h-6 rounded-lg bg-blue-100 text-blue-700 font-bold text-xs flex items-center justify-center tabular-nums">
-                            P{rule.priority}
-                          </span>
-                          <div>
-                            <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
-                            <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => deleteRule(rule.id)}
-                          className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg"
-                          title="Delete rule"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                  ))}
                 </div>
 
                 <div className="flex items-center justify-between pt-2 border-t border-slate-100">
                   <button
                     type="button"
                     onClick={resetMappingRules}
-                    className="px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 rounded-lg"
+                    className="px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg"
                   >
-                    Reset Rules to Defaults
+                    Reset Defaults
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowMappingModal(false)}
-                    className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
+                    className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold"
                   >
-                    Save &amp; Close
+                    Done
                   </button>
                 </div>
               </div>
@@ -11553,8 +11503,14 @@ export default function App() {
       )}
       {/* File Preview Modal (accessible from Step 1 Selected & Uploaded files) */}
       {previewModalTarget && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-6xl w-full p-5 space-y-4 border border-slate-200 max-h-[90vh] flex flex-col">
+        <div
+          onClick={() => setPreviewModalTarget(null)}
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl max-w-6xl w-full p-5 space-y-4 border border-slate-200 max-h-[90vh] flex flex-col"
+          >
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3 shrink-0">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
