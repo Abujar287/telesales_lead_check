@@ -312,6 +312,8 @@ const formatYMDToDDMMMMYYYY = (ymd: string): string => {
 
 const DEFAULT_BASE_FOLDER = 'H:\\My Drive\\Python\\Telesales_Lead';
 const DEFAULT_TARGET_DATE_YMD = '2026-12-02';
+const DEFAULT_MANUAL_EXCLUDE_URL =
+  'https://docs.google.com/spreadsheets/d/1CHppcj1IU6oI2H35_P74GmJMag70e85lx3mYatAXpUE/export?format=csv';
 const PATH_CONFIG_STORAGE_KEY = 'telesales_path_mapping_config_v1';
 
 type SegmentGroupId =
@@ -324,7 +326,6 @@ type SegmentLocalKey =
   | 'metabase_DND'
   | 'kam'
   | 'recent_ordered_customer'
-  | 'extra_dnd_list_lead'
   | 'manual_exclude_xlsx'
   | 'ordered_customer'
   | 'previous_month';
@@ -364,23 +365,23 @@ const SEGMENT_GROUP_META: Array<{
     id: 'main_cohort',
     number: 1,
     pillTitle: 'Main Cohort',
-    modalTitle: 'Segment 1: Main Cohort',
+    modalTitle: 'Main Cohort',
     totalPaths: 1,
     description: 'Dynamic Main Cohort workbook resolved by Base Folder & Target Date.',
   },
   {
     id: 'system_exclude',
     number: 2,
-    pillTitle: 'System Exclude File',
-    modalTitle: 'Segment 2: System Exclude File',
-    totalPaths: 7,
-    description: '6 local exclude files plus 1 fixed/editable Auto Google Sheet CSV source.',
+    pillTitle: 'Exclude File',
+    modalTitle: 'Exclude File',
+    totalPaths: 6,
+    description: '5 local exclude files plus 1 fixed/editable Auto Google Sheet CSV source.',
   },
   {
     id: 'called_customers',
     number: 3,
     pillTitle: 'Telesales Called Customers File',
-    modalTitle: 'Segment 3: Telesales Called Customers File',
+    modalTitle: 'Telesales Called Customers File',
     totalPaths: 1,
     description: 'Call history workbook containing Sheet1 (Dialed) and Sheet2 (Answered).',
   },
@@ -400,30 +401,30 @@ const resolveFolderSubPath = (baseFolder: string, relativePath: string): string 
 };
 
 const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
-  // Segment 1: Main Cohort (1 path)
+  // Main Cohort (1 path)
   {
     key: 'main_cohort',
-    variableName: 'main_cohort',
+    variableName: 'Main Cohort',
     segmentId: 'main_cohort',
     segmentNumber: 1,
     segmentLabel: 'Main Cohort',
     slot: 'lead',
-    label: 'Main Cohort Input',
+    label: 'Main Cohort',
     typeTag: 'XLSX',
     subfolder: 'Output_All_File',
     getFileName: (targetDateYMD: string) => `Main Cohort On (${formatYMDToDDMMMMYYYY(targetDateYMD)}).xlsx`,
     getDefaultPath: (baseFolder: string, targetDateYMD: string) => resolveMainCohortPath(baseFolder, targetDateYMD),
     readPrefix: 'pd.read_excel',
   },
-  // Segment 2: System Exclude File (6 local + 1 auto Google Sheet = 7 paths)
+  // Exclude File (5 local + 1 auto Google Sheet = 6 paths)
   {
     key: 'metabase_DND',
     variableName: 'metabase_DND',
     segmentId: 'system_exclude',
     segmentNumber: 2,
-    segmentLabel: 'System Exclude File',
+    segmentLabel: 'Exclude File',
     slot: 'dnd',
-    label: 'Metabase DND List',
+    label: 'metabase_DND',
     typeTag: 'XLSX',
     getFileName: () => 'metabase dnd list.xlsx',
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'metabase dnd list.xlsx'),
@@ -434,9 +435,9 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     variableName: 'kam',
     segmentId: 'system_exclude',
     segmentNumber: 2,
-    segmentLabel: 'System Exclude File',
+    segmentLabel: 'Exclude File',
     slot: 'dnd',
-    label: 'KAM Tagged Customer List',
+    label: 'kam',
     typeTag: 'XLSX',
     getFileName: () => 'KAM Tagged Customer List.xlsx',
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'KAM Tagged Customer List.xlsx'),
@@ -447,25 +448,12 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     variableName: 'recent_ordered_customer',
     segmentId: 'system_exclude',
     segmentNumber: 2,
-    segmentLabel: 'System Exclude File',
+    segmentLabel: 'Exclude File',
     slot: 'dnd',
-    label: 'Recent Ordered Customer',
+    label: 'recent_ordered_customer',
     typeTag: 'XLSX',
     getFileName: () => 'recent_ordered_customer.xlsx',
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'recent_ordered_customer.xlsx'),
-    readPrefix: 'pd.read_excel',
-  },
-  {
-    key: 'extra_dnd_list_lead',
-    variableName: 'extra_dnd_list_lead',
-    segmentId: 'system_exclude',
-    segmentNumber: 2,
-    segmentLabel: 'System Exclude File',
-    slot: 'dnd',
-    label: 'Extra DND List Lead',
-    typeTag: 'XLSX',
-    getFileName: () => 'extra_dnd_list_lead.xlsx',
-    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'extra_dnd_list_lead.xlsx'),
     readPrefix: 'pd.read_excel',
   },
   {
@@ -473,9 +461,9 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     variableName: 'manual_exclude_xlsx',
     segmentId: 'system_exclude',
     segmentNumber: 2,
-    segmentLabel: 'System Exclude File',
+    segmentLabel: 'Exclude File',
     slot: 'dnd',
-    label: 'Manual Exclude List (Excel)',
+    label: 'manual_exclude_xlsx',
     typeTag: 'XLSX',
     getFileName: () => 'Manual Exclude list.xlsx',
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Manual Exclude list.xlsx'),
@@ -486,23 +474,23 @@ const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
     variableName: 'ordered_customer',
     segmentId: 'system_exclude',
     segmentNumber: 2,
-    segmentLabel: 'System Exclude File',
+    segmentLabel: 'Exclude File',
     slot: 'dnd',
-    label: 'Partner Ordered Customer List',
+    label: 'ordered_customer',
     typeTag: 'XLSX',
     getFileName: () => 'Partner Ordered Customer list.xlsx',
     getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Partner Ordered Customer list.xlsx'),
     readPrefix: 'pd.read_excel',
   },
-  // Segment 3: Telesales Called Customers File (1 path)
+  // Telesales Called Customers File (1 path)
   {
     key: 'previous_month',
-    variableName: 'previous_month',
+    variableName: 'Call_Details_For_TS_Cohort',
     segmentId: 'called_customers',
     segmentNumber: 3,
     segmentLabel: 'Telesales Called Customers File',
     slot: 'call',
-    label: 'Previous Month Call Details',
+    label: 'Call_Details_For_TS_Cohort',
     typeTag: 'XLSX',
     sheetHint: 'Sheet1 = Dialed | Sheet2 = Answered',
     subfolder: 'Extra_File',
@@ -527,7 +515,10 @@ const hydratePathConfig = (fallbackDateYMD: string): PathMappingConfig => {
           : DEFAULT_BASE_FOLDER,
         targetDateYMD: validDate,
         overrides: parsed.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {},
-        manualExcludeUrl: typeof parsed.manualExcludeUrl === 'string' ? parsed.manualExcludeUrl : '',
+        manualExcludeUrl:
+          typeof parsed.manualExcludeUrl === 'string' && parsed.manualExcludeUrl.trim()
+            ? parsed.manualExcludeUrl
+            : DEFAULT_MANUAL_EXCLUDE_URL,
       };
     }
   } catch { /* fallback */ }
@@ -535,7 +526,7 @@ const hydratePathConfig = (fallbackDateYMD: string): PathMappingConfig => {
     baseFolder: DEFAULT_BASE_FOLDER,
     targetDateYMD: fallbackDateYMD,
     overrides: {},
-    manualExcludeUrl: '',
+    manualExcludeUrl: DEFAULT_MANUAL_EXCLUDE_URL,
   };
 };
 
@@ -2296,7 +2287,7 @@ export default function App() {
 
     const readinessBySegment: Record<SegmentGroupId, { total: number; ready: number }> = {
       main_cohort: { total: 1, ready: 0 },
-      system_exclude: { total: 7, ready: 1 }, // 1 Auto Google Sheet is always counted ready
+      system_exclude: { total: 6, ready: 1 }, // 5 local + 1 Auto Google Sheet
       called_customers: { total: 1, ready: 0 },
     };
 
@@ -10994,7 +10985,7 @@ export default function App() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full p-5 sm:p-6 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto"
+            className="bg-white rounded-2xl shadow-2xl max-w-5xl w-full p-5 sm:p-6 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
               <h3 className="text-base font-bold text-slate-900">Settings</h3>
@@ -11059,7 +11050,7 @@ export default function App() {
                   onClick={() => setModalSegmentFocus('all')}
                   className="text-xs font-semibold text-blue-600 hover:text-blue-800"
                 >
-                  Show All Segments
+                  Show All
                 </button>
               )}
             </div>
@@ -11099,112 +11090,170 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Clean Segment Path Inputs */}
-                {SEGMENT_GROUP_META.filter(g => modalSegmentFocus === 'all' || g.id === modalSegmentFocus).map((group) => {
-                  const groupLocalItems = segmentValidation.localItems.filter(i => i.spec.segmentId === group.id);
+                {/* Source | File Name | Path Table */}
+                {(() => {
+                  const byKey = new Map(segmentValidation.localItems.map(it => [it.spec.key, it]));
+                  const showMainCohort = modalSegmentFocus === 'all' || modalSegmentFocus === 'main_cohort';
+                  const showExclude = modalSegmentFocus === 'all' || modalSegmentFocus === 'system_exclude';
+                  const showCalled = modalSegmentFocus === 'all' || modalSegmentFocus === 'called_customers';
 
-                  return (
-                    <div key={group.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
-                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700">{group.modalTitle}</h4>
+                  const mainCohortItem = byKey.get('main_cohort');
+                  const excludeBeforeGsheet = (['metabase_DND', 'kam', 'recent_ordered_customer', 'manual_exclude_xlsx'] as SegmentLocalKey[])
+                    .map(k => byKey.get(k))
+                    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+                  const orderedCustomerItem = byKey.get('ordered_customer');
+                  const calledItem = byKey.get('previous_month');
 
-                      <div className="space-y-2">
-                        {groupLocalItems.map((item) => (
-                          <div key={item.spec.key} className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-slate-800">{item.spec.label}</span>
-                              {item.isFound ? (
-                                <span className="text-[11px] font-bold text-emerald-700">Found ✓</span>
-                              ) : (
-                                <span className="text-[11px] font-bold text-rose-600">Missing ✗</span>
-                              )}
-                            </div>
-
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                value={item.effectivePath}
-                                onChange={(e) =>
-                                  setPathConfig(prev => ({
-                                    ...prev,
-                                    overrides: { ...prev.overrides, [item.spec.key]: e.target.value },
-                                  }))
-                                }
-                                className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  rowBrowseKeyRef.current = item.spec.key;
-                                  rowBrowseInputRef.current?.click();
-                                }}
-                                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
-                              >
-                                Browse
-                              </button>
-                              {item.isOverridden && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setManualOverrideFiles(prev => {
-                                      const next = { ...prev };
-                                      delete next[item.spec.key];
-                                      return next;
-                                    });
-                                    setPathConfig(prev => {
-                                      const nextOverrides = { ...prev.overrides };
-                                      delete nextOverrides[item.spec.key];
-                                      return { ...prev, overrides: nextOverrides };
-                                    });
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 shrink-0"
-                                >
-                                  Reset
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-
-                        {group.id === 'system_exclude' && (
-                          <div className="bg-white rounded-lg border border-slate-200 p-2.5 space-y-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-slate-800">Manual Exclude (Google Sheet)</span>
-                              {segmentValidation.isGsheetLinked ? (
-                                <span className="text-[11px] font-bold text-blue-700">Linked 🔗</span>
-                              ) : null}
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="url"
-                                value={pathConfig.manualExcludeUrl}
-                                onChange={(e) =>
-                                  setPathConfig(prev => ({ ...prev, manualExcludeUrl: e.target.value }))
-                                }
-                                placeholder="https://docs.google.com/spreadsheets/d/.../export?format=csv"
-                                className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => void fetchGoogleSheetExcludeCsv()}
-                                disabled={!segmentValidation.isGsheetLinked || gsheetFetchState.status === 'fetching'}
-                                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold shrink-0"
-                              >
-                                {gsheetFetchState.status === 'fetching' ? 'Fetching...' : 'Fetch CSV'}
-                              </button>
-                            </div>
-                            {gsheetFetchState.message && (
-                              <p className={`text-[11px] font-medium ${
-                                gsheetFetchState.status === 'error' ? 'text-amber-700' : 'text-emerald-700'
-                              }`}>
-                                {gsheetFetchState.message}
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </div>
+                  const renderLocalRowControls = (item: NonNullable<typeof mainCohortItem>) => (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={item.effectivePath}
+                        onChange={(e) =>
+                          setPathConfig(prev => ({
+                            ...prev,
+                            overrides: { ...prev.overrides, [item.spec.key]: e.target.value },
+                          }))
+                        }
+                        className="flex-1 min-w-0 px-2.5 py-1 border border-slate-300 rounded text-xs font-mono bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          rowBrowseKeyRef.current = item.spec.key;
+                          rowBrowseInputRef.current?.click();
+                        }}
+                        className="px-2 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 shrink-0"
+                      >
+                        Browse
+                      </button>
+                      {item.isOverridden && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualOverrideFiles(prev => {
+                              const next = { ...prev };
+                              delete next[item.spec.key];
+                              return next;
+                            });
+                            setPathConfig(prev => {
+                              const nextOverrides = { ...prev.overrides };
+                              delete nextOverrides[item.spec.key];
+                              return { ...prev, overrides: nextOverrides };
+                            });
+                          }}
+                          className="px-2 py-1 rounded border border-amber-200 bg-amber-50 hover:bg-amber-100 text-[11px] font-semibold text-amber-800 shrink-0"
+                        >
+                          Reset
+                        </button>
+                      )}
                     </div>
                   );
-                })}
+
+                  return (
+                    <div className="overflow-x-auto border border-slate-300 rounded-lg">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 border-b border-slate-300 text-slate-900 font-bold">
+                            <th className="px-3 py-2 border-r border-slate-300 whitespace-nowrap w-56">Source</th>
+                            <th className="px-3 py-2 border-r border-slate-300 whitespace-nowrap w-48">File Name</th>
+                            <th className="px-3 py-2">Path</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-300 bg-white">
+                          {showMainCohort && mainCohortItem && (
+                            <tr>
+                              <td className="px-3 py-2 border-r border-slate-300 font-medium text-slate-900 align-middle whitespace-nowrap">
+                                Main Cohort
+                              </td>
+                              <td className="px-3 py-2 border-r border-slate-300 font-mono text-slate-800 align-middle whitespace-nowrap">
+                                Main Cohort
+                              </td>
+                              <td className="px-2.5 py-1.5 align-middle">
+                                {renderLocalRowControls(mainCohortItem)}
+                              </td>
+                            </tr>
+                          )}
+
+                          {showExclude && (
+                            <>
+                              {excludeBeforeGsheet.map((item, idx) => (
+                                <tr key={item.spec.key}>
+                                  {idx === 0 && (
+                                    <td
+                                      rowSpan={excludeBeforeGsheet.length + 1 + (orderedCustomerItem ? 1 : 0)}
+                                      className="px-3 py-2 border-r border-slate-300 font-medium text-slate-900 align-middle whitespace-nowrap bg-white"
+                                    >
+                                      Exclude File
+                                    </td>
+                                  )}
+                                  <td className="px-3 py-2 border-r border-slate-300 font-mono text-slate-800 align-middle whitespace-nowrap">
+                                    {item.spec.label}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 align-middle">
+                                    {renderLocalRowControls(item)}
+                                  </td>
+                                </tr>
+                              ))}
+
+                              <tr>
+                                <td className="px-3 py-2 border-r border-slate-300 font-mono text-slate-800 align-middle whitespace-nowrap">
+                                  manual_exclude
+                                </td>
+                                <td className="px-2.5 py-1.5 align-middle">
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="url"
+                                      value={pathConfig.manualExcludeUrl}
+                                      onChange={(e) =>
+                                        setPathConfig(prev => ({ ...prev, manualExcludeUrl: e.target.value }))
+                                      }
+                                      placeholder={DEFAULT_MANUAL_EXCLUDE_URL}
+                                      className="flex-1 min-w-0 px-2.5 py-1 border border-slate-300 rounded text-xs font-mono bg-white text-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => void fetchGoogleSheetExcludeCsv()}
+                                      disabled={!segmentValidation.isGsheetLinked || gsheetFetchState.status === 'fetching'}
+                                      className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-[11px] font-semibold shrink-0"
+                                    >
+                                      {gsheetFetchState.status === 'fetching' ? 'Fetching...' : 'Fetch CSV'}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+
+                              {orderedCustomerItem && (
+                                <tr>
+                                  <td className="px-3 py-2 border-r border-slate-300 font-mono text-slate-800 align-middle whitespace-nowrap">
+                                    {orderedCustomerItem.spec.label}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 align-middle">
+                                    {renderLocalRowControls(orderedCustomerItem)}
+                                  </td>
+                                </tr>
+                              )}
+                            </>
+                          )}
+
+                          {showCalled && calledItem && (
+                            <tr>
+                              <td className="px-3 py-2 border-r border-slate-300 font-medium text-slate-900 align-middle whitespace-nowrap">
+                                Telesales Called Customers File
+                              </td>
+                              <td className="px-3 py-2 border-r border-slate-300 font-mono text-slate-800 align-middle whitespace-nowrap">
+                                Call_Details_For_TS_Cohort
+                              </td>
+                              <td className="px-2.5 py-1.5 align-middle">
+                                {renderLocalRowControls(calledItem)}
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
                   <button
@@ -11215,7 +11264,7 @@ export default function App() {
                         baseFolder: DEFAULT_BASE_FOLDER,
                         targetDateYMD: DEFAULT_TARGET_DATE_YMD,
                         overrides: {},
-                        manualExcludeUrl: pathConfig.manualExcludeUrl,
+                        manualExcludeUrl: DEFAULT_MANUAL_EXCLUDE_URL,
                       });
                     }}
                     className="px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg"
