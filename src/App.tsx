@@ -9,7 +9,7 @@ import {
   Trash2, FolderOpen, Layers, Settings,
   AlertCircle, ChevronLeft, ChevronRight, MoreVertical, X, Loader2,
   CheckCircle2, ArrowRight, ArrowLeft, ShieldBan, PhoneCall, ChevronDown, Eye,
-  Pencil, RefreshCw, Plus
+  Pencil, RefreshCw, Plus, Calendar, Link2, Check, RotateCcw, Play, Lock
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
@@ -68,13 +68,16 @@ interface MainCohortEnrichedRow {
   ad: string;
 }
 
-type UploadSlot = 'lead' | 'dnd' | 'call';
+type UploadSlot = 'lead' | 'acq' | 'dnd' | 'call';
 
 interface StoredFile {
   fileName: string;
   uploadSlot?: UploadSlot;
   isCohort: boolean;
   isMainCohort?: boolean;
+  isAcquisitionLead?: boolean;
+  acqSpecKey?: SegmentLocalKey;
+  acqLabel?: string;
   msisdns?: string[];
   cohortRows?: CohortCallRow[];
   mainCohortSheetName?: string;
@@ -98,6 +101,7 @@ interface CohortSegmentConfig {
 
 interface SlotFilePaths {
   lead: string[];
+  acq: string[];
   dnd: string[];
   call: string[];
 }
@@ -117,7 +121,7 @@ const parseConfiguredPathEntries = (raw: string): string[] =>
 
 const normalizeSlotPathList = (val: unknown): string[] => {
   if (Array.isArray(val)) {
-    const cleaned = val.map(v => (typeof v === 'string' ? v : '')).filter((_, idx, arr) => arr.length === 1 || true);
+    const cleaned = val.map(v => (typeof v === 'string' ? v : ''));
     return cleaned.length > 0 ? cleaned : [''];
   }
   if (typeof val === 'string') {
@@ -129,6 +133,7 @@ const normalizeSlotPathList = (val: unknown): string[] => {
 
 const DEFAULT_SLOT_FILE_PATHS: SlotFilePaths = {
   lead: [''],
+  acq: [''],
   dnd: [''],
   call: [''],
 };
@@ -140,6 +145,7 @@ const hydrateSlotFilePaths = (): SlotFilePaths => {
       const parsed = JSON.parse(saved) as Partial<Record<UploadSlot, unknown>>;
       return {
         lead: normalizeSlotPathList(parsed.lead),
+        acq: normalizeSlotPathList(parsed.acq),
         dnd: normalizeSlotPathList(parsed.dnd),
         call: normalizeSlotPathList(parsed.call),
       };
@@ -147,6 +153,7 @@ const hydrateSlotFilePaths = (): SlotFilePaths => {
   } catch { /* fallback */ }
   return {
     lead: [...DEFAULT_SLOT_FILE_PATHS.lead],
+    acq: [...DEFAULT_SLOT_FILE_PATHS.acq],
     dnd: [...DEFAULT_SLOT_FILE_PATHS.dnd],
     call: [...DEFAULT_SLOT_FILE_PATHS.call],
   };
@@ -208,7 +215,9 @@ const DEFAULT_MAPPING_RULES: MappingRule[] = [
   { id: '2', keyword: 'metabase dnd list', status: 'Metabase DND', priority: 2 },
   { id: '3', keyword: 'manual exclude list', status: 'Manual Exclude List', priority: 3 },
   { id: '4', keyword: 'recent_ordered_customer', status: 'Recent Ordered Customer', priority: 4 },
-  { id: '5', keyword: 'partner ordered customer list', status: 'Ordered Customer', priority: 5 },
+  { id: '5', keyword: 'extra_dnd_list_lead', status: 'Extra DND List Lead', priority: 5 },
+  { id: '6', keyword: 'partner ordered customer list', status: 'Ordered Customer', priority: 6 },
+  { id: '7', keyword: 'ordered_customer', status: 'Ordered Customer', priority: 7 },
 ];
 
 const MS_PER_DAY = 86400000;
@@ -287,6 +296,450 @@ const MONTH_MAP: Record<string, number> = {
   dec: 12, december: 12,
 };
 
+const FULL_MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+const formatYMDToDDMMMMYYYY = (ymd: string): string => {
+  const parts = ymd.split('-');
+  if (parts.length !== 3) return ymd;
+  const [y, m, d] = parts;
+  const monthIdx = Number(m) - 1;
+  const monthName = FULL_MONTH_NAMES[monthIdx] || m;
+  return `${d.padStart(2, '0')}-${monthName}-${y}`;
+};
+
+const DEFAULT_BASE_FOLDER = 'H:\\My Drive\\Python\\Telesales_Lead';
+const DEFAULT_TARGET_DATE_YMD = '2026-12-02';
+const PATH_CONFIG_STORAGE_KEY = 'telesales_path_mapping_config_v1';
+
+type SegmentGroupId =
+  | 'retention'
+  | 'acquisition'
+  | 'system_exclude'
+  | 'called_customers'
+  | 'acq_exclude';
+
+type SegmentLocalKey =
+  | 'main_cohort'
+  | 'internal_cold_lead'
+  | 'external_cold_lead'
+  | 'plus_80_sec_lead'
+  | 'info_call_lead'
+  | 'ib_call_lead'
+  | 'reg_this_month'
+  | 'metabase_DND'
+  | 'kam'
+  | 'recent_ordered_customer'
+  | 'extra_dnd_list_lead'
+  | 'manual_exclude_xlsx'
+  | 'previous_month'
+  | 'ordered_customer'
+  | 'acq_exclude_list';
+
+interface PathMappingConfig {
+  baseFolder: string;
+  targetDateYMD: string;
+  overrides: Partial<Record<SegmentLocalKey, string>>;
+  manualExcludeUrl: string;
+}
+
+interface SegmentLocalSpec {
+  key: SegmentLocalKey;
+  variableName: string;
+  segmentId: SegmentGroupId;
+  segmentNumber: 1 | 2 | 3 | 4 | 5;
+  segmentLabel: string;
+  slot: UploadSlot;
+  label: string;
+  typeTag: 'XLSX' | 'CSV';
+  sheetHint?: string;
+  subfolder?: string;
+  getFileName: (targetDateYMD: string) => string;
+  getDefaultPath: (baseFolder: string, targetDateYMD: string) => string;
+  readPrefix: string;
+}
+
+const SEGMENT_GROUP_META: Array<{
+  id: SegmentGroupId;
+  number: 1 | 2 | 3 | 4 | 5;
+  pillTitle: string;
+  modalTitle: string;
+  totalPaths: number;
+  description: string;
+}> = [
+  {
+    id: 'retention',
+    number: 1,
+    pillTitle: 'Retention',
+    modalTitle: 'Segment 1: Retention',
+    totalPaths: 1,
+    description: 'Dynamic Main Cohort workbook resolved by Base Folder & Target Date.',
+  },
+  {
+    id: 'acquisition',
+    number: 2,
+    pillTitle: 'Acquisition',
+    modalTitle: 'Segment 2: Acquisition',
+    totalPaths: 6,
+    description: 'Acquisition lead source sheets matched inside Base Folder or subfolders.',
+  },
+  {
+    id: 'system_exclude',
+    number: 3,
+    pillTitle: 'System Exclude',
+    modalTitle: 'Segment 3: System Exclude File',
+    totalPaths: 6,
+    description: '5 local exclude files plus 1 fixed/editable Auto Google Sheet CSV source.',
+  },
+  {
+    id: 'called_customers',
+    number: 4,
+    pillTitle: 'Called Customers',
+    modalTitle: 'Segment 4: Telesales Called Customers File',
+    totalPaths: 1,
+    description: 'Call history workbook containing Sheet1 (Dialed) and Sheet2 (Answered).',
+  },
+  {
+    id: 'acq_exclude',
+    number: 5,
+    pillTitle: 'Acq Exclude',
+    modalTitle: 'Segment 5: For Acquisition Lead Exclude File',
+    totalPaths: 2,
+    description: 'Partner ordered & acquisition-specific exclusion files.',
+  },
+];
+
+const trimTrailingPathSep = (p: string): string => p.trim().replace(/[\\/]+$/, '');
+
+const resolveMainCohortPath = (baseFolder: string, targetDateYMD: string): string => {
+  const cleanBase = trimTrailingPathSep(baseFolder || DEFAULT_BASE_FOLDER);
+  const formattedDate = formatYMDToDDMMMMYYYY(targetDateYMD);
+  return `${cleanBase}\\Output_All_File\\Main Cohort On (${formattedDate}).xlsx`;
+};
+
+const resolveFolderSubPath = (baseFolder: string, relativePath: string): string => {
+  const cleanBase = trimTrailingPathSep(baseFolder || DEFAULT_BASE_FOLDER);
+  return `${cleanBase}/${relativePath}`;
+};
+
+const SEGMENT_LOCAL_SPECS: SegmentLocalSpec[] = [
+  // Segment 1: Retention (1 path)
+  {
+    key: 'main_cohort',
+    variableName: 'main_cohort',
+    segmentId: 'retention',
+    segmentNumber: 1,
+    segmentLabel: 'Retention',
+    slot: 'lead',
+    label: 'Main Cohort Input',
+    typeTag: 'XLSX',
+    subfolder: 'Output_All_File',
+    getFileName: (targetDateYMD: string) => `Main Cohort On (${formatYMDToDDMMMMYYYY(targetDateYMD)}).xlsx`,
+    getDefaultPath: (baseFolder: string, targetDateYMD: string) => resolveMainCohortPath(baseFolder, targetDateYMD),
+    readPrefix: 'pd.read_excel',
+  },
+  // Segment 2: Acquisition (6 paths)
+  {
+    key: 'internal_cold_lead',
+    variableName: 'internal_cold_lead',
+    segmentId: 'acquisition',
+    segmentNumber: 2,
+    segmentLabel: 'Acquisition',
+    slot: 'acq',
+    label: 'Internal Cold Lead',
+    typeTag: 'XLSX',
+    subfolder: 'Acquisition_Lead',
+    getFileName: () => 'internal_cold_lead.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/internal_cold_lead.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'external_cold_lead',
+    variableName: 'external_cold_lead',
+    segmentId: 'acquisition',
+    segmentNumber: 2,
+    segmentLabel: 'Acquisition',
+    slot: 'acq',
+    label: 'External Cold Lead',
+    typeTag: 'XLSX',
+    subfolder: 'Acquisition_Lead',
+    getFileName: () => 'external_cold_lead.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/external_cold_lead.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'plus_80_sec_lead',
+    variableName: 'plus_80_sec_lead',
+    segmentId: 'acquisition',
+    segmentNumber: 2,
+    segmentLabel: 'Acquisition',
+    slot: 'acq',
+    label: 'Plus 80 Sec Lead',
+    typeTag: 'XLSX',
+    subfolder: 'Acquisition_Lead',
+    getFileName: () => 'plus_80_sec_lead.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/plus_80_sec_lead.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'info_call_lead',
+    variableName: 'info_call_lead',
+    segmentId: 'acquisition',
+    segmentNumber: 2,
+    segmentLabel: 'Acquisition',
+    slot: 'acq',
+    label: 'Info Call Lead',
+    typeTag: 'XLSX',
+    subfolder: 'Acquisition_Lead',
+    getFileName: () => 'info_call_lead.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/info_call_lead.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'ib_call_lead',
+    variableName: 'ib_call_lead',
+    segmentId: 'acquisition',
+    segmentNumber: 2,
+    segmentLabel: 'Acquisition',
+    slot: 'acq',
+    label: 'IB Call Lead',
+    typeTag: 'XLSX',
+    subfolder: 'Acquisition_Lead',
+    getFileName: () => 'ib_call_lead.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/ib_call_lead.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'reg_this_month',
+    variableName: 'reg_this_month',
+    segmentId: 'acquisition',
+    segmentNumber: 2,
+    segmentLabel: 'Acquisition',
+    slot: 'acq',
+    label: 'Reg This Month',
+    typeTag: 'XLSX',
+    subfolder: 'Acquisition_Lead',
+    getFileName: () => 'reg_this_month.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Acquisition_Lead/reg_this_month.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  // Segment 3: System Exclude File (5 local + 1 auto Google Sheet = 6 paths)
+  {
+    key: 'metabase_DND',
+    variableName: 'metabase_DND',
+    segmentId: 'system_exclude',
+    segmentNumber: 3,
+    segmentLabel: 'System Exclude',
+    slot: 'dnd',
+    label: 'Metabase DND List',
+    typeTag: 'XLSX',
+    getFileName: () => 'metabase dnd list.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'metabase dnd list.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'kam',
+    variableName: 'kam',
+    segmentId: 'system_exclude',
+    segmentNumber: 3,
+    segmentLabel: 'System Exclude',
+    slot: 'dnd',
+    label: 'KAM Tagged Customer List',
+    typeTag: 'XLSX',
+    getFileName: () => 'KAM Tagged Customer List.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'KAM Tagged Customer List.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'recent_ordered_customer',
+    variableName: 'recent_ordered_customer',
+    segmentId: 'system_exclude',
+    segmentNumber: 3,
+    segmentLabel: 'System Exclude',
+    slot: 'dnd',
+    label: 'Recent Ordered Customer',
+    typeTag: 'XLSX',
+    getFileName: () => 'recent_ordered_customer.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'recent_ordered_customer.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'extra_dnd_list_lead',
+    variableName: 'extra_dnd_list_lead',
+    segmentId: 'system_exclude',
+    segmentNumber: 3,
+    segmentLabel: 'System Exclude',
+    slot: 'dnd',
+    label: 'Extra DND List Lead',
+    typeTag: 'XLSX',
+    getFileName: () => 'extra_dnd_list_lead.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'extra_dnd_list_lead.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'manual_exclude_xlsx',
+    variableName: 'manual_exclude_xlsx',
+    segmentId: 'system_exclude',
+    segmentNumber: 3,
+    segmentLabel: 'System Exclude',
+    slot: 'dnd',
+    label: 'Manual Exclude List (Excel)',
+    typeTag: 'XLSX',
+    getFileName: () => 'Manual Exclude list.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Manual Exclude list.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  // Segment 4: Telesales Called Customers File (1 path)
+  {
+    key: 'previous_month',
+    variableName: 'previous_month',
+    segmentId: 'called_customers',
+    segmentNumber: 4,
+    segmentLabel: 'Called Customers',
+    slot: 'call',
+    label: 'Previous Month Call Details',
+    typeTag: 'XLSX',
+    sheetHint: 'Sheet1 = Dialed | Sheet2 = Answered',
+    subfolder: 'Extra_File',
+    getFileName: () => 'Call_Details_For_TS_Cohort.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Extra_File/Call_Details_For_TS_Cohort.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  // Segment 5: For Acquisition Lead Exclude File (2 paths)
+  {
+    key: 'ordered_customer',
+    variableName: 'ordered_customer',
+    segmentId: 'acq_exclude',
+    segmentNumber: 5,
+    segmentLabel: 'Acq Exclude',
+    slot: 'dnd',
+    label: 'Partner Ordered Customer List',
+    typeTag: 'XLSX',
+    getFileName: () => 'Partner Ordered Customer list.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Partner Ordered Customer list.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+  {
+    key: 'acq_exclude_list',
+    variableName: 'acq_exclude_list',
+    segmentId: 'acq_exclude',
+    segmentNumber: 5,
+    segmentLabel: 'Acq Exclude',
+    slot: 'dnd',
+    label: 'Acquisition Ordered Exclude List',
+    typeTag: 'XLSX',
+    subfolder: 'Extra_File',
+    getFileName: () => 'Ordered_Customer.xlsx',
+    getDefaultPath: (baseFolder: string) => resolveFolderSubPath(baseFolder, 'Extra_File/Ordered_Customer.xlsx'),
+    readPrefix: 'pd.read_excel',
+  },
+];
+
+const hydratePathConfig = (fallbackDateYMD: string): PathMappingConfig => {
+  try {
+    const raw = localStorage.getItem(PATH_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PathMappingConfig>;
+      const validDate =
+        typeof parsed.targetDateYMD === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.targetDateYMD)
+          ? parsed.targetDateYMD
+          : fallbackDateYMD;
+      return {
+        baseFolder: typeof parsed.baseFolder === 'string' && parsed.baseFolder.trim()
+          ? parsed.baseFolder
+          : DEFAULT_BASE_FOLDER,
+        targetDateYMD: validDate,
+        overrides: parsed.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {},
+        manualExcludeUrl: typeof parsed.manualExcludeUrl === 'string' ? parsed.manualExcludeUrl : '',
+      };
+    }
+  } catch { /* fallback */ }
+  return {
+    baseFolder: DEFAULT_BASE_FOLDER,
+    targetDateYMD: fallbackDateYMD,
+    overrides: {},
+    manualExcludeUrl: '',
+  };
+};
+
+const isValidHttpUrl = (val: string): boolean => {
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+const resolveGoogleSheetCsvUrls = (rawUrl: string): string[] => {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return [];
+  const candidates: string[] = [];
+
+  const pubMatch = trimmed.match(/^(https:\/\/docs\.google\.com\/spreadsheets\/d\/e\/[^/?#]+)\//i);
+  if (pubMatch) {
+    if (/output=csv/i.test(trimmed)) {
+      candidates.push(trimmed);
+    } else {
+      candidates.push(`${pubMatch[1]}/pub?output=csv`);
+      candidates.push(trimmed);
+    }
+    return Array.from(new Set(candidates));
+  }
+
+  const sheetIdMatch = trimmed.match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/i);
+  if (sheetIdMatch) {
+    const sheetId = sheetIdMatch[1];
+    const gidMatch = trimmed.match(/[?&#]gid=(\d+)/i);
+    const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+    if (/format=csv|tqx=out:csv|output=csv/i.test(trimmed)) {
+      candidates.push(trimmed);
+    }
+    candidates.push(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv${gidParam}`);
+    candidates.push(`https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${gidParam}`);
+    return Array.from(new Set(candidates));
+  }
+
+  candidates.push(trimmed);
+  return candidates;
+};
+
+const extractFileNameFromPath = (pathStr: string): string => {
+  const normalized = pathStr.trim().replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return (idx >= 0 ? normalized.slice(idx + 1) : normalized).trim();
+};
+
+const formatFileSize = (bytes?: number): string => {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+};
+
+interface QueueRowProgress {
+  status: 'idle' | 'processing' | 'done' | 'error';
+  pct: number;
+  doneRatio: number;
+  totalRatio: number;
+  detail?: string;
+}
+
+interface ActiveProcessBanner {
+  isRunning: boolean;
+  activeLabel: string;
+  stageText: string;
+  completedCount: number;
+  totalCount: number;
+  overallPct: number;
+  elapsedMs: number;
+}
+
 export default function App() {
   const [mappingRules, setMappingRules] = useState<MappingRule[]>(() => {
     const saved = localStorage.getItem('msisdn_mapping_rules');
@@ -297,27 +750,42 @@ export default function App() {
   });
 
   const [showMappingModal, setShowMappingModal] = useState<boolean>(false);
-  const [showMenuDropdown, setShowMenuDropdown] = useState<boolean>(false);
+  const [mappingModalTab, setMappingModalTab] = useState<'segments' | 'rules'>('segments');
+  const [modalSegmentFocus, setModalSegmentFocus] = useState<SegmentGroupId | 'all'>('all');
   const [showExportDropdown, setShowExportDropdown] = useState<boolean>(false);
   const [newKeyword, setNewKeyword] = useState<string>('');
   const [newStatus, setNewStatus] = useState<string>('');
-  const [newPriority, setNewPriority] = useState<number>(6);
+  const [newPriority, setNewPriority] = useState<number>(8);
 
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
   const [hasSubmitted, setHasSubmitted] = useState<boolean>(false);
 
+  const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
+  const [pathConfig, setPathConfig] = useState<PathMappingConfig>(() => hydratePathConfig(DEFAULT_TARGET_DATE_YMD));
+  const [manualOverrideFiles, setManualOverrideFiles] = useState<Partial<Record<SegmentLocalKey, File>>>({});
+  const [gsheetFetchState, setGsheetFetchState] = useState<{
+    status: 'idle' | 'fetching' | 'loaded' | 'error';
+    fileName?: string;
+    message?: string;
+  }>({ status: 'idle' });
+
   const [slotFilePaths, setSlotFilePaths] = useState<SlotFilePaths>(() => hydrateSlotFilePaths());
   const [cachedFolderFiles, setCachedFolderFiles] = useState<File[]>([]);
   const [cachedFolderRootName, setCachedFolderRootName] = useState<string>('');
-  const [isLoadingFromPath, setIsLoadingFromPath] = useState<UploadSlot | 'all' | null>(null);
+  const [folderScanMeta, setFolderScanMeta] = useState<{ totalFiles: number; durationMs: number; rootName: string } | null>(null);
+  const [isLoadingFromPath, setIsLoadingFromPath] = useState<UploadSlot | 'all' | 'base' | null>(null);
+  const [isQueueProcessing, setIsQueueProcessing] = useState<boolean>(false);
+  const [queueProgressMap, setQueueProgressMap] = useState<Record<string, QueueRowProgress>>({});
+  const [activeProcessBanner, setActiveProcessBanner] = useState<ActiveProcessBanner | null>(null);
+  const [showManualDropPanel, setShowManualDropPanel] = useState<boolean>(false);
 
   const [uploadedFilesMap, setUploadedFilesMap] = useState<Map<string, StoredFile>>(new Map());
   const [pendingSlotFiles, setPendingSlotFiles] = useState<Record<UploadSlot, File[]>>({
     lead: [],
+    acq: [],
     dnd: [],
     call: [],
   });
-  const [todayYMD, setTodayYMD] = useState<string>(() => getTodayYMD());
 
   useEffect(() => {
     const checkDateRollover = () => {
@@ -340,8 +808,6 @@ export default function App() {
     hydrateSegmentsFromStorage(getTodayYMD())
   );
 
-  // Non-custom date ranges auto-sync on calendar day rollover
-
   // Sync non-custom date ranges automatically when calendar day changes
   useEffect(() => {
     setCohortSegments(prev =>
@@ -360,7 +826,7 @@ export default function App() {
     );
   }, [todayYMD]);
 
-  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort' | 'sbuSummary' | 'uploadedFiles'>('main');
+  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort' | 'sbuSummary' | 'acqLeads' | 'uploadedFiles'>('main');
   const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [rowsPerPage] = useState<number>(25);
@@ -406,15 +872,14 @@ export default function App() {
   const dndInputRef = useRef<HTMLInputElement>(null);
   const callInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
-  const folderTargetSlotRef = useRef<UploadSlot | 'all'>('all');
-  const menuRef = useRef<HTMLDivElement>(null);
+  const folderTargetSlotRef = useRef<UploadSlot | 'all' | 'base'>('all');
+  const rowBrowseInputRef = useRef<HTMLInputElement>(null);
+  const rowBrowseKeyRef = useRef<SegmentLocalKey | null>(null);
+  const configImportInputRef = useRef<HTMLInputElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setShowMenuDropdown(false);
-      }
       if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
         setShowExportDropdown(false);
       }
@@ -430,6 +895,71 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(SLOT_PATHS_STORAGE_KEY, JSON.stringify(slotFilePaths));
   }, [slotFilePaths]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PATH_CONFIG_STORAGE_KEY, JSON.stringify(pathConfig));
+    } catch { /* ignore storage quota */ }
+  }, [pathConfig]);
+
+  // Keep slotFilePaths in sync with resolved 5-segment paths
+  useEffect(() => {
+    const getEff = (key: SegmentLocalKey): string => {
+      const spec = SEGMENT_LOCAL_SPECS.find(s => s.key === key)!;
+      return pathConfig.overrides[key]?.trim() || spec.getDefaultPath(pathConfig.baseFolder, pathConfig.targetDateYMD);
+    };
+
+    const nextLead = [getEff('main_cohort')];
+    const nextAcq = SEGMENT_LOCAL_SPECS.filter(s => s.slot === 'acq').map(s => getEff(s.key));
+    const nextDnd = SEGMENT_LOCAL_SPECS.filter(s => s.slot === 'dnd').map(s => getEff(s.key));
+    if (pathConfig.manualExcludeUrl.trim()) {
+      nextDnd.push(pathConfig.manualExcludeUrl.trim());
+    }
+    const nextCall = [getEff('previous_month')];
+
+    setSlotFilePaths(prev => {
+      const sameArr = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+      if (
+        sameArr(prev.lead, nextLead) &&
+        sameArr(prev.acq, nextAcq) &&
+        sameArr(prev.dnd, nextDnd) &&
+        sameArr(prev.call, nextCall)
+      ) {
+        return prev;
+      }
+      return {
+        lead: nextLead,
+        acq: nextAcq,
+        dnd: nextDnd,
+        call: nextCall,
+      };
+    });
+  }, [pathConfig]);
+
+  // Silently re-scan persisted directory handle on mount if read permission is already granted
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const savedHandle = await loadDirectoryHandleFromIdb();
+        if (!savedHandle || typeof savedHandle.queryPermission !== 'function') return;
+        const perm = await savedHandle.queryPermission({ mode: 'read' });
+        if (perm === 'granted' && !cancelled) {
+          const scanned = await scanDirectoryHandleFiles(savedHandle);
+          if (!cancelled) {
+            setCachedFolderFiles(scanned.files);
+            setCachedFolderRootName(scanned.rootName);
+            setFolderScanMeta({
+              totalFiles: scanned.totalFiles,
+              durationMs: scanned.durationMs,
+              rootName: scanned.rootName,
+            });
+          }
+        }
+      } catch { /* ignore */ }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const persistSlotPaths = (updated: SlotFilePaths) => {
     try {
@@ -479,6 +1009,7 @@ export default function App() {
   const resetSlotFilePaths = () => {
     const resetVal: SlotFilePaths = {
       lead: [...DEFAULT_SLOT_FILE_PATHS.lead],
+      acq: [...DEFAULT_SLOT_FILE_PATHS.acq],
       dnd: [...DEFAULT_SLOT_FILE_PATHS.dnd],
       call: [...DEFAULT_SLOT_FILE_PATHS.call],
     };
@@ -518,8 +1049,17 @@ export default function App() {
         return { status: rule.status, priority: rule.priority };
       }
     }
+    if (lowerName.includes('manual_exclude') || lowerName.includes('manual exclude')) {
+      return { status: 'Manual Exclude List', priority: 3 };
+    }
+    if (lowerName.includes('extra_dnd') || lowerName.includes('extra dnd')) {
+      return { status: 'Extra DND List Lead', priority: 5 };
+    }
+    if (lowerName.includes('ordered_customer') || lowerName.includes('ordered customer')) {
+      return { status: 'Ordered Customer', priority: 6 };
+    }
     const cleanName = fileName.replace(/\.[^/.]+$/, '').replace(/[_-_]/g, ' ').trim();
-    return { status: cleanName || 'Unknown', priority: 6 };
+    return { status: cleanName || 'Unknown', priority: 8 };
   };
 
   const parseExcelDateCached = (
@@ -1285,14 +1825,16 @@ export default function App() {
 
   const clearAllFiles = () => {
     setUploadedFilesMap(new Map());
-    setPendingSlotFiles({ lead: [], dnd: [], call: [] });
+    setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
+    setQueueProgressMap({});
+    setActiveProcessBanner(null);
     setHasSubmitted(false);
     setShowExportDropdown(false);
     setPreviewModalTarget(null);
     setSegmentFilter('ALL');
     setNoticeMsg(null);
     setErrorMsg(null);
-    if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary' || activePreviewTab === 'uploadedFiles') {
+    if (activePreviewTab === 'mainCohort' || activePreviewTab === 'sbuSummary' || activePreviewTab === 'acqLeads' || activePreviewTab === 'uploadedFiles') {
       setActivePreviewTab('main');
       setCurrentPage(1);
     }
@@ -1363,16 +1905,20 @@ export default function App() {
     if (slot) {
       setPendingSlotFiles(prev => ({ ...prev, [slot]: [] }));
     } else {
-      setPendingSlotFiles({ lead: [], dnd: [], call: [] });
+      setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
     }
   };
 
   const totalPendingCount =
-    pendingSlotFiles.lead.length + pendingSlotFiles.dnd.length + pendingSlotFiles.call.length;
+    pendingSlotFiles.lead.length +
+    pendingSlotFiles.acq.length +
+    pendingSlotFiles.dnd.length +
+    pendingSlotFiles.call.length;
 
   const SLOT_LABELS: Record<UploadSlot, string> = {
-    lead: 'Lead Raw File',
-    dnd: 'DND',
+    lead: 'Main Cohort',
+    acq: 'Acquisition Lead',
+    dnd: 'Exclude / DND',
     call: 'Call Details',
   };
 
@@ -1482,13 +2028,16 @@ export default function App() {
     return false;
   };
 
-  const scanDirectoryHandleFiles = async (dirHandle: any): Promise<{ files: File[]; rootName: string }> => {
+  const scanDirectoryHandleFiles = async (dirHandle: any): Promise<{ files: File[]; rootName: string; totalFiles: number; durationMs: number }> => {
+    const t0 = performance.now();
     const rootName: string = dirHandle?.name || 'Selected Folder';
     const collected: File[] = [];
+    let totalFiles = 0;
 
     const walk = async (handle: any, prefix: string) => {
       for await (const entry of handle.values()) {
         if (entry.kind === 'file') {
+          totalFiles++;
           const lower = String(entry.name || '').trim().toLowerCase();
           if (!lower.startsWith('~$') && isSupportedUploadFileName(lower)) {
             const file: File = await entry.getFile();
@@ -1502,7 +2051,8 @@ export default function App() {
     };
 
     await walk(dirHandle, rootName);
-    return { files: collected, rootName };
+    const durationMs = Math.max(1, Math.round(performance.now() - t0));
+    return { files: collected, rootName, totalFiles, durationMs };
   };
 
   const applyPathFilterFromFiles = (
@@ -1513,10 +2063,10 @@ export default function App() {
   ) => {
     const slotsToLoad: UploadSlot[] =
       target === 'all'
-        ? (['lead', 'dnd', 'call'] as UploadSlot[]).filter(s => getSlotConfiguredEntries(latestPaths, s).length > 0)
+        ? (['lead', 'acq', 'dnd', 'call'] as UploadSlot[]).filter(s => getSlotConfiguredEntries(latestPaths, s).length > 0)
         : [target];
 
-    const matchedBySlot: Record<UploadSlot, File[]> = { lead: [], dnd: [], call: [] };
+    const matchedBySlot: Record<UploadSlot, File[]> = { lead: [], acq: [], dnd: [], call: [] };
     for (const s of slotsToLoad) {
       const entries = getSlotConfiguredEntries(latestPaths, s);
       if (entries.length === 0) continue;
@@ -1527,7 +2077,11 @@ export default function App() {
       }
     }
 
-    const totalMatched = matchedBySlot.lead.length + matchedBySlot.dnd.length + matchedBySlot.call.length;
+    const totalMatched =
+      matchedBySlot.lead.length +
+      matchedBySlot.acq.length +
+      matchedBySlot.dnd.length +
+      matchedBySlot.call.length;
     if (totalMatched > 0) {
       const summaryParts = slotsToLoad
         .filter(s => matchedBySlot[s].length > 0)
@@ -1535,32 +2089,29 @@ export default function App() {
       setErrorMsg(null);
       setNoticeMsg({
         type: 'success',
-        text: `Staged ${totalMatched} file${totalMatched === 1 ? '' : 's'} by path${sourceLabel ? ` from "${sourceLabel}"` : ''} (${summaryParts.join(', ')}). Click Upload in Part 2 to parse.`,
+        text: `Matched ${totalMatched} file${totalMatched === 1 ? '' : 's'}${sourceLabel ? ` from "${sourceLabel}"` : ''} (${summaryParts.join(', ')}). Click Process to execute.`,
       });
     } else {
       const targetDesc =
         target === 'all'
-          ? 'any configured slot paths'
+          ? 'any configured segment paths'
           : `${SLOT_LABELS[target]} paths (${getSlotConfiguredEntries(latestPaths, target).join(', ')})`;
       setNoticeMsg({
         type: 'warning',
-        text: `0 .xlsx/.csv files matched ${targetDesc}${sourceLabel ? ` in "${sourceLabel}"` : ''}. Verify paths in ⋮ Mapping Settings or choose the parent folder.`,
+        text: `0 .xlsx/.csv files matched ${targetDesc}${sourceLabel ? ` in "${sourceLabel}"` : ''}. Verify paths in ⋮ Path Settings or select the Base Folder.`,
       });
     }
   };
 
   const loadSlotFromConfiguredPath = async (target: UploadSlot | 'all', forceChooseFolder = false) => {
     const latestPaths = slotFilePaths;
-    const slotsToCheck: UploadSlot[] = target === 'all' ? ['lead', 'dnd', 'call'] : [target];
+    const slotsToCheck: UploadSlot[] = target === 'all' ? ['lead', 'acq', 'dnd', 'call'] : [target];
     const configuredSlots = slotsToCheck.filter(s => getSlotConfiguredEntries(latestPaths, s).length > 0);
 
     if (configuredSlots.length === 0) {
       setNoticeMsg({
         type: 'warning',
-        text:
-          target === 'all'
-            ? 'No file paths configured yet. Add one or more paths for Lead Raw, DND, or Call Details in Mapping Settings.'
-            : `No file paths configured for ${SLOT_LABELS[target]}. Add paths in Mapping Settings first.`,
+        text: 'No file paths configured yet. Open ⋮ Path Settings to configure source paths.',
       });
       setShowMappingModal(true);
       return;
@@ -1585,17 +2136,31 @@ export default function App() {
         if (urlEntries.length > 0 && !forceChooseFolder) {
           const fetchedFiles: File[] = [];
           for (const url of urlEntries) {
-            try {
-              const res = await fetch(url);
-              if (!res.ok) continue;
-              const contentType = (res.headers.get('content-type') || '').toLowerCase();
-              if (contentType.includes('text/html')) continue;
-              const blob = await res.blob();
-              const cleanUrl = url.split('?')[0].split('#')[0];
-              const fileName = cleanUrl.slice(cleanUrl.lastIndexOf('/') + 1) || `${s}.xlsx`;
-              if (!isSupportedUploadFileName(fileName)) continue;
-              fetchedFiles.push(new File([blob], fileName, { type: blob.type || 'application/octet-stream' }));
-            } catch {
+            const candidateUrls = /docs\.google\.com\/spreadsheets/i.test(url)
+              ? resolveGoogleSheetCsvUrls(url)
+              : [url];
+            let fetchedThisUrl = false;
+            for (const candidateUrl of candidateUrls) {
+              try {
+                const res = await fetch(candidateUrl);
+                if (!res.ok) continue;
+                const contentType = (res.headers.get('content-type') || '').toLowerCase();
+                if (contentType.includes('text/html')) continue;
+                const blob = await res.blob();
+                const cleanUrl = candidateUrl.split('?')[0].split('#')[0];
+                let fileName = cleanUrl.slice(cleanUrl.lastIndexOf('/') + 1) || `${s}.xlsx`;
+                if (/docs\.google\.com\/spreadsheets/i.test(candidateUrl) || contentType.includes('text/csv')) {
+                  fileName = 'Manual Exclude List (Google Sheet).csv';
+                }
+                if (!isSupportedUploadFileName(fileName)) continue;
+                fetchedFiles.push(new File([blob], fileName, { type: blob.type || 'text/csv' }));
+                fetchedThisUrl = true;
+                break;
+              } catch {
+                // try next candidate
+              }
+            }
+            if (!fetchedThisUrl) {
               needsLocalFolderScan = true;
             }
           }
@@ -1612,7 +2177,7 @@ export default function App() {
       if (!needsLocalFolderScan && urlMatchedTotal > 0) {
         setNoticeMsg({
           type: 'success',
-          text: `Loaded ${urlMatchedTotal} file${urlMatchedTotal === 1 ? '' : 's'} from configured URL path (${urlSummaryParts.join(', ')}). Click Upload in Part 2 to parse.`,
+          text: `Loaded ${urlMatchedTotal} file${urlMatchedTotal === 1 ? '' : 's'} from URL (${urlSummaryParts.join(', ')}). Click Process to execute.`,
         });
         return;
       }
@@ -1622,7 +2187,6 @@ export default function App() {
         return;
       }
 
-      // Check persisted FileSystemDirectoryHandle in IndexedDB (for zero-navigation reload across sessions)
       if (!forceChooseFolder) {
         const savedHandle = await loadDirectoryHandleFromIdb();
         if (savedHandle && typeof savedHandle.queryPermission === 'function') {
@@ -1635,16 +2199,20 @@ export default function App() {
               const scanned = await scanDirectoryHandleFiles(savedHandle);
               setCachedFolderFiles(scanned.files);
               setCachedFolderRootName(scanned.rootName);
+              setFolderScanMeta({
+                totalFiles: scanned.totalFiles,
+                durationMs: scanned.durationMs,
+                rootName: scanned.rootName,
+              });
               applyPathFilterFromFiles(target, scanned.files, scanned.rootName, latestPaths);
               return;
             }
           } catch {
-            // Saved handle no longer valid/permitted; fall through to picker
+            // Fall through to picker
           }
         }
       }
 
-      // Try native File System Access API directory picker first (persists handle for future reloads)
       const showDirPicker = (window as any).showDirectoryPicker;
       if (typeof showDirPicker === 'function') {
         try {
@@ -1653,13 +2221,17 @@ export default function App() {
           const scanned = await scanDirectoryHandleFiles(pickedHandle);
           setCachedFolderFiles(scanned.files);
           setCachedFolderRootName(scanned.rootName);
+          setFolderScanMeta({
+            totalFiles: scanned.totalFiles,
+            durationMs: scanned.durationMs,
+            rootName: scanned.rootName,
+          });
           applyPathFilterFromFiles(target, scanned.files, scanned.rootName, latestPaths);
           return;
         } catch (err: any) {
           if (err?.name === 'AbortError') {
             return;
           }
-          // SecurityError (e.g. iframe restriction) -> fall back to webkitdirectory input
         }
       }
 
@@ -1670,6 +2242,446 @@ export default function App() {
     }
   };
 
+  const normalizeNameStem = (name: string): string =>
+    name
+      .replace(/\.[^/.]+$/, '')
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_-]+/g, '');
+
+  const findMatchedFileForSpec = (
+    spec: SegmentLocalSpec,
+    config: PathMappingConfig,
+    folderFiles: File[],
+    overridesMap: Partial<Record<SegmentLocalKey, File>>
+  ): { file: File | null; source: 'manual' | 'folder' | 'staged' | 'uploaded' | null } => {
+    const manualFile = overridesMap[spec.key];
+    if (manualFile) {
+      return { file: manualFile, source: 'manual' };
+    }
+
+    const overridePath = config.overrides[spec.key]?.trim();
+    const effectivePath = overridePath || spec.getDefaultPath(config.baseFolder, config.targetDateYMD);
+    const expectedNameLower = (overridePath ? extractFileNameFromPath(overridePath) : spec.getFileName(config.targetDateYMD)).toLowerCase();
+    const expectedStem = normalizeNameStem(expectedNameLower);
+
+    if (folderFiles.length > 0) {
+      if (overridePath) {
+        const directMatch = folderFiles.find(f => matchesConfiguredEntries(f, [effectivePath]));
+        if (directMatch) return { file: directMatch, source: 'folder' };
+      } else if (spec.subfolder) {
+        const subLower = spec.subfolder.toLowerCase();
+        const subExact = folderFiles.find(f => {
+          const rawRel = fileRelativePathMap.get(f) || ((f as any).webkitRelativePath as string | undefined) || '';
+          const rel = normalizePathForMatch(rawRel);
+          return (
+            rel.endsWith(`/${subLower}/${expectedNameLower}`) ||
+            rel === `${subLower}/${expectedNameLower}` ||
+            (rel.includes(`/${subLower}/`) && normalizeNameStem(f.name) === expectedStem)
+          );
+        });
+        if (subExact) return { file: subExact, source: 'folder' };
+
+        const nameExact = folderFiles.find(f => f.name.trim().toLowerCase() === expectedNameLower);
+        if (nameExact) return { file: nameExact, source: 'folder' };
+
+        if (spec.segmentId !== 'retention') {
+          const stemMatch = folderFiles.find(f => normalizeNameStem(f.name) === expectedStem);
+          if (stemMatch) return { file: stemMatch, source: 'folder' };
+        }
+      } else {
+        const rootMatch = folderFiles.find(f => {
+          if (f.name.trim().toLowerCase() !== expectedNameLower) return false;
+          const rawRel = fileRelativePathMap.get(f) || ((f as any).webkitRelativePath as string | undefined) || '';
+          const relParts = normalizePathForMatch(rawRel).split('/').filter(Boolean);
+          return relParts.length <= 2;
+        });
+        if (rootMatch) return { file: rootMatch, source: 'folder' };
+        const anyMatch = folderFiles.find(f => f.name.trim().toLowerCase() === expectedNameLower);
+        if (anyMatch) return { file: anyMatch, source: 'folder' };
+        const stemMatch = folderFiles.find(f => normalizeNameStem(f.name) === expectedStem);
+        if (stemMatch) return { file: stemMatch, source: 'folder' };
+      }
+    }
+
+    const stagedHit = pendingSlotFiles[spec.slot].find(f => f.name.trim().toLowerCase() === expectedNameLower);
+    if (stagedHit) return { file: stagedHit, source: 'staged' };
+
+    const uploadedHit = uploadedFilesMap.get(expectedNameLower);
+    if (uploadedHit?.rawFileObj || uploadedHit?.mainCohortFileObj) {
+      return { file: uploadedHit.rawFileObj ?? uploadedHit.mainCohortFileObj ?? null, source: 'uploaded' };
+    }
+    if (uploadedHit) {
+      return { file: new File([], uploadedHit.fileName), source: 'uploaded' };
+    }
+
+    return { file: null, source: null };
+  };
+
+  const segmentValidation = useMemo(() => {
+    const localItems = SEGMENT_LOCAL_SPECS.map(spec => {
+      const overridePath = pathConfig.overrides[spec.key]?.trim() || '';
+      const defaultPath = spec.getDefaultPath(pathConfig.baseFolder, pathConfig.targetDateYMD);
+      const effectivePath = overridePath || defaultPath;
+      const isOverridden = Boolean(overridePath);
+      const match = findMatchedFileForSpec(spec, pathConfig, cachedFolderFiles, manualOverrideFiles);
+      const isFound = Boolean(match.file);
+      return {
+        spec,
+        effectivePath,
+        defaultPath,
+        isOverridden,
+        isFound,
+        matchedFile: match.file,
+        matchSource: match.source,
+      };
+    });
+
+    const gsheetUrl = pathConfig.manualExcludeUrl.trim();
+    const isGsheetLinked = isValidHttpUrl(gsheetUrl);
+    const gsheetStagedOrUploaded =
+      pendingSlotFiles.dnd.some(f => f.name.toLowerCase().includes('manual exclude list (google sheet)')) ||
+      Array.from(uploadedFilesMap.keys()).some(k => k.includes('manual exclude list (google sheet)'));
+
+    const foundLocalCount = localItems.filter(i => i.isFound).length;
+    const totalLocalCount = localItems.length;
+
+    const readinessBySegment: Record<SegmentGroupId, { total: number; ready: number }> = {
+      retention: { total: 1, ready: 0 },
+      acquisition: { total: 6, ready: 0 },
+      system_exclude: { total: 6, ready: 1 }, // 1 Auto Google Sheet is always counted ready
+      called_customers: { total: 1, ready: 0 },
+      acq_exclude: { total: 2, ready: 0 },
+    };
+
+    for (const item of localItems) {
+      if (item.isFound) {
+        readinessBySegment[item.spec.segmentId].ready += 1;
+      }
+    }
+
+    return {
+      localItems,
+      gsheetUrl,
+      isGsheetLinked,
+      gsheetStagedOrUploaded,
+      foundLocalCount,
+      totalLocalCount,
+      readinessBySegment,
+    };
+  }, [pathConfig, cachedFolderFiles, manualOverrideFiles, pendingSlotFiles, uploadedFilesMap]);
+
+  interface UnifiedQueueItem {
+    id: string;
+    kind: 'auto_gsheet' | 'local';
+    fileName: string;
+    displayName: string;
+    variableName: string;
+    segmentLabel: string;
+    typeTag: 'XLSX' | 'CSV';
+    slot: UploadSlot;
+    specKey?: SegmentLocalKey;
+    specLabel?: string;
+    sizeBytes?: number;
+    sizeLabel: string;
+    file?: File;
+    isAutoSource?: boolean;
+  }
+
+  const unifiedQueueItems = useMemo((): UnifiedQueueItem[] => {
+    const items: UnifiedQueueItem[] = [
+      {
+        id: 'auto:manual_exclude',
+        kind: 'auto_gsheet',
+        fileName: 'Manual Exclude List (Google Sheet).csv',
+        displayName: 'Manual Exclude (Google Sheet)',
+        variableName: 'manual_exclude',
+        segmentLabel: 'System Exclude',
+        typeTag: 'CSV',
+        slot: 'dnd',
+        sizeLabel: 'Live CSV',
+        isAutoSource: true,
+        file:
+          uploadedFilesMap.get('manual exclude list (google sheet).csv')?.rawFileObj ||
+          pendingSlotFiles.dnd.find(f => f.name.toLowerCase() === 'manual exclude list (google sheet).csv'),
+      },
+    ];
+
+    const seenNames = new Set<string>(['manual exclude list (google sheet).csv']);
+
+    for (const item of segmentValidation.localItems) {
+      if (item.isFound && item.matchedFile) {
+        const lower = item.matchedFile.name.toLowerCase();
+        seenNames.add(lower);
+        items.push({
+          id: `local:${item.spec.key}`,
+          kind: 'local',
+          fileName: item.matchedFile.name,
+          displayName: item.matchedFile.name,
+          variableName: item.spec.variableName,
+          segmentLabel: item.spec.segmentLabel,
+          typeTag: lower.endsWith('.csv') ? 'CSV' : 'XLSX',
+          slot: item.spec.slot,
+          specKey: item.spec.key,
+          specLabel: item.spec.label,
+          sizeBytes: item.matchedFile.size,
+          sizeLabel: item.matchedFile.size > 0 ? formatFileSize(item.matchedFile.size) : 'Loaded',
+          file: item.matchedFile,
+        });
+      }
+    }
+
+    // Also include any manually dropped/staged files not already matched to the 15 specs
+    const extraSlots: UploadSlot[] = ['lead', 'acq', 'dnd', 'call'];
+    for (const slot of extraSlots) {
+      for (const f of pendingSlotFiles[slot]) {
+        const lower = f.name.toLowerCase();
+        if (seenNames.has(lower)) continue;
+        seenNames.add(lower);
+        items.push({
+          id: `staged:${slot}:${lower}`,
+          kind: 'local',
+          fileName: f.name,
+          displayName: f.name,
+          variableName: slot,
+          segmentLabel: SLOT_LABELS[slot],
+          typeTag: lower.endsWith('.csv') ? 'CSV' : 'XLSX',
+          slot,
+          sizeBytes: f.size,
+          sizeLabel: formatFileSize(f.size),
+          file: f,
+        });
+      }
+    }
+
+    return items;
+  }, [segmentValidation.localItems, pendingSlotFiles, uploadedFilesMap]);
+
+  const queueCompletedCount = useMemo(() => {
+    let count = 0;
+    for (const item of unifiedQueueItems) {
+      const prog = queueProgressMap[item.id];
+      if (prog?.status === 'done') {
+        count++;
+      } else if (item.kind === 'local' && uploadedFilesMap.has(item.fileName.toLowerCase())) {
+        count++;
+      } else if (item.kind === 'auto_gsheet' && uploadedFilesMap.has('manual exclude list (google sheet).csv')) {
+        count++;
+      }
+    }
+    return count;
+  }, [unifiedQueueItems, queueProgressMap, uploadedFilesMap]);
+
+  const fetchGoogleSheetExcludeCsv = async (urlToFetch?: string, quiet = false): Promise<File | null> => {
+    const rawUrl = (urlToFetch ?? pathConfig.manualExcludeUrl).trim();
+    if (!isValidHttpUrl(rawUrl)) {
+      if (!quiet) {
+        setGsheetFetchState({ status: 'error', message: 'Enter a valid Google Sheet CSV URL first.' });
+      }
+      return null;
+    }
+
+    setGsheetFetchState({ status: 'fetching', message: 'Fetching Google Sheet CSV...' });
+    const candidates = resolveGoogleSheetCsvUrls(rawUrl);
+
+    for (const candidateUrl of candidates) {
+      try {
+        const res = await fetch(candidateUrl);
+        if (!res.ok) continue;
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/html')) continue;
+        const text = await res.text();
+        if (!text || /^\s*<!doctype\s+html/i.test(text) || /^\s*<html\b/i.test(text)) continue;
+
+        const file = new File([text], 'Manual Exclude List (Google Sheet).csv', { type: 'text/csv' });
+        stageSlotFiles('dnd', [file]);
+        setGsheetFetchState({
+          status: 'loaded',
+          fileName: file.name,
+          message: `Fetched ${text.split(/\r?\n/).filter(Boolean).length.toLocaleString()} lines from Google Sheet`,
+        });
+        return file;
+      } catch {
+        // Try next candidate URL
+      }
+    }
+
+    const errText = 'Could not fetch Google Sheet CSV directly (check that the sheet is shared publicly / published as CSV). Link preserved.';
+    setGsheetFetchState({ status: 'error', message: errText });
+    if (!quiet) {
+      setNoticeMsg({ type: 'warning', text: errText });
+    }
+    return null;
+  };
+
+  const applyBaseFolderAutoMatch = async (
+    files: File[],
+    rootName: string,
+    configToUse: PathMappingConfig,
+    alsoFetchGsheet = false
+  ) => {
+    const matchedBySlot: Record<UploadSlot, File[]> = { lead: [], acq: [], dnd: [], call: [] };
+    let matchedLocalCount = 0;
+
+    for (const spec of SEGMENT_LOCAL_SPECS) {
+      const match = findMatchedFileForSpec(spec, configToUse, files, manualOverrideFiles);
+      if (match.file) {
+        matchedLocalCount++;
+        if (match.source !== 'uploaded') {
+          matchedBySlot[spec.slot].push(match.file);
+        }
+      }
+    }
+
+    if (matchedBySlot.lead.length > 0) stageSlotFiles('lead', matchedBySlot.lead);
+    if (matchedBySlot.acq.length > 0) stageSlotFiles('acq', matchedBySlot.acq);
+    if (matchedBySlot.dnd.length > 0) stageSlotFiles('dnd', matchedBySlot.dnd);
+    if (matchedBySlot.call.length > 0) stageSlotFiles('call', matchedBySlot.call);
+
+    if (alsoFetchGsheet && isValidHttpUrl(configToUse.manualExcludeUrl)) {
+      await fetchGoogleSheetExcludeCsv(configToUse.manualExcludeUrl, true);
+    }
+
+    setQueueProgressMap({});
+    setActiveProcessBanner(null);
+    setErrorMsg(null);
+    setNoticeMsg({
+      type: matchedLocalCount === SEGMENT_LOCAL_SPECS.length ? 'success' : 'info',
+      text: `Matched ${matchedLocalCount} of ${SEGMENT_LOCAL_SPECS.length} local files from "${rootName}" + 1 Auto Google Sheet. Click Process to run.`,
+    });
+  };
+
+  const handleSelectBaseFolder = async () => {
+    setErrorMsg(null);
+    setIsLoadingFromPath('base');
+    try {
+      const showDirPicker = (window as any).showDirectoryPicker;
+      if (typeof showDirPicker === 'function') {
+        try {
+          const pickedHandle = await showDirPicker({ mode: 'read' });
+          await saveDirectoryHandleToIdb(pickedHandle);
+          const scanned = await scanDirectoryHandleFiles(pickedHandle);
+          setCachedFolderFiles(scanned.files);
+          setCachedFolderRootName(scanned.rootName);
+          setFolderScanMeta({
+            totalFiles: scanned.totalFiles,
+            durationMs: scanned.durationMs,
+            rootName: scanned.rootName,
+          });
+
+          // Update baseFolder only if picked folder name differs from current tail (keep full Windows path if tail matches)
+          // Never touch manualExcludeUrl on folder selection.
+          let nextConfig = pathConfig;
+          const cleanCurrent = trimTrailingPathSep(pathConfig.baseFolder);
+          const currentTail = extractFileNameFromPath(cleanCurrent);
+          if (scanned.rootName && currentTail.toLowerCase() !== scanned.rootName.toLowerCase()) {
+            const sep = cleanCurrent.includes('\\') ? '\\' : '/';
+            const parentIdx = Math.max(cleanCurrent.lastIndexOf('\\'), cleanCurrent.lastIndexOf('/'));
+            const nextBase = parentIdx >= 0
+              ? `${cleanCurrent.slice(0, parentIdx)}${sep}${scanned.rootName}`
+              : scanned.rootName;
+            nextConfig = { ...pathConfig, baseFolder: nextBase };
+            setPathConfig(nextConfig);
+          }
+
+          await applyBaseFolderAutoMatch(scanned.files, scanned.rootName, nextConfig, false);
+          return;
+        } catch (err: any) {
+          if (err?.name === 'AbortError') {
+            return;
+          }
+          // Fall back to webkitdirectory input inside iframe/unsupported browsers
+        }
+      }
+
+      folderTargetSlotRef.current = 'base';
+      folderInputRef.current?.click();
+    } finally {
+      setIsLoadingFromPath(null);
+    }
+  };
+
+  const handleTargetDateChange = (nextYMD: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextYMD)) return;
+    const nextConfig: PathMappingConfig = { ...pathConfig, targetDateYMD: nextYMD };
+    setPathConfig(nextConfig);
+
+    if (cachedFolderFiles.length > 0 && !nextConfig.overrides.main_cohort) {
+      const mcSpec = SEGMENT_LOCAL_SPECS[0];
+      const match = findMatchedFileForSpec(mcSpec, nextConfig, cachedFolderFiles, manualOverrideFiles);
+      if (match.file && match.source !== 'uploaded') {
+        setPendingSlotFiles(prev => ({ ...prev, lead: [match.file!] }));
+      }
+    }
+  };
+
+  const handleRowBrowseSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetKey = rowBrowseKeyRef.current;
+    e.target.value = '';
+    if (!file || !targetKey) return;
+
+    const spec = SEGMENT_LOCAL_SPECS.find(s => s.key === targetKey);
+    if (!spec) return;
+
+    const rawRel = ((file as any).webkitRelativePath as string | undefined) || file.name;
+    setManualOverrideFiles(prev => ({ ...prev, [targetKey]: file }));
+    setPathConfig(prev => ({
+      ...prev,
+      overrides: { ...prev.overrides, [targetKey]: rawRel },
+    }));
+    stageSlotFiles(spec.slot, [file]);
+    setNoticeMsg({
+      type: 'success',
+      text: `Overrode ${spec.variableName} with "${file.name}" and added to queue.`,
+    });
+  };
+
+  const exportPathConfigJson = () => {
+    const resolved: Record<string, string> = {};
+    for (const spec of SEGMENT_LOCAL_SPECS) {
+      resolved[spec.variableName] =
+        pathConfig.overrides[spec.key]?.trim() ||
+        spec.getDefaultPath(pathConfig.baseFolder, pathConfig.targetDateYMD);
+    }
+    resolved.manual_exclude = pathConfig.manualExcludeUrl.trim();
+
+    const payload = {
+      ...pathConfig,
+      resolved,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'config.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportConfigJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Partial<PathMappingConfig>;
+      setPathConfig(prev => ({
+        baseFolder: typeof parsed.baseFolder === 'string' && parsed.baseFolder.trim() ? parsed.baseFolder : prev.baseFolder,
+        targetDateYMD: typeof parsed.targetDateYMD === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.targetDateYMD)
+          ? parsed.targetDateYMD
+          : prev.targetDateYMD,
+        overrides: parsed.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : prev.overrides,
+        manualExcludeUrl: typeof parsed.manualExcludeUrl === 'string' ? parsed.manualExcludeUrl : prev.manualExcludeUrl,
+      }));
+      setNoticeMsg({ type: 'success', text: `Imported path configuration from "${file.name}".` });
+    } catch {
+      setErrorMsg('Invalid config.json file.');
+    }
+  };
+
   const handleFolderSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) {
@@ -1677,414 +2689,502 @@ export default function App() {
       return;
     }
 
+    const t0 = performance.now();
     const allIncoming = Array.from(fileList);
     const validFiles = allIncoming.filter(f => {
       const lower = f.name.trim().toLowerCase();
       return !lower.startsWith('~$') && isSupportedUploadFileName(lower);
     });
+    const durationMs = Math.max(1, Math.round(performance.now() - t0));
 
     const firstRel = ((allIncoming[0] as any)?.webkitRelativePath as string | undefined) || '';
     const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Selected Folder';
 
     setCachedFolderFiles(validFiles);
     setCachedFolderRootName(rootName);
+    setFolderScanMeta({
+      totalFiles: allIncoming.length,
+      durationMs,
+      rootName,
+    });
 
-    applyPathFilterFromFiles(folderTargetSlotRef.current, validFiles, rootName, slotFilePaths);
+    if (folderTargetSlotRef.current === 'base') {
+      let nextConfig = pathConfig;
+      const cleanCurrent = trimTrailingPathSep(pathConfig.baseFolder);
+      const currentTail = extractFileNameFromPath(cleanCurrent);
+      if (rootName && currentTail.toLowerCase() !== rootName.toLowerCase()) {
+        const sep = cleanCurrent.includes('\\') ? '\\' : '/';
+        const parentIdx = Math.max(cleanCurrent.lastIndexOf('\\'), cleanCurrent.lastIndexOf('/'));
+        const nextBase = parentIdx >= 0
+          ? `${cleanCurrent.slice(0, parentIdx)}${sep}${rootName}`
+          : rootName;
+        nextConfig = { ...pathConfig, baseFolder: nextBase };
+        setPathConfig(nextConfig);
+      }
+      void applyBaseFolderAutoMatch(validFiles, rootName, nextConfig, false);
+    } else {
+      applyPathFilterFromFiles(folderTargetSlotRef.current, validFiles, rootName, slotFilePaths);
+    }
     e.target.value = '';
   };
 
-  const processPendingUpload = async () => {
-    const queued: Array<{ slot: UploadSlot; file: File }> = [
-      ...pendingSlotFiles.lead.map(file => ({ slot: 'lead' as const, file })),
-      ...pendingSlotFiles.dnd.map(file => ({ slot: 'dnd' as const, file })),
-      ...pendingSlotFiles.call.map(file => ({ slot: 'call' as const, file })),
-    ];
-    if (queued.length === 0) return;
+  const parseSingleFileIntoMap = async (
+    file: File,
+    slot: UploadSlot,
+    targetMap: Map<string, StoredFile>,
+    dateCache: Map<string | number, { ymd: string; utc: number } | null>,
+    onFileProgress: (frac: number, stageMsg: string) => void,
+    meta?: { specKey?: SegmentLocalKey; specLabel?: string }
+  ): Promise<{ ok: boolean; error?: string; hasCohort?: boolean; hasMainCohort?: boolean }> => {
+    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 12));
+    const lowerName = file.name.toLowerCase();
+    const isCsv = lowerName.endsWith('.csv');
 
-    setIsLoading(true);
-    setUploadProgress(0);
-    setLoadingProgress(`Starting upload of ${queued.length} file${queued.length > 1 ? 's' : ''}...`);
-    setErrorMsg(null);
-    setNoticeMsg(null);
+    // Segment 1: Main Cohort
+    if (slot === 'lead' || (slot !== 'acq' && slot !== 'call' && isMainCohortFileName(file.name))) {
+      if (isCsv) {
+        onFileProgress(0.15, 'Streaming CSV');
+        const csvMc = await streamExtractMainCohortFromCsv(file, (frac, msg) => onFileProgress(frac, msg));
+        if (!csvMc) {
+          return { ok: false, error: `Unable to read Main Cohort CSV file "${file.name}".` };
+        }
+        targetMap.set(lowerName, {
+          fileName: file.name,
+          uploadSlot: 'lead',
+          isCohort: false,
+          isMainCohort: true,
+          mainCohortSheetName: csvMc.mcSheetName,
+          mainCohortRows: csvMc.mcRows,
+          mainCohortFileObj: file,
+          rawFileObj: file,
+        });
+        return { ok: true, hasMainCohort: true };
+      }
 
-    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 16));
-    const totalBytes = queued.reduce((acc, item) => acc + Math.max(item.file.size, 1), 0) || 1;
-    let completedBytes = 0;
+      let streamedMc: { mcSheetName: string; mcRows: MainCohortRow[] } | null = null;
+      if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+        onFileProgress(0.15, 'Reading file');
+        streamedMc = await streamExtractMainCohortFromXlsx(file, (frac, msg) => onFileProgress(frac, msg), true);
+      }
+      if (streamedMc) {
+        targetMap.set(lowerName, {
+          fileName: file.name,
+          uploadSlot: 'lead',
+          isCohort: false,
+          isMainCohort: true,
+          mainCohortSheetName: streamedMc.mcSheetName,
+          mainCohortRows: streamedMc.mcRows,
+          mainCohortFileObj: file,
+          rawFileObj: file,
+        });
+        return { ok: true, hasMainCohort: true };
+      }
 
-    try {
+      onFileProgress(0.25, 'Parsing workbook');
       await yieldFrame();
-      const newMap = new Map(uploadedFilesMap);
-      let hasCohortFile = false;
-      let hasMainCohortFile = false;
-      let hadFileError = false;
-      const dateCache = new Map<string | number, { ymd: string; utc: number } | null>();
+      const data = await file.arrayBuffer();
+      const workbook = readWorkbookSafely(data, true);
+      const validSheets = workbook.SheetNames.filter(n => Boolean(workbook.Sheets[n]?.['!ref']));
+      const mcSheetName =
+        validSheets.find(n => n.trim().toLowerCase() === 'main_cohort') ||
+        validSheets.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort') ||
+        validSheets[0];
 
-      for (let i = 0; i < queued.length; i++) {
-        const { slot, file } = queued[i];
-        const fileBytes = Math.max(file.size, 1);
-        const setFileStageProgress = (fraction: number, message: string) => {
-          const pct = Math.min(99, Math.max(0, Math.round(((completedBytes + fileBytes * fraction) / totalBytes) * 100)));
-          setUploadProgress(prev => (prev === null ? pct : Math.max(prev, pct)));
-          setLoadingProgress(message);
-        };
+      if (!mcSheetName || !workbook.Sheets[mcSheetName]?.['!ref']) {
+        return { ok: false, error: `File "${file.name}" does not contain a readable "main_cohort" worksheet.` };
+      }
 
-        setFileStageProgress(0.05, `Reading file ${i + 1} of ${queued.length}: ${file.name}...`);
-        await yieldFrame();
+      onFileProgress(0.75, `Extracting ${mcSheetName}`);
+      await yieldFrame();
+      const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
+      targetMap.set(lowerName, {
+        fileName: file.name,
+        uploadSlot: 'lead',
+        isCohort: false,
+        isMainCohort: true,
+        mainCohortSheetName: mcSheetName,
+        mainCohortRows: mcRows,
+        mainCohortBuffer: data,
+        mainCohortFileObj: file,
+        rawFileObj: file,
+      });
+      return { ok: true, hasMainCohort: true };
+    }
 
-        const lowerName = file.name.toLowerCase();
-        const isCsv = lowerName.endsWith('.csv');
-        const isMcFile = slot === 'lead' || isMainCohortFileName(file.name);
+    // Segment 2: Acquisition Lead Files (extracted as MSISDN lead list, excluded from DND set)
+    if (slot === 'acq') {
+      if (isCsv) {
+        const csvMsisdns = await streamExtractDndFromCsv(file, (frac, msg) => onFileProgress(frac, msg));
+        if (!csvMsisdns) {
+          return { ok: false, error: `Unable to read Acquisition Lead CSV file "${file.name}".` };
+        }
+        targetMap.set(lowerName, {
+          fileName: file.name,
+          uploadSlot: 'acq',
+          isCohort: false,
+          isAcquisitionLead: true,
+          acqSpecKey: meta?.specKey,
+          acqLabel: meta?.specLabel,
+          msisdns: csvMsisdns,
+          rawFileObj: file,
+        });
+        return { ok: true };
+      }
 
-        if (isMcFile) {
-          if (isCsv) {
-            const csvMc = await streamExtractMainCohortFromCsv(file, (frac, msg) =>
-              setFileStageProgress(frac, msg)
-            );
-            if (!csvMc) {
-              setErrorMsg(`Unable to read Lead Raw CSV file "${file.name}".`);
-              hadFileError = true;
-              completedBytes += fileBytes;
-              continue;
-            }
-            newMap.set(lowerName, {
-              fileName: file.name,
-              uploadSlot: 'lead',
-              isCohort: false,
-              isMainCohort: true,
-              mainCohortSheetName: csvMc.mcSheetName,
-              mainCohortRows: csvMc.mcRows,
-              mainCohortFileObj: file,
-              rawFileObj: file,
-            });
-            hasMainCohortFile = true;
-            setFileStageProgress(0.96, `Loaded ${csvMc.mcRows.length.toLocaleString()} rows from ${file.name}`);
-            completedBytes += fileBytes;
-            continue;
-          }
-
-          let streamedMc: { mcSheetName: string; mcRows: MainCohortRow[] } | null = null;
-          if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
-            streamedMc = await streamExtractMainCohortFromXlsx(
-              file,
-              (frac, msg) => setFileStageProgress(frac, msg),
-              slot === 'lead'
-            );
-          }
-
-          if (streamedMc) {
-            newMap.set(lowerName, {
-              fileName: file.name,
-              uploadSlot: 'lead',
-              isCohort: false,
-              isMainCohort: true,
-              mainCohortSheetName: streamedMc.mcSheetName,
-              mainCohortRows: streamedMc.mcRows,
-              mainCohortFileObj: file,
-              rawFileObj: file,
-            });
-            hasMainCohortFile = true;
-            setFileStageProgress(0.96, `Loaded ${streamedMc.mcRows.length.toLocaleString()} rows from ${file.name}`);
-            completedBytes += fileBytes;
-            continue;
-          }
-
-          const data = await file.arrayBuffer();
-          setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${queued.length}: ${file.name}...`);
-          await yieldFrame();
-
-          const workbook = readWorkbookSafely(data, true);
-          const validSheets = workbook.SheetNames.filter(n => Boolean(workbook.Sheets[n]?.['!ref']));
-          const mcSheetName =
-            validSheets.find(n => n.trim().toLowerCase() === 'main_cohort') ||
-            validSheets.find(n => n.trim().toLowerCase().replace(/[\s-]+/g, '_') === 'main_cohort') ||
-            (slot === 'lead' ? validSheets[0] : undefined);
-
-          if (!mcSheetName || !workbook.Sheets[mcSheetName]?.['!ref']) {
-            setErrorMsg(`File "${file.name}" does not contain a readable "main_cohort" worksheet.`);
-            hadFileError = true;
-            completedBytes += fileBytes;
-            continue;
-          }
-
-          setFileStageProgress(0.75, `Reading ${mcSheetName} tab from ${file.name}...`);
-          await yieldFrame();
-
-          const mcRows = extractMainCohortRows(workbook.Sheets[mcSheetName]);
-          newMap.set(lowerName, {
+      if (file.size >= 15 * 1024 * 1024 && lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+        const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) => onFileProgress(frac, msg));
+        if (streamedMsisdns) {
+          targetMap.set(lowerName, {
             fileName: file.name,
-            uploadSlot: 'lead',
+            uploadSlot: 'acq',
             isCohort: false,
-            isMainCohort: true,
-            mainCohortSheetName: mcSheetName,
-            mainCohortRows: mcRows,
-            mainCohortBuffer: data,
-            mainCohortFileObj: file,
+            isAcquisitionLead: true,
+            acqSpecKey: meta?.specKey,
+            acqLabel: meta?.specLabel,
+            msisdns: streamedMsisdns,
             rawFileObj: file,
           });
-          hasMainCohortFile = true;
-          setFileStageProgress(0.95, `Loaded ${mcRows.length.toLocaleString()} rows from ${file.name}`);
-          completedBytes += fileBytes;
-          continue;
+          return { ok: true };
         }
+      }
 
-        // Streaming path for CSV DND / Call Details files (any size, including 100MB+)
-        if (isCsv) {
-          if (slot === 'call') {
-            const csvCohortRows = await streamExtractCohortFromCsv(file, dateCache, (frac, msg) =>
-              setFileStageProgress(frac, msg)
-            );
-            if (!csvCohortRows) {
-              setErrorMsg(`Unable to read Call Details CSV file "${file.name}".`);
-              hadFileError = true;
-              completedBytes += fileBytes;
-              continue;
-            }
-            hasCohortFile = true;
-            newMap.set(lowerName, {
-              fileName: file.name,
-              uploadSlot: 'call',
-              isCohort: true,
-              cohortRows: csvCohortRows,
-              rawFileObj: file,
-            });
-            setFileStageProgress(0.96, `Loaded ${csvCohortRows.length.toLocaleString()} cohort rows from ${file.name}`);
-            completedBytes += fileBytes;
-            continue;
-          } else {
-            const csvMsisdns = await streamExtractDndFromCsv(file, (frac, msg) =>
-              setFileStageProgress(frac, msg)
-            );
-            if (!csvMsisdns) {
-              setErrorMsg(`Unable to read DND CSV file "${file.name}".`);
-              hadFileError = true;
-              completedBytes += fileBytes;
-              continue;
-            }
-            newMap.set(lowerName, {
-              fileName: file.name,
-              uploadSlot: 'dnd',
-              isCohort: false,
-              msisdns: csvMsisdns,
-              rawFileObj: file,
-            });
-            setFileStageProgress(0.96, `Loaded ${csvMsisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
-            completedBytes += fileBytes;
-            continue;
-          }
+      onFileProgress(0.3, 'Reading file');
+      await yieldFrame();
+      const data = await file.arrayBuffer();
+      const workbook = readWorkbookSafely(data, false);
+      const validSheetNames = workbook.SheetNames.filter(n => Boolean(workbook.Sheets[n]?.['!ref']));
+      const firstSheetName = validSheetNames[0];
+      const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
+      const msisdns = extractStandardMsisdns(worksheet);
+      targetMap.set(lowerName, {
+        fileName: file.name,
+        uploadSlot: 'acq',
+        isCohort: false,
+        isAcquisitionLead: true,
+        acqSpecKey: meta?.specKey,
+        acqLabel: meta?.specLabel,
+        msisdns,
+        rawFileObj: file,
+      });
+      return { ok: true };
+    }
+
+    // CSV DND / Call Details
+    if (isCsv) {
+      if (slot === 'call') {
+        const csvCohortRows = await streamExtractCohortFromCsv(file, dateCache, (frac, msg) => onFileProgress(frac, msg));
+        if (!csvCohortRows) {
+          return { ok: false, error: `Unable to read Call Details CSV file "${file.name}".` };
         }
+        targetMap.set(lowerName, {
+          fileName: file.name,
+          uploadSlot: 'call',
+          isCohort: true,
+          cohortRows: csvCohortRows,
+          rawFileObj: file,
+        });
+        return { ok: true, hasCohort: true };
+      }
+      const csvMsisdns = await streamExtractDndFromCsv(file, (frac, msg) => onFileProgress(frac, msg));
+      if (!csvMsisdns) {
+        return { ok: false, error: `Unable to read Exclude CSV file "${file.name}".` };
+      }
+      targetMap.set(lowerName, {
+        fileName: file.name,
+        uploadSlot: 'dnd',
+        isCohort: false,
+        msisdns: csvMsisdns,
+        rawFileObj: file,
+      });
+      return { ok: true };
+    }
 
-        // Streaming path for large DND / Call Details .xlsx files (>= 15MB)
-        if (
-          file.size >= 15 * 1024 * 1024 &&
-          lowerName.endsWith('.xlsx') &&
-          typeof DecompressionStream !== 'undefined'
-        ) {
-          if (slot === 'call') {
-            const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) =>
-              setFileStageProgress(frac, msg)
-            );
-            if (streamedRows) {
-              hasCohortFile = true;
-              newMap.set(lowerName, {
-                fileName: file.name,
-                uploadSlot: 'call',
-                isCohort: true,
-                cohortRows: streamedRows,
-                rawFileObj: file,
-              });
-              setFileStageProgress(0.96, `Loaded ${streamedRows.length.toLocaleString()} cohort rows from ${file.name}`);
-              completedBytes += fileBytes;
-              continue;
-            }
-          } else {
-            const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) =>
-              setFileStageProgress(frac, msg)
-            );
-            if (streamedMsisdns) {
-              newMap.set(lowerName, {
-                fileName: file.name,
-                uploadSlot: 'dnd',
-                isCohort: false,
-                msisdns: streamedMsisdns,
-                rawFileObj: file,
-              });
-              setFileStageProgress(0.96, `Loaded ${streamedMsisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
-              completedBytes += fileBytes;
-              continue;
-            }
-          }
-        }
-
-        const data = await file.arrayBuffer();
-
-        setFileStageProgress(0.25, `Parsing workbook ${i + 1} of ${queued.length}: ${file.name}...`);
-        await yieldFrame();
-
-        let workbook: XLSX.WorkBook | null = null;
-        try {
-          workbook = readWorkbookSafely(data, false);
-        } catch {
-          workbook = null;
-        }
-
-        if (!workbook) {
-          if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
-            if (slot === 'call') {
-              const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) =>
-                setFileStageProgress(frac, msg)
-              );
-              if (streamedRows) {
-                hasCohortFile = true;
-                newMap.set(lowerName, {
-                  fileName: file.name,
-                  uploadSlot: 'call',
-                  isCohort: true,
-                  cohortRows: streamedRows,
-                  rawFileObj: file,
-                });
-                completedBytes += fileBytes;
-                continue;
-              }
-            } else {
-              const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) =>
-                setFileStageProgress(frac, msg)
-              );
-              if (streamedMsisdns) {
-                newMap.set(lowerName, {
-                  fileName: file.name,
-                  uploadSlot: 'dnd',
-                  isCohort: false,
-                  msisdns: streamedMsisdns,
-                  rawFileObj: file,
-                });
-                completedBytes += fileBytes;
-                continue;
-              }
-            }
-          }
-          setErrorMsg(`Unable to parse workbook "${file.name}".`);
-          hadFileError = true;
-          completedBytes += fileBytes;
-          continue;
-        }
-
-        const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
-
-        setFileStageProgress(0.55, `Extracting records from ${file.name}...`);
-        await yieldFrame();
-
-        if (slot === 'call' || isCohortWorkbook(lowerName, workbook)) {
-          hasCohortFile = true;
-          setFileStageProgress(0.65, `Parsing Sheet1 for ${file.name}...`);
-          await yieldFrame();
-
-          const sheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
-          const s1Name =
-            sheetNames.find(n => n.toLowerCase().trim() === 'sheet1') ||
-            sheetNames.find(n => n.toLowerCase().includes('dial')) ||
-            sheetNames[0];
-          const s2Name =
-            sheetNames.find(n => n.toLowerCase().trim() === 'sheet2') ||
-            sheetNames.find(n => n.toLowerCase().includes('ans') && n !== s1Name) ||
-            sheetNames.find(n => n !== s1Name);
-
-          const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache, date1904) : [];
-          setFileStageProgress(0.82, `Parsing Sheet2 for ${file.name}...`);
-          await yieldFrame();
-
-          const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache, date1904) : [];
-
-          newMap.set(lowerName, {
+    // Large XLSX streaming (>= 15MB)
+    if (file.size >= 15 * 1024 * 1024 && lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+      if (slot === 'call') {
+        const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) => onFileProgress(frac, msg));
+        if (streamedRows) {
+          targetMap.set(lowerName, {
             fileName: file.name,
             uploadSlot: 'call',
             isCohort: true,
-            cohortRows: s1Rows.concat(s2Rows),
+            cohortRows: streamedRows,
             rawFileObj: file,
           });
-          setFileStageProgress(0.96, `Loaded ${(s1Rows.length + s2Rows.length).toLocaleString()} cohort rows from ${file.name}`);
-        } else {
-          const validSheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
-          const firstSheetName = validSheetNames[0];
-          const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
-          const msisdns = extractStandardMsisdns(worksheet);
-
-          newMap.set(lowerName, {
+          return { ok: true, hasCohort: true };
+        }
+      } else {
+        const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) => onFileProgress(frac, msg));
+        if (streamedMsisdns) {
+          targetMap.set(lowerName, {
             fileName: file.name,
             uploadSlot: 'dnd',
             isCohort: false,
-            msisdns,
+            msisdns: streamedMsisdns,
             rawFileObj: file,
           });
-          setFileStageProgress(0.96, `Loaded ${msisdns.length.toLocaleString()} MSISDNs from ${file.name}`);
+          return { ok: true };
         }
-
-        completedBytes += fileBytes;
       }
+    }
 
-      setUploadProgress(100);
-      setLoadingProgress('Finalizing uploaded files...');
-      await new Promise<void>(r => setTimeout(r, 180));
+    onFileProgress(0.25, 'Reading file');
+    await yieldFrame();
+    const data = await file.arrayBuffer();
+    let workbook: XLSX.WorkBook | null = null;
+    try {
+      workbook = readWorkbookSafely(data, false);
+    } catch {
+      workbook = null;
+    }
 
-      setUploadedFilesMap(newMap);
-      setPendingSlotFiles({ lead: [], dnd: [], call: [] });
-      if (hasMainCohortFile) {
-        setActivePreviewTab('mainCohort');
-        setCurrentPage(1);
-      } else if (hasCohortFile) {
-        setActivePreviewTab('cohort');
-        setCurrentPage(1);
-
-        const nextMasterSet = new Set<string>();
-        const nextCohortRows: CohortCallRow[] = [];
-        newMap.forEach((stored) => {
-          if (stored.isCohort && stored.cohortRows) {
-            for (let k = 0; k < stored.cohortRows.length; k++) {
-              nextCohortRows.push(stored.cohortRows[k]);
-            }
-          } else if (!stored.isCohort && !stored.isMainCohort && stored.msisdns) {
-            for (let k = 0; k < stored.msisdns.length; k++) {
-              nextMasterSet.add(stored.msisdns[k]);
-            }
+    if (!workbook) {
+      if (lowerName.endsWith('.xlsx') && typeof DecompressionStream !== 'undefined') {
+        if (slot === 'call') {
+          const streamedRows = await streamExtractCohortFromXlsx(file, dateCache, (frac, msg) => onFileProgress(frac, msg));
+          if (streamedRows) {
+            targetMap.set(lowerName, {
+              fileName: file.name,
+              uploadSlot: 'call',
+              isCohort: true,
+              cohortRows: streamedRows,
+              rawFileObj: file,
+            });
+            return { ok: true, hasCohort: true };
           }
-        });
-        if (nextCohortRows.length === 0) {
-          setNoticeMsg({
-            type: 'warning',
-            text: 'Call Details file was loaded, but 0 rows were found in Sheet1 / Sheet2.'
-          });
         } else {
-          const diag = getCohortMatchDiagnostic(nextCohortRows, submittedCohortSegments, todayYMD, nextMasterSet);
-          if (diag) {
-            setNoticeMsg({ type: 'warning', text: diag });
+          const streamedMsisdns = await streamExtractDndFromXlsx(file, (frac, msg) => onFileProgress(frac, msg));
+          if (streamedMsisdns) {
+            targetMap.set(lowerName, {
+              fileName: file.name,
+              uploadSlot: 'dnd',
+              isCohort: false,
+              msisdns: streamedMsisdns,
+              rawFileObj: file,
+            });
+            return { ok: true };
           }
         }
       }
+      return { ok: false, error: `Unable to parse workbook "${file.name}".` };
+    }
 
-      if (!hadFileError && newMap.size > 0) {
-        setNoticeMsg(prev => prev ?? {
+    const date1904 = Boolean((workbook as any).Workbook?.WBProps?.date1904);
+    onFileProgress(0.6, 'Extracting records');
+    await yieldFrame();
+
+    if (slot === 'call' || isCohortWorkbook(lowerName, workbook)) {
+      const sheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
+      const s1Name =
+        sheetNames.find(n => n.toLowerCase().trim() === 'sheet1') ||
+        sheetNames.find(n => n.toLowerCase().includes('dial')) ||
+        sheetNames[0];
+      const s2Name =
+        sheetNames.find(n => n.toLowerCase().trim() === 'sheet2') ||
+        sheetNames.find(n => n.toLowerCase().includes('ans') && n !== s1Name) ||
+        sheetNames.find(n => n !== s1Name);
+
+      const s1Rows = s1Name ? extractCohortSheetRows(workbook.Sheets[s1Name], 'Sheet1', dateCache, date1904) : [];
+      onFileProgress(0.82, 'Parsing Sheet2');
+      await yieldFrame();
+      const s2Rows = s2Name && s2Name !== s1Name ? extractCohortSheetRows(workbook.Sheets[s2Name], 'Sheet2', dateCache, date1904) : [];
+
+      targetMap.set(lowerName, {
+        fileName: file.name,
+        uploadSlot: 'call',
+        isCohort: true,
+        cohortRows: s1Rows.concat(s2Rows),
+        rawFileObj: file,
+      });
+      return { ok: true, hasCohort: true };
+    }
+
+    const validSheetNames = workbook.SheetNames.filter(n => Boolean(workbook!.Sheets[n]?.['!ref']));
+    const firstSheetName = validSheetNames[0];
+    const worksheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
+    const msisdns = extractStandardMsisdns(worksheet);
+    targetMap.set(lowerName, {
+      fileName: file.name,
+      uploadSlot: 'dnd',
+      isCohort: false,
+      msisdns,
+      rawFileObj: file,
+    });
+    return { ok: true };
+  };
+
+  const runUnifiedProcess = async () => {
+    if (isQueueProcessing || isLoading) return;
+    const items = unifiedQueueItems;
+    if (items.length === 0) return;
+
+    const totalCount = items.length;
+    const startedAt = performance.now();
+    setIsQueueProcessing(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+
+    const initMap: Record<string, QueueRowProgress> = {};
+    for (const it of items) {
+      initMap[it.id] = { status: 'idle', pct: 0, doneRatio: 0, totalRatio: 1 };
+    }
+    setQueueProgressMap(initMap);
+    setActiveProcessBanner({
+      isRunning: true,
+      activeLabel: items[0].displayName,
+      stageText: 'Reading file',
+      completedCount: 0,
+      totalCount,
+      overallPct: 0,
+      elapsedMs: 0,
+    });
+
+    const elapsedTimer = window.setInterval(() => {
+      setActiveProcessBanner(prev =>
+        prev && prev.isRunning ? { ...prev, elapsedMs: Math.round(performance.now() - startedAt) } : prev
+      );
+    }, 100);
+
+    const yieldFrame = () => new Promise<void>(r => setTimeout(r, 16));
+    const nextMap = new Map(uploadedFilesMap);
+    const dateCache = new Map<string | number, { ymd: string; utc: number } | null>();
+    let completedCount = 0;
+    let errorCount = 0;
+    let lastError = '';
+
+    try {
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const updateRowAndBanner = (pct: number, stageText: string, status: QueueRowProgress['status'] = 'processing', doneRatio = 0) => {
+          const clampedPct = Math.min(100, Math.max(0, Math.round(pct)));
+          setQueueProgressMap(prev => ({
+            ...prev,
+            [item.id]: {
+              status,
+              pct: clampedPct,
+              doneRatio,
+              totalRatio: 1,
+              detail: stageText,
+            },
+          }));
+          const overall = ((completedCount + clampedPct / 100) / totalCount) * 100;
+          setActiveProcessBanner({
+            isRunning: true,
+            activeLabel: item.displayName,
+            stageText,
+            completedCount,
+            totalCount,
+            overallPct: Math.min(99.9, status === 'done' ? ((completedCount + 1) / totalCount) * 100 : overall),
+            elapsedMs: Math.round(performance.now() - startedAt),
+          });
+        };
+
+        updateRowAndBanner(8, 'Reading file');
+        await yieldFrame();
+
+        let fileToParse = item.file;
+        if (item.kind === 'auto_gsheet') {
+          if (isValidHttpUrl(pathConfig.manualExcludeUrl)) {
+            updateRowAndBanner(20, 'Fetching Google Sheet CSV');
+            const fetched = await fetchGoogleSheetExcludeCsv(pathConfig.manualExcludeUrl, true);
+            if (fetched) {
+              fileToParse = fetched;
+            } else {
+              errorCount++;
+              lastError = 'Could not fetch Google Sheet CSV (check public/CSV link in ⋮ Path Settings).';
+              setQueueProgressMap(prev => ({
+                ...prev,
+                [item.id]: { status: 'error', pct: 0, doneRatio: 0, totalRatio: 1, detail: 'Fetch failed' },
+              }));
+              completedCount++;
+              continue;
+            }
+          } else {
+            completedCount++;
+            setQueueProgressMap(prev => ({
+              ...prev,
+              [item.id]: { status: 'done', pct: 100, doneRatio: 1, totalRatio: 1, detail: 'No URL configured' },
+            }));
+            continue;
+          }
+        }
+
+        if (!fileToParse) {
+          completedCount++;
+          setQueueProgressMap(prev => ({
+            ...prev,
+            [item.id]: { status: 'error', pct: 0, doneRatio: 0, totalRatio: 1, detail: 'File unavailable' },
+          }));
+          continue;
+        }
+
+        const res = await parseSingleFileIntoMap(
+          fileToParse,
+          item.slot,
+          nextMap,
+          dateCache,
+          (frac, stageMsg) => {
+            updateRowAndBanner(10 + frac * 85, stageMsg || 'Reading file');
+          },
+          { specKey: item.specKey, specLabel: item.specLabel }
+        );
+
+        completedCount++;
+        if (res.ok) {
+          setQueueProgressMap(prev => ({
+            ...prev,
+            [item.id]: { status: 'done', pct: 100, doneRatio: 1, totalRatio: 1, detail: 'Completed' },
+          }));
+        } else {
+          errorCount++;
+          lastError = res.error || `Failed to parse ${item.displayName}`;
+          setQueueProgressMap(prev => ({
+            ...prev,
+            [item.id]: { status: 'error', pct: 0, doneRatio: 0, totalRatio: 1, detail: res.error || 'Error' },
+          }));
+        }
+      }
+
+      setUploadedFilesMap(nextMap);
+      setPendingSlotFiles({ lead: [], acq: [], dnd: [], call: [] });
+      setHasSubmitted(true);
+
+      const finalElapsed = Math.round(performance.now() - startedAt);
+      setActiveProcessBanner({
+        isRunning: false,
+        activeLabel: 'All queued sources',
+        stageText: errorCount > 0 ? `Completed with ${errorCount} warning(s)` : 'Processing complete',
+        completedCount: totalCount,
+        totalCount,
+        overallPct: 100,
+        elapsedMs: finalElapsed,
+      });
+
+      if (lastError) {
+        setNoticeMsg({ type: 'warning', text: lastError });
+      } else {
+        setNoticeMsg({
           type: 'success',
-          text: `Uploaded ${queued.length} file${queued.length > 1 ? 's' : ''}. Select date filters and click Submit.`
+          text: `Processed ${totalCount} source${totalCount === 1 ? '' : 's'} in ${(finalElapsed / 1000).toFixed(1)}s. Review results in 2. DND & Ready MSISDN and 3. Ready Lead Lists.`,
         });
-        setActiveStep(2);
       }
     } catch (err: any) {
-      console.error(err);
-      setErrorMsg('Error processing files: ' + (err.message || 'Unknown error'));
+      setErrorMsg('Error processing queue: ' + (err?.message || 'Unknown error'));
     } finally {
-      setIsLoading(false);
-      setUploadProgress(null);
-      setLoadingProgress('');
-      if (leadInputRef.current) leadInputRef.current.value = '';
-      if (dndInputRef.current) dndInputRef.current.value = '';
-      if (callInputRef.current) callInputRef.current.value = '';
+      window.clearInterval(elapsedTimer);
+      setIsQueueProcessing(false);
     }
+  };
+
+  const processPendingUpload = async () => {
+    await runUnifiedProcess();
   };
 
   const deduplicatedRecords = useMemo(() => {
     const allRecords: ProcessedRecord[] = [];
 
     uploadedFilesMap.forEach((stored) => {
-      if (!stored.isCohort && !stored.isMainCohort && stored.msisdns) {
+      if (!stored.isCohort && !stored.isMainCohort && !stored.isAcquisitionLead && stored.msisdns) {
         const { status, priority } = getStatusAndPriority(stored.fileName);
         const list = stored.msisdns;
         for (let i = 0; i < list.length; i++) {
@@ -2188,6 +3288,7 @@ export default function App() {
     let metabaseCount = 0;
     let manualExcludeCount = 0;
     let recentOrderedCount = 0;
+    let extraDndCount = 0;
     let orderedCustomerCount = 0;
     let allDndUniqueCount = 0;
 
@@ -2205,6 +3306,8 @@ export default function App() {
           manualExcludeCount++;
         } else if (statusLower === 'recent ordered customer') {
           recentOrderedCount++;
+        } else if (statusLower === 'extra dnd list lead') {
+          extraDndCount++;
         }
       }
     }
@@ -2225,12 +3328,65 @@ export default function App() {
       metabaseCount,
       manualExcludeCount,
       recentOrderedCount,
+      extraDndCount,
       orderedCustomerCount,
       allDndUniqueCount,
       acquisitionCalledCount,
       retentionCalledCount,
     };
   }, [deduplicatedRecords, filteredCohortRows]);
+
+  const acquisitionLeadSummaries = useMemo(() => {
+    const allDndSet = new Set<string>();
+    const orderedSet = new Set<string>();
+    for (let i = 0; i < visibleMainRows.length; i++) {
+      const rec = visibleMainRows[i];
+      const key = rec.msisdn.trim();
+      if (!key) continue;
+      if (rec.status.trim().toLowerCase() === 'ordered customer') orderedSet.add(key);
+      else allDndSet.add(key);
+    }
+    const acqCalledSet = new Set<string>();
+    for (let i = 0; i < filteredCohortRows.length; i++) {
+      const r = filteredCohortRows[i];
+      if (r.matchedSegment.startsWith('Acquisition')) {
+        acqCalledSet.add(r.msisdn.trim());
+      }
+    }
+
+    const list: Array<{
+      fileName: string;
+      label: string;
+      rawCount: number;
+      excludedCount: number;
+      readyMsisdns: string[];
+    }> = [];
+
+    uploadedFilesMap.forEach((stored) => {
+      if (!stored.isAcquisitionLead || !stored.msisdns) return;
+      const seen = new Set<string>();
+      const ready: string[] = [];
+      let rawCount = 0;
+      for (let i = 0; i < stored.msisdns.length; i++) {
+        const m = stored.msisdns[i].trim();
+        if (!m) continue;
+        rawCount++;
+        if (seen.has(m)) continue;
+        seen.add(m);
+        if (!allDndSet.has(m) && !acqCalledSet.has(m) && !orderedSet.has(m)) {
+          ready.push(m);
+        }
+      }
+      list.push({
+        fileName: stored.fileName,
+        label: stored.acqLabel || stored.fileName,
+        rawCount,
+        excludedCount: Math.max(0, seen.size - ready.length),
+        readyMsisdns: ready,
+      });
+    });
+    return list;
+  }, [uploadedFilesMap, visibleMainRows, filteredCohortRows]);
 
   const mainCohortFiles = useMemo(() => {
     const list: StoredFile[] = [];
@@ -4653,13 +5809,6 @@ export default function App() {
     return outRows;
   };
 
-  const formatFileSize = (bytes?: number): string => {
-    if (!bytes || bytes <= 0) return '0 B';
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  };
 
   const streamParseSstSelective = async (
     source: ZipSource,
@@ -8454,125 +9603,190 @@ export default function App() {
   const uploadedBySlot = useMemo(() => {
     const grouped: Record<UploadSlot, Array<[string, StoredFile]>> = {
       lead: [],
+      acq: [],
       dnd: [],
       call: [],
     };
     uploadedFilesMap.forEach((stored, key) => {
       const slot: UploadSlot =
         stored.uploadSlot ??
-        (stored.isMainCohort ? 'lead' : stored.isCohort ? 'call' : 'dnd');
+        (stored.isMainCohort ? 'lead' : stored.isAcquisitionLead ? 'acq' : stored.isCohort ? 'call' : 'dnd');
       grouped[slot].push([key, stored]);
     });
     return grouped;
   }, [uploadedFilesMap]);
 
   const stepsMeta = [
-    {
-      step: 1 as const,
-      title: 'Step 1: Upload',
-      subtitle: `${uploadedFilesMap.size} file${uploadedFilesMap.size === 1 ? '' : 's'} loaded`,
-      done: uploadedFilesMap.size > 0,
-    },
-    {
-      step: 2 as const,
-      title: 'Step 2: Date Filter & Submit',
-      subtitle: hasSubmitted ? 'Calculated & ready' : 'Configure dates & calculate',
-      done: hasSubmitted,
-    },
-    {
-      step: 3 as const,
-      title: 'Step 3: Export',
-      subtitle: `${summaryStats.allDndUniqueCount.toLocaleString()} DND · ${dndCheckRemoveCount.toLocaleString()} removed`,
-      done: hasSubmitted && uploadedFilesMap.size > 0,
-    },
+    { step: 1 as const, label: '1. Processing & Paths' },
+    { step: 2 as const, label: '2. DND & Ready MSISDN' },
+    { step: 3 as const, label: '3. Ready Lead Lists' },
   ];
+
+  const selectedFolderBadgeName = folderScanMeta
+    ? (cachedFolderRootName || extractFileNameFromPath(pathConfig.baseFolder))
+    : '';
+
+  const mainCohortSpecItem = segmentValidation.localItems[0];
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col">
-      {/* Minimal Header */}
+      {/* Hidden File Inputs (mounted globally for Path Settings & Browse buttons) */}
+      <input
+        type="file"
+        ref={folderInputRef}
+        onChange={handleFolderSelected}
+        multiple
+        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={rowBrowseInputRef}
+        onChange={handleRowBrowseSelected}
+        accept=".xlsx,.csv"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={configImportInputRef}
+        onChange={handleImportConfigJson}
+        accept=".json"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={leadInputRef}
+        onChange={handleSlotFilesSelected('lead')}
+        multiple
+        accept=".xlsx,.csv"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={dndInputRef}
+        onChange={handleSlotFilesSelected('dnd')}
+        multiple
+        accept=".xlsx,.csv"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={callInputRef}
+        onChange={handleSlotFilesSelected('call')}
+        multiple
+        accept=".xlsx,.csv"
+        className="hidden"
+      />
+
+      {/* Top Header & Navigation Tabs */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="w-full px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white">
-              <FileSpreadsheet className="w-4 h-4" />
-            </div>
-            <h1 className="text-base font-bold text-slate-900">Telesales Lead Management</h1>
-          </div>
-
-          <div className="relative" ref={menuRef}>
-            <button
-              onClick={() => setShowMenuDropdown(!showMenuDropdown)}
-              className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
-              title="Options"
-              aria-label="Mapping options"
-            >
-              <MoreVertical className="w-4 h-4" />
-            </button>
-            {showMenuDropdown && (
-              <div className="absolute right-0 mt-1.5 w-44 bg-white rounded-xl shadow-lg border border-slate-200 py-1 z-40">
-                <button
-                  onClick={() => {
-                    setShowMenuDropdown(false);
-                    setShowMappingModal(true);
-                  }}
-                  className="w-full px-3.5 py-2 text-left text-sm text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2 font-medium"
-                >
-                  <Settings className="w-4 h-4" />
-                  <span>Mapping Settings</span>
-                </button>
+        <div className="w-full px-3 sm:px-5 lg:px-6 py-2.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5">
+          {/* Left: Title + Step Tabs */}
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 sm:gap-4 min-w-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white">
+                <FileSpreadsheet className="w-4 h-4" />
               </div>
-            )}
-          </div>
-        </div>
-      </header>
+              <h1 className="text-sm sm:text-base font-bold text-slate-900 whitespace-nowrap">Telesales Lead Engine</h1>
+            </div>
 
-      {/* Step Navigation Bar Below Header */}
-      <nav aria-label="Workflow steps" className="bg-white border-b border-slate-200 sticky top-14 z-20">
-        <div className="w-full px-4 sm:px-6 lg:px-8 py-2.5">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-            {stepsMeta.map((item) => {
-              const isActive = activeStep === item.step;
-              return (
-                <button
-                  key={item.step}
-                  type="button"
-                  onClick={() => setActiveStep(item.step)}
-                  className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-left transition ${
-                    isActive
-                      ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
-                      : item.done
-                        ? 'bg-emerald-50/70 border-emerald-200 text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/40'
-                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-100/70'
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`w-7 h-7 rounded-lg text-xs font-bold flex items-center justify-center shrink-0 ${
-                        isActive
-                          ? 'bg-white text-indigo-700'
-                          : item.done
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-200 text-slate-700'
-                      }`}
-                    >
-                      {item.done && !isActive ? <CheckCircle2 className="w-4 h-4" /> : item.step}
-                    </span>
-                    <div className="min-w-0">
-                      <p className={`text-sm font-bold truncate ${isActive ? 'text-white' : 'text-slate-900'}`}>
-                        {item.title}
-                      </p>
-                      <p className={`text-[11px] truncate ${isActive ? 'text-indigo-100' : 'text-slate-500'}`}>
-                        {item.subtitle}
-                      </p>
-                    </div>
-                  </div>
-                  <ChevronRight className={`w-4 h-4 shrink-0 ${isActive ? 'text-indigo-100' : 'text-slate-400'}`} />
-                </button>
-              );
-            })}
+            <nav aria-label="Workflow steps" className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
+              {stepsMeta.map((tab) => {
+                const isActive = activeStep === tab.step;
+                return (
+                  <button
+                    key={tab.step}
+                    type="button"
+                    onClick={() => setActiveStep(tab.step)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                      isActive
+                        ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* Right Controls (Path Settings pinned at far right) */}
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
+            {selectedFolderBadgeName && (
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold whitespace-nowrap shrink-0"
+                title={pathConfig.baseFolder}
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-emerald-600" />
+                <span>{selectedFolderBadgeName}</span>
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSelectBaseFolder}
+              disabled={isLoadingFromPath !== null || isQueueProcessing}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 transition disabled:opacity-50"
+            >
+              {isLoadingFromPath === 'base' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+              ) : (
+                <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
+              )}
+              <span>Select Folder</span>
+            </button>
+
+            <span className="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold tabular-nums whitespace-nowrap shrink-0">
+              {segmentValidation.foundLocalCount} out of {segmentValidation.totalLocalCount} · 1 Auto
+            </span>
+
+            <button
+              type="button"
+              onClick={runUnifiedProcess}
+              disabled={isQueueProcessing || isLoading || unifiedQueueItems.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition shadow-xs"
+            >
+              {isQueueProcessing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5 fill-current" />
+              )}
+              <span>{isQueueProcessing ? 'Processing...' : 'Process'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setModalSegmentFocus('all');
+                setMappingModalTab('segments');
+                setShowMappingModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 transition"
+              title="Path Settings (Edit all 16 source paths)"
+              aria-label="Path Settings"
+            >
+              <MoreVertical className="w-3.5 h-3.5 text-slate-500" />
+              <span>Path Settings</span>
+            </button>
           </div>
         </div>
-      </nav>
+
+        {/* Scan Summary Line */}
+        {folderScanMeta && (
+          <div className="w-full px-4 sm:px-6 lg:px-8 py-1.5 bg-slate-50 border-t border-slate-200/80 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+            <span className="tabular-nums font-medium">
+              Scanned {folderScanMeta.totalFiles.toLocaleString()} files across folder &amp; subfolders in {folderScanMeta.durationMs}ms ·{' '}
+              <strong className="text-slate-900">
+                {segmentValidation.foundLocalCount} of {segmentValidation.totalLocalCount} local matched + 1 Auto
+              </strong>
+            </span>
+            <span className="font-mono text-[11px] text-slate-500 truncate max-w-xl" title={pathConfig.baseFolder}>
+              {pathConfig.baseFolder}
+            </span>
+          </div>
+        )}
+      </header>
 
       {/* Loading Overlay */}
       {isLoading && (
@@ -8580,13 +9794,13 @@ export default function App() {
           <div className="bg-white text-slate-900 rounded-2xl shadow-2xl border border-slate-200 p-5 w-full max-w-md space-y-3">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <Loader2 className="w-5 h-5 animate-spin text-indigo-600 shrink-0" />
+                <Loader2 className="w-5 h-5 animate-spin text-blue-600 shrink-0" />
                 <p className="text-sm font-semibold text-slate-800 truncate">
                   {loadingProgress || 'Processing...'}
                 </p>
               </div>
               {uploadProgress !== null && (
-                <span className="text-sm font-bold text-indigo-600 tabular-nums shrink-0">
+                <span className="text-sm font-bold text-blue-600 tabular-nums shrink-0">
                   {uploadProgress}%
                 </span>
               )}
@@ -8594,7 +9808,7 @@ export default function App() {
             {uploadProgress !== null && (
               <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/70">
                 <div
-                  className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                  className="h-full bg-blue-600 transition-all duration-150 ease-out rounded-full"
                   style={{ width: `${uploadProgress}%` }}
                 />
               </div>
@@ -8611,10 +9825,10 @@ export default function App() {
               ? 'bg-amber-50 border-amber-200 text-amber-800'
               : noticeMsg.type === 'success'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                : 'bg-blue-50 border-blue-200 text-blue-800'
           }`}>
             <div className="flex items-center gap-2.5">
-              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <AlertCircle className="w-4 h-4 shrink-0" />
               <span className="font-medium">{noticeMsg.text}</span>
             </div>
             <button onClick={() => setNoticeMsg(null)} className="p-1 hover:bg-black/5 rounded" aria-label="Dismiss">
@@ -8626,7 +9840,7 @@ export default function App() {
         {errorMsg && (
           <div className="px-4 py-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-sm flex items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5">
-              <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-500" />
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
               <span>{errorMsg}</span>
             </div>
             <button onClick={() => setErrorMsg(null)} className="p-1 hover:bg-black/5 rounded" aria-label="Dismiss error">
@@ -8635,829 +9849,344 @@ export default function App() {
           </div>
         )}
 
-        {/* STEP 1: Upload .xlsx / .csv Files (Part 1: 3 Upload Slots | Part 2: Upload Action & Progress) */}
+        {/* STEP 1: 1. Processing & Paths */}
         {activeStep === 1 && (
           <div className="space-y-4">
-            <input
-              type="file"
-              ref={folderInputRef}
-              onChange={handleFolderSelected}
-              multiple
-              {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
-              className="hidden"
-            />
+            {/* Segment Readiness Pills Row */}
+            <div className="flex flex-wrap items-center gap-2">
+              {SEGMENT_GROUP_META.map((group) => {
+                const counts = segmentValidation.readinessBySegment[group.id];
+                const allReady = counts.ready >= counts.total;
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    onClick={() => {
+                      setModalSegmentFocus(group.id);
+                      setMappingModalTab('segments');
+                      setShowMappingModal(true);
+                    }}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-semibold transition whitespace-nowrap shrink-0 ${
+                      allReady
+                        ? 'bg-white border-emerald-200 hover:border-emerald-300 text-slate-800'
+                        : 'bg-white border-slate-200 hover:border-blue-300 text-slate-700'
+                    }`}
+                    title={`Configure ${group.modalTitle} in Path Settings`}
+                  >
+                    <span>{group.pillTitle} · <span className="tabular-nums">{counts.total}</span></span>
+                    <span className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+                      counts.ready > 0
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}>
+                      {counts.ready} ready
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
 
-            {/* Part 1: 3 Distinct Upload Sections (Manual Upload + Path-Based Loading) */}
-            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">Part 1: Select .xlsx / .csv Files</h2>
-                  <p className="text-xs text-slate-500">
-                    Use manual file selection or load automatically using configured paths from ⋮ Mapping Settings. Nothing is processed until you click Upload in Part 2.
+            {/* Dynamic Main Cohort Date Selection & Base Folder Bar */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+                <div className="lg:col-span-5 space-y-1">
+                  <label className="text-xs font-bold text-slate-700 block">Base Folder Path</label>
+                  <input
+                    type="text"
+                    value={pathConfig.baseFolder}
+                    onChange={(e) => setPathConfig(prev => ({ ...prev, baseFolder: e.target.value }))}
+                    placeholder={DEFAULT_BASE_FOLDER}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+
+                <div className="lg:col-span-4 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-700">Main Cohort Target Date (DD-MMMM-YYYY)</label>
+                    <button
+                      type="button"
+                      onClick={() => handleTargetDateChange(todayYMD)}
+                      className="text-[11px] font-semibold text-blue-600 hover:text-blue-800"
+                    >
+                      Today
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="date"
+                      value={pathConfig.targetDateYMD}
+                      onChange={(e) => handleTargetDateChange(e.target.value)}
+                      className="flex-1 min-w-0 px-3 py-2 border border-slate-300 rounded-lg text-xs font-medium bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      aria-label="Target Date"
+                    />
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold shrink-0 tabular-nums">
+                      <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                      <span>{formatYMDToDDMMMMYYYY(pathConfig.targetDateYMD)}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-700 font-mono">main_cohort</span>
+                    {mainCohortSpecItem.isFound ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                        Found ✓
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[11px] font-bold">
+                        Missing ✗
+                      </span>
+                    )}
+                  </div>
+                  <p
+                    className="px-2.5 py-2 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-700 truncate"
+                    title={mainCohortSpecItem.effectivePath}
+                  >
+                    {mainCohortSpecItem.effectivePath}
                   </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => loadSlotFromConfiguredPath('all', false)}
-                    disabled={isLoadingFromPath !== null}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition"
-                    title="Filter and stage files for all slots using configured paths"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'all' ? 'animate-spin' : ''}`} />
-                    <span>{cachedFolderFiles.length > 0 ? 'Match All from Folder' : 'Load All from Paths'}</span>
-                  </button>
-                  {cachedFolderFiles.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => loadSlotFromConfiguredPath('all', true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition"
-                      title={`Currently scanning "${cachedFolderRootName}" (${cachedFolderFiles.length} files). Click to switch folder.`}
-                    >
-                      <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
-                      <span>Change Folder</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setShowMappingModal(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition"
-                    title="Edit configured file paths in Mapping Settings"
-                  >
-                    <Settings className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Configure Paths</span>
-                  </button>
-                  {uploadedFilesMap.size > 0 && (
-                    <button
-                      type="button"
-                      onClick={clearAllFiles}
-                      className="text-xs text-rose-600 hover:text-rose-700 font-semibold px-2 py-1.5"
-                    >
-                      Clear All Uploaded Files
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                {/* Slot 1: Lead Raw File */}
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                      stageSlotFiles('lead', e.dataTransfer.files);
-                    }
-                  }}
-                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-indigo-400 transition"
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-9 h-9 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
-                          <FileSpreadsheet className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h3 className="text-sm font-bold text-slate-900">1. Lead Raw File</h3>
-                          <p className="text-[11px] text-slate-500">Main Cohort files (.xlsx / .csv)</p>
-                        </div>
-                      </div>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
-                        {pendingSlotFiles.lead.length + uploadedBySlot.lead.length} files
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => leadInputRef.current?.click()}
-                      className="w-full border border-dashed border-slate-300 hover:border-emerald-500 bg-white rounded-xl px-3 py-4 text-center transition cursor-pointer flex flex-col items-center gap-1.5"
-                    >
-                      <FolderOpen className="w-5 h-5 text-emerald-600" />
-                      <span className="text-xs font-semibold text-slate-800">
-                        {pendingSlotFiles.lead.length > 0 ? 'Add More Lead Raw Files' : 'Select Lead Raw Files'}
-                      </span>
-                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx, .csv)</span>
-                    </button>
-
-                    <input
-                      type="file"
-                      ref={leadInputRef}
-                      onChange={handleSlotFilesSelected('lead')}
-                      multiple
-                      accept=".xlsx,.csv"
-                      className="hidden"
-                    />
-
-                    {/* Path-Based Loading Option (Lead Raw) */}
-                    {(() => {
-                      const leadEntries = getSlotConfiguredEntries(slotFilePaths, 'lead');
-                      return (
-                        <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              Path-Based Load {leadEntries.length > 0 ? `(${leadEntries.length})` : ''}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setShowMappingModal(true)}
-                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
-                              title="Add or edit Lead Raw paths in Mapping Settings"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              <span>{leadEntries.length > 0 ? 'Edit Paths' : 'Set Paths'}</span>
-                            </button>
-                          </div>
-                          {leadEntries.length === 0 ? (
-                            <p className="text-[11px] font-mono truncate text-slate-400 italic">
-                              No paths configured (set in ⋮ Mapping Settings)
-                            </p>
-                          ) : (
-                            <div className="max-h-16 overflow-y-auto space-y-0.5 pr-0.5">
-                              {leadEntries.map((p, idx) => (
-                                <p key={`${p}-${idx}`} className="text-[11px] font-mono truncate text-slate-700" title={p}>
-                                  {leadEntries.length > 1 ? `${idx + 1}. ` : ''}{p}
-                                </p>
-                              ))}
-                            </div>
-                          )}
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => loadSlotFromConfiguredPath('lead', false)}
-                              disabled={isLoadingFromPath !== null}
-                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-xs font-semibold transition"
-                            >
-                              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'lead' ? 'animate-spin' : ''}`} />
-                              <span>{leadEntries.length > 1 ? 'Load from Paths' : 'Load from Path'}</span>
-                            </button>
-                            {cachedFolderFiles.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => loadSlotFromConfiguredPath('lead', true)}
-                                className="p-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
-                                title="Choose folder to scan for Lead Raw paths"
-                              >
-                                <FolderOpen className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    {pendingSlotFiles.lead.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
-                          <span>Selected ({pendingSlotFiles.lead.length})</span>
-                          <button
-                            type="button"
-                            onClick={() => clearPendingSlotFiles('lead')}
-                            className="text-slate-500 hover:text-rose-600"
-                          >
-                            Clear
-                          </button>
-                        </div>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                          {pendingSlotFiles.lead.map((file, idx) => (
-                            <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openFilePreviewModal({
-                                    title: file.name,
-                                    slotLabel: 'Lead Raw',
-                                    file,
-                                    sizeBytes: file.size,
-                                  })
-                                }
-                                className="font-medium text-indigo-950 hover:text-indigo-700 truncate text-left flex-1"
-                                title="Click to preview file"
-                              >
-                                {file.name}
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openFilePreviewModal({
-                                      title: file.name,
-                                      slotLabel: 'Lead Raw',
-                                      file,
-                                      sizeBytes: file.size,
-                                    })
-                                  }
-                                  className="text-indigo-500 hover:text-indigo-700 p-0.5 rounded"
-                                  title="Preview file"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removePendingSlotFile('lead', idx)}
-                                  className="text-indigo-400 hover:text-rose-600 p-0.5 rounded"
-                                  title="Remove selection"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {uploadedBySlot.lead.length > 0 && (
-                      <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
-                        <span className="text-[11px] font-semibold text-emerald-700 block">
-                          Uploaded ({uploadedBySlot.lead.length})
-                        </span>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                          {uploadedBySlot.lead.map(([key, stored]) => (
-                            <div key={key} className="bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openFilePreviewModal({
-                                    title: stored.fileName,
-                                    slotLabel: 'Lead Raw',
-                                    file: stored.rawFileObj ?? stored.mainCohortFileObj,
-                                    stored,
-                                    sizeBytes: (stored.rawFileObj ?? stored.mainCohortFileObj)?.size,
-                                  })
-                                }
-                                className="font-medium text-slate-800 hover:text-emerald-700 truncate text-left flex-1"
-                                title="Click to preview file"
-                              >
-                                {stored.fileName}
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openFilePreviewModal({
-                                      title: stored.fileName,
-                                      slotLabel: 'Lead Raw',
-                                      file: stored.rawFileObj ?? stored.mainCohortFileObj,
-                                      stored,
-                                      sizeBytes: (stored.rawFileObj ?? stored.mainCohortFileObj)?.size,
-                                    })
-                                  }
-                                  className="text-emerald-600 hover:text-emerald-800 p-0.5 rounded"
-                                  title="Preview file"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removeFile(key)}
-                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
-                                  title="Remove uploaded file"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Slot 2: DND */}
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                      stageSlotFiles('dnd', e.dataTransfer.files);
-                    }
-                  }}
-                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-indigo-400 transition"
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-9 h-9 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-                          <ShieldBan className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h3 className="text-sm font-bold text-slate-900">2. DND</h3>
-                          <p className="text-[11px] text-slate-500">KAM, Metabase, Ordered lists (.xlsx / .csv)</p>
-                        </div>
-                      </div>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
-                        {pendingSlotFiles.dnd.length + uploadedBySlot.dnd.length} files
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => dndInputRef.current?.click()}
-                      className="w-full border border-dashed border-slate-300 hover:border-indigo-500 bg-white rounded-xl px-3 py-4 text-center transition cursor-pointer flex flex-col items-center gap-1.5"
-                    >
-                      <FolderOpen className="w-5 h-5 text-indigo-600" />
-                      <span className="text-xs font-semibold text-slate-800">
-                        {pendingSlotFiles.dnd.length > 0 ? 'Add More DND Files' : 'Select DND Files'}
-                      </span>
-                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx, .csv)</span>
-                    </button>
-
-                    <input
-                      type="file"
-                      ref={dndInputRef}
-                      onChange={handleSlotFilesSelected('dnd')}
-                      multiple
-                      accept=".xlsx,.csv"
-                      className="hidden"
-                    />
-
-                    {/* Path-Based Loading Option (DND) */}
-                    {(() => {
-                      const dndEntries = getSlotConfiguredEntries(slotFilePaths, 'dnd');
-                      return (
-                        <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              Path-Based Load {dndEntries.length > 0 ? `(${dndEntries.length})` : ''}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setShowMappingModal(true)}
-                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
-                              title="Add or edit DND paths in Mapping Settings"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              <span>{dndEntries.length > 0 ? 'Edit Paths' : 'Set Paths'}</span>
-                            </button>
-                          </div>
-                          {dndEntries.length === 0 ? (
-                            <p className="text-[11px] font-mono truncate text-slate-400 italic">
-                              No paths configured (set in ⋮ Mapping Settings)
-                            </p>
-                          ) : (
-                            <div className="max-h-16 overflow-y-auto space-y-0.5 pr-0.5">
-                              {dndEntries.map((p, idx) => (
-                                <p key={`${p}-${idx}`} className="text-[11px] font-mono truncate text-slate-700" title={p}>
-                                  {dndEntries.length > 1 ? `${idx + 1}. ` : ''}{p}
-                                </p>
-                              ))}
-                            </div>
-                          )}
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => loadSlotFromConfiguredPath('dnd', false)}
-                              disabled={isLoadingFromPath !== null}
-                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-xs font-semibold transition"
-                            >
-                              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'dnd' ? 'animate-spin' : ''}`} />
-                              <span>{dndEntries.length > 1 ? 'Load from Paths' : 'Load from Path'}</span>
-                            </button>
-                            {cachedFolderFiles.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => loadSlotFromConfiguredPath('dnd', true)}
-                                className="p-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
-                                title="Choose folder to scan for DND paths"
-                              >
-                                <FolderOpen className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    {pendingSlotFiles.dnd.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
-                          <span>Selected ({pendingSlotFiles.dnd.length})</span>
-                          <button
-                            type="button"
-                            onClick={() => clearPendingSlotFiles('dnd')}
-                            className="text-slate-500 hover:text-rose-600"
-                          >
-                            Clear
-                          </button>
-                        </div>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                          {pendingSlotFiles.dnd.map((file, idx) => (
-                            <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openFilePreviewModal({
-                                    title: file.name,
-                                    slotLabel: 'DND',
-                                    file,
-                                    sizeBytes: file.size,
-                                  })
-                                }
-                                className="font-medium text-indigo-950 hover:text-indigo-700 truncate text-left flex-1"
-                                title="Click to preview file"
-                              >
-                                {file.name}
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openFilePreviewModal({
-                                      title: file.name,
-                                      slotLabel: 'DND',
-                                      file,
-                                      sizeBytes: file.size,
-                                    })
-                                  }
-                                  className="text-indigo-500 hover:text-indigo-700 p-0.5 rounded"
-                                  title="Preview file"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removePendingSlotFile('dnd', idx)}
-                                  className="text-indigo-400 hover:text-rose-600 p-0.5 rounded"
-                                  title="Remove selection"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {uploadedBySlot.dnd.length > 0 && (
-                      <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
-                        <span className="text-[11px] font-semibold text-emerald-700 block">
-                          Uploaded ({uploadedBySlot.dnd.length})
-                        </span>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                          {uploadedBySlot.dnd.map(([key, stored]) => (
-                            <div key={key} className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openFilePreviewModal({
-                                    title: stored.fileName,
-                                    slotLabel: 'DND',
-                                    file: stored.rawFileObj,
-                                    stored,
-                                    sizeBytes: stored.rawFileObj?.size,
-                                  })
-                                }
-                                className="font-medium text-slate-800 hover:text-indigo-700 truncate text-left flex-1"
-                                title="Click to preview file"
-                              >
-                                {stored.fileName}
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openFilePreviewModal({
-                                      title: stored.fileName,
-                                      slotLabel: 'DND',
-                                      file: stored.rawFileObj,
-                                      stored,
-                                      sizeBytes: stored.rawFileObj?.size,
-                                    })
-                                  }
-                                  className="text-indigo-600 hover:text-indigo-800 p-0.5 rounded"
-                                  title="Preview file"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removeFile(key)}
-                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
-                                  title="Remove uploaded file"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Slot 3: Call Details */}
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                      stageSlotFiles('call', e.dataTransfer.files);
-                    }
-                  }}
-                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3 hover:border-indigo-400 transition"
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-9 h-9 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
-                          <PhoneCall className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h3 className="text-sm font-bold text-slate-900">3. Call Details</h3>
-                          <p className="text-[11px] text-slate-500">Dial &amp; Answer logs (.xlsx / .csv)</p>
-                        </div>
-                      </div>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
-                        {pendingSlotFiles.call.length + uploadedBySlot.call.length} files
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => callInputRef.current?.click()}
-                      className="w-full border border-dashed border-slate-300 hover:border-blue-500 bg-white rounded-xl px-3 py-4 text-center transition cursor-pointer flex flex-col items-center gap-1.5"
-                    >
-                      <FolderOpen className="w-5 h-5 text-blue-600" />
-                      <span className="text-xs font-semibold text-slate-800">
-                        {pendingSlotFiles.call.length > 0 ? 'Add More Call Details Files' : 'Select Call Details Files'}
-                      </span>
-                      <span className="text-[11px] text-slate-400">Multiple files supported (.xlsx, .csv)</span>
-                    </button>
-
-                    <input
-                      type="file"
-                      ref={callInputRef}
-                      onChange={handleSlotFilesSelected('call')}
-                      multiple
-                      accept=".xlsx,.csv"
-                      className="hidden"
-                    />
-
-                    {/* Path-Based Loading Option (Call Details) */}
-                    {(() => {
-                      const callEntries = getSlotConfiguredEntries(slotFilePaths, 'call');
-                      return (
-                        <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              Path-Based Load {callEntries.length > 0 ? `(${callEntries.length})` : ''}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setShowMappingModal(true)}
-                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
-                              title="Add or edit Call Details paths in Mapping Settings"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              <span>{callEntries.length > 0 ? 'Edit Paths' : 'Set Paths'}</span>
-                            </button>
-                          </div>
-                          {callEntries.length === 0 ? (
-                            <p className="text-[11px] font-mono truncate text-slate-400 italic">
-                              No paths configured (set in ⋮ Mapping Settings)
-                            </p>
-                          ) : (
-                            <div className="max-h-16 overflow-y-auto space-y-0.5 pr-0.5">
-                              {callEntries.map((p, idx) => (
-                                <p key={`${p}-${idx}`} className="text-[11px] font-mono truncate text-slate-700" title={p}>
-                                  {callEntries.length > 1 ? `${idx + 1}. ` : ''}{p}
-                                </p>
-                              ))}
-                            </div>
-                          )}
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => loadSlotFromConfiguredPath('call', false)}
-                              disabled={isLoadingFromPath !== null}
-                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 text-xs font-semibold transition"
-                            >
-                              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFromPath === 'call' ? 'animate-spin' : ''}`} />
-                              <span>{callEntries.length > 1 ? 'Load from Paths' : 'Load from Path'}</span>
-                            </button>
-                            {cachedFolderFiles.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => loadSlotFromConfiguredPath('call', true)}
-                                className="p-1.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
-                                title="Choose folder to scan for Call Details paths"
-                              >
-                                <FolderOpen className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    {pendingSlotFiles.call.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800">
-                          <span>Selected ({pendingSlotFiles.call.length})</span>
-                          <button
-                            type="button"
-                            onClick={() => clearPendingSlotFiles('call')}
-                            className="text-slate-500 hover:text-rose-600"
-                          >
-                            Clear
-                          </button>
-                        </div>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                          {pendingSlotFiles.call.map((file, idx) => (
-                            <div key={`${file.name}-${idx}`} className="bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openFilePreviewModal({
-                                    title: file.name,
-                                    slotLabel: 'Call Details',
-                                    file,
-                                    sizeBytes: file.size,
-                                  })
-                                }
-                                className="font-medium text-indigo-950 hover:text-blue-700 truncate text-left flex-1"
-                                title="Click to preview file"
-                              >
-                                {file.name}
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openFilePreviewModal({
-                                      title: file.name,
-                                      slotLabel: 'Call Details',
-                                      file,
-                                      sizeBytes: file.size,
-                                    })
-                                  }
-                                  className="text-blue-600 hover:text-blue-800 p-0.5 rounded"
-                                  title="Preview file"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removePendingSlotFile('call', idx)}
-                                  className="text-indigo-400 hover:text-rose-600 p-0.5 rounded"
-                                  title="Remove selection"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {uploadedBySlot.call.length > 0 && (
-                      <div className="space-y-1.5 pt-1 border-t border-slate-200/80">
-                        <span className="text-[11px] font-semibold text-emerald-700 block">
-                          Uploaded ({uploadedBySlot.call.length})
-                        </span>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                          {uploadedBySlot.call.map(([key, stored]) => (
-                            <div key={key} className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openFilePreviewModal({
-                                    title: stored.fileName,
-                                    slotLabel: 'Call Details',
-                                    file: stored.rawFileObj,
-                                    stored,
-                                    sizeBytes: stored.rawFileObj?.size,
-                                  })
-                                }
-                                className="font-medium text-slate-800 hover:text-blue-700 truncate text-left flex-1"
-                                title="Click to preview file"
-                              >
-                                {stored.fileName}
-                              </button>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openFilePreviewModal({
-                                      title: stored.fileName,
-                                      slotLabel: 'Call Details',
-                                      file: stored.rawFileObj,
-                                      stored,
-                                      sizeBytes: stored.rawFileObj?.size,
-                                    })
-                                  }
-                                  className="text-blue-600 hover:text-blue-800 p-0.5 rounded"
-                                  title="Preview file"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => removeFile(key)}
-                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
-                                  title="Remove uploaded file"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
                 </div>
               </div>
             </div>
 
-            {/* Part 2: Upload Action & Real-Time Progress Indicator */}
-            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">Part 2: Upload &amp; Parse Files</h2>
-                  <p className="text-xs text-slate-500">
-                    {totalPendingCount > 0
-                      ? `${totalPendingCount} file${totalPendingCount > 1 ? 's' : ''} staged (Lead: ${pendingSlotFiles.lead.length}, DND: ${pendingSlotFiles.dnd.length}, Call Details: ${pendingSlotFiles.call.length})`
-                      : uploadedFilesMap.size > 0
-                        ? `${uploadedFilesMap.size} file${uploadedFilesMap.size > 1 ? 's' : ''} currently loaded and ready for Step 2.`
-                        : 'Select .xlsx or .csv files in Part 1 above, then click Upload.'}
-                  </p>
+            {/* Unified Processing Queue Card & Live Progress */}
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Unified Processing Queue (Google Sheet + XLSX + CSV)
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 tabular-nums">
+                    ({queueCompletedCount}/{unifiedQueueItems.length})
+                  </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5">
-                  {totalPendingCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => clearPendingSlotFiles()}
-                      disabled={isLoading}
-                      className="px-3.5 py-2 border border-slate-300 hover:border-rose-300 text-slate-600 hover:text-rose-600 rounded-lg text-xs font-semibold transition disabled:opacity-50"
-                    >
-                      Clear Selected
-                    </button>
-                  )}
-
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={processPendingUpload}
-                    disabled={isLoading || totalPendingCount === 0}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white rounded-lg text-sm font-semibold transition shadow-xs"
+                    onClick={() => setShowManualDropPanel(prev => !prev)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition"
                   >
-                    <Upload className="w-4 h-4" />
-                    <span>
-                      {isLoading
-                        ? `Uploading (${uploadProgress ?? 0}%)...`
-                        : totalPendingCount > 0
-                          ? `Upload (${totalPendingCount})`
-                          : 'Upload'}
-                    </span>
+                    <Upload className="w-3.5 h-3.5 text-slate-500" />
+                    <span>{showManualDropPanel ? 'Hide Manual Upload' : 'Manual Upload'}</span>
                   </button>
-
                   {uploadedFilesMap.size > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveStep(2)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold transition"
-                    >
-                      <span>Next: Date Filter</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={clearAllFiles}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:border-rose-300 text-xs font-semibold text-rose-600 transition"
+                      >
+                        Clear Loaded
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveStep(2)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
+                      >
+                        <span>DND &amp; Ready MSISDN</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
 
-              {uploadProgress !== null && (
-                <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-indigo-900 truncate">
-                      {loadingProgress || 'Uploading & parsing files...'}
-                    </span>
-                    <span className="font-bold text-indigo-700 tabular-nums shrink-0">
-                      {uploadProgress}%
+              {/* Active Progress Banner */}
+              {activeProcessBanner && (
+                <div className="px-4 sm:px-5 py-3 bg-blue-50/80 border-b border-blue-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {activeProcessBanner.isRunning ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      )}
+                      <span className="font-semibold text-slate-900 truncate">
+                        {activeProcessBanner.isRunning
+                          ? `Processing: ${activeProcessBanner.activeLabel} — ${activeProcessBanner.stageText}`
+                          : `${activeProcessBanner.stageText}: ${activeProcessBanner.activeLabel}`}{' '}
+                        <span className="tabular-nums text-slate-600">
+                          ({activeProcessBanner.completedCount}/{activeProcessBanner.totalCount})
+                        </span>
+                      </span>
+                    </div>
+                    <span className="font-bold text-blue-700 tabular-nums shrink-0">
+                      {activeProcessBanner.overallPct.toFixed(1)}% · {(activeProcessBanner.elapsedMs / 1000).toFixed(1)}s
                     </span>
                   </div>
-                  <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-indigo-200/80">
+                  <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-blue-200">
                     <div
-                      className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
-                      style={{ width: `${uploadProgress}%` }}
+                      className="h-full bg-blue-600 transition-all duration-150 ease-out rounded-full"
+                      style={{ width: `${Math.min(100, Math.max(0, activeProcessBanner.overallPct))}%` }}
                     />
                   </div>
                 </div>
               )}
+
+              {/* 4-Column Queue Table */}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="px-4 sm:px-5 py-2.5">File Name</th>
+                      <th className="px-4 py-2.5 w-32">Size</th>
+                      <th className="px-4 py-2.5 w-64">Progress &amp; Ratio</th>
+                      <th className="px-4 sm:px-5 py-2.5 w-28 text-right">Preview</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {unifiedQueueItems.map((item) => {
+                      const stored = uploadedFilesMap.get(item.fileName.toLowerCase());
+                      const rowProg = queueProgressMap[item.id];
+                      const isDone = rowProg?.status === 'done' || Boolean(stored);
+                      const isErr = rowProg?.status === 'error';
+                      const pct = rowProg ? rowProg.pct : stored ? 100 : 0;
+                      const doneRatio = rowProg ? rowProg.doneRatio : stored ? 1 : 0;
+                      const canPreview = Boolean(stored || (item.kind === 'auto_gsheet' && item.file && isDone));
+
+                      return (
+                        <tr key={item.id} className="hover:bg-slate-50/80 transition">
+                          <td className="px-4 sm:px-5 py-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900">{item.displayName}</span>
+                              {item.isAutoSource && (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-semibold">
+                                  Auto Google Sheet
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 font-mono text-[10px] font-semibold">
+                                {item.typeTag}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-500 text-[10px] font-medium">
+                                {item.segmentLabel}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-400">
+                                {item.variableName}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-slate-600 font-medium tabular-nums whitespace-nowrap">
+                            {item.sizeLabel}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-2.5">
+                              <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden border border-slate-200/70 min-w-[90px]">
+                                <div
+                                  className={`h-full transition-all duration-150 rounded-full ${
+                                    isErr ? 'bg-rose-500' : isDone ? 'bg-emerald-500' : 'bg-blue-600'
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span className={`font-semibold tabular-nums whitespace-nowrap ${
+                                isErr ? 'text-rose-600' : isDone ? 'text-emerald-700' : 'text-slate-600'
+                              }`}>
+                                {pct}% ({doneRatio}/1)
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 sm:px-5 py-3 text-right">
+                            <button
+                              type="button"
+                              disabled={!canPreview}
+                              onClick={() => {
+                                if (!canPreview) return;
+                                openFilePreviewModal({
+                                  title: item.displayName,
+                                  slotLabel: item.segmentLabel,
+                                  file: stored?.rawFileObj ?? stored?.mainCohortFileObj ?? item.file,
+                                  stored,
+                                  sizeBytes: item.sizeBytes,
+                                });
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold border transition ${
+                                canPreview
+                                  ? 'bg-white border-slate-300 hover:border-blue-400 hover:text-blue-700 text-slate-700'
+                                  : 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                              }`}
+                              title={canPreview ? 'Preview parsed file' : 'Process queue to enable preview'}
+                            >
+                              {canPreview ? <Eye className="w-3.5 h-3.5" /> : <Lock className="w-3 h-3" />}
+                              <span>Preview</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
+
+            {/* Optional Collapsible Manual Upload Dropzone */}
+            {showManualDropPanel && (
+              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Manual File Staging (.xlsx / .csv)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Drop or select individual files to add them to the Unified Processing Queue above.
+                    </p>
+                  </div>
+                  {totalPendingCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => clearPendingSlotFiles()}
+                      className="text-xs font-semibold text-rose-600 hover:text-rose-700"
+                    >
+                      Clear Staged ({totalPendingCount})
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {[
+                    { slot: 'lead' as const, title: 'Main Cohort / Lead Raw', ref: leadInputRef, icon: FileSpreadsheet },
+                    { slot: 'dnd' as const, title: 'Exclude / DND Files', ref: dndInputRef, icon: ShieldBan },
+                    { slot: 'call' as const, title: 'Call Details Workbook', ref: callInputRef, icon: PhoneCall },
+                  ].map(({ slot, title, ref, icon: Icon }) => (
+                    <div
+                      key={slot}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (e.dataTransfer.files?.length) stageSlotFiles(slot, e.dataTransfer.files);
+                      }}
+                      className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 p-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Icon className="w-4 h-4 text-blue-600 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-800 truncate">{title}</p>
+                          <p className="text-[11px] text-slate-500 tabular-nums">
+                            {pendingSlotFiles[slot].length} staged · {uploadedBySlot[slot].length} loaded
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => ref.current?.click()}
+                        className="px-2.5 py-1.5 rounded-md bg-white border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 shrink-0"
+                      >
+                        Choose
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* STEP 2: Date Filter & Submit */}
+        {/* STEP 2: 2. DND & Ready MSISDN */}
         {activeStep === 2 && (
           <div className="space-y-4">
             {/* 1. Acquisition & 2. Retention Date Filters + Submit Button */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
               <div className="flex flex-col lg:flex-row lg:items-start gap-5 xl:gap-8">
-                {/* 1. Acquisition */}
                 <div className="space-y-1.5 shrink-0">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">1. Acquisition</h2>
                   <div className="space-y-1.5">
@@ -9471,7 +10200,7 @@ export default function App() {
                             min={0}
                             value={seg.days}
                             onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -9480,7 +10209,7 @@ export default function App() {
                             type="date"
                             value={seg.startDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -9489,7 +10218,7 @@ export default function App() {
                             type="date"
                             value={seg.endDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                         </div>
                       </div>
@@ -9497,7 +10226,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 2. Retention */}
                 <div className="space-y-1.5 shrink-0">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">2. Retention</h2>
                   <div className="space-y-1.5">
@@ -9511,7 +10239,7 @@ export default function App() {
                             min={0}
                             value={seg.days}
                             onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -9520,7 +10248,7 @@ export default function App() {
                             type="date"
                             value={seg.startDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -9529,7 +10257,7 @@ export default function App() {
                             type="date"
                             value={seg.endDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                         </div>
                       </div>
@@ -9538,38 +10266,34 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Calculation Progress Bar on Submit */}
               {isCalculating && (
-                <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+                <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2 min-w-0">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
-                      <span className="font-semibold text-indigo-900 truncate">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                      <span className="font-semibold text-blue-900 truncate">
                         {calcStatus || 'Calculating...'}
                       </span>
                     </div>
-                    <span className="font-bold text-indigo-700 tabular-nums shrink-0">
-                      {calcProgress}%
-                    </span>
+                    <span className="font-bold text-blue-700 tabular-nums shrink-0">{calcProgress}%</span>
                   </div>
-                  <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-indigo-200/80">
+                  <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-blue-200/80">
                     <div
-                      className="h-full bg-indigo-600 transition-all duration-150 ease-out rounded-full"
+                      className="h-full bg-blue-600 transition-all duration-150 ease-out rounded-full"
                       style={{ width: `${calcProgress}%` }}
                     />
                   </div>
                 </div>
               )}
 
-              {/* Navigation & Submit Bar */}
               <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={() => setActiveStep(1)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-sm font-medium transition"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
                 >
-                  <ArrowLeft className="w-4 h-4" />
-                  <span>Back to Upload</span>
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Processing &amp; Paths</span>
                 </button>
 
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -9577,10 +10301,10 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setActiveStep(3)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 border border-indigo-300 text-indigo-700 hover:bg-indigo-50 rounded-lg text-sm font-semibold transition"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 border border-blue-300 text-blue-700 hover:bg-blue-50 rounded-lg text-xs font-semibold transition"
                     >
-                      <span>View Export Step</span>
-                      <ArrowRight className="w-4 h-4" />
+                      <span>View Ready Lead Lists</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   )}
 
@@ -9588,72 +10312,67 @@ export default function App() {
                     type="button"
                     onClick={handleGlobalSubmit}
                     disabled={isCalculating}
-                    className="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-semibold transition shadow-xs"
+                    className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition shadow-xs"
                   >
-                    {isCalculating ? `Calculating (${calcProgress}%)...` : 'Submit'}
+                    {isCalculating ? `Calculating (${calcProgress}%)...` : 'Apply Date Filters & Calculate'}
                   </button>
                 </div>
               </div>
             </div>
-          </div>
-        )}
 
-        {/* STEP 3: Summary, Preview Tabs & Export */}
-        {activeStep === 3 && (
-          <div className="space-y-4">
-            {/* Summary KPI Cards + 3. Summary Table */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3.5 sm:p-4 space-y-3">
+            {/* 5 KPI Summary Cards + 3. Summary Table */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5">
               <div className="flex flex-col xl:flex-row xl:items-start gap-5 xl:gap-8">
-                {/* 5 KPI Summary Cards */}
-                <div className="flex-1 min-w-0 flex flex-col justify-start gap-4">
+                <div className="flex-1 min-w-0 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h2 className="text-sm font-bold text-slate-900">Results Summary &amp; Export</h2>
+                      <h2 className="text-sm font-bold text-slate-900">DND &amp; Ready MSISDN Summary</h2>
                       <p className="text-xs text-slate-500">
-                        Review deduplicated DND metrics, inspect tabs below, and export clean .xlsx workbooks.
+                        Priority-deduplicated exclusion sets and filtered telesales call activity.
                       </p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setActiveStep(2)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
+                      onClick={downloadFinalExcel}
+                      disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold transition"
                     >
-                      <ArrowLeft className="w-3.5 h-3.5" />
-                      <span>Back to Date Filter</span>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export DND (.xlsx)</span>
                     </button>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
                     <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                      <p className="text-[11px] font-semibold uppercase text-indigo-600">All DND</p>
-                      <p className="text-xl font-bold text-indigo-600 mt-1 tabular-nums">
+                      <p className="text-[11px] font-semibold uppercase text-blue-600">All DND</p>
+                      <p className="text-xl font-bold text-blue-600 mt-1 tabular-nums">
                         {summaryStats.allDndUniqueCount.toLocaleString()}
                       </p>
-                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">KAM, Metabase, Manual &amp; Recent Ordered</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">KAM, Metabase, Manual &amp; Extra</p>
                     </div>
                     <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                      <p className="text-[11px] font-semibold uppercase text-blue-600">Acquisition Called DND</p>
-                      <p className="text-xl font-bold text-blue-600 mt-1 tabular-nums">
+                      <p className="text-[11px] font-semibold uppercase text-indigo-600">Acquisition Called DND</p>
+                      <p className="text-xl font-bold text-indigo-600 mt-1 tabular-nums">
                         {summaryStats.acquisitionCalledCount.toLocaleString()}
                       </p>
-                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Dial &amp; Answer</p>
                     </div>
                     <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
                       <p className="text-[11px] font-semibold uppercase text-purple-600">Retention Called DND</p>
                       <p className="text-xl font-bold text-purple-600 mt-1 tabular-nums">
                         {summaryStats.retentionCalledCount.toLocaleString()}
                       </p>
-                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique count of Dial &amp; Answer</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Dial &amp; Answer</p>
                     </div>
                     <div className="bg-slate-50/70 px-4 py-3 rounded-xl border border-slate-200">
-                      <p className="text-[11px] font-semibold uppercase text-emerald-600">Ordered Customer Count</p>
+                      <p className="text-[11px] font-semibold uppercase text-emerald-600">Ordered Customer</p>
                       <p className="text-xl font-bold text-emerald-600 mt-1 tabular-nums">
                         {summaryStats.orderedCustomerCount.toLocaleString()}
                       </p>
                       <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Ordered MSISDNs</p>
                     </div>
                     <div className="bg-rose-50/60 px-4 py-3 rounded-xl border border-rose-200/80">
-                      <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove Count</p>
+                      <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove</p>
                       <p className="text-xl font-bold text-rose-600 mt-1 tabular-nums">
                         {dndCheckRemoveCount.toLocaleString()}
                       </p>
@@ -9663,7 +10382,7 @@ export default function App() {
                 </div>
 
                 {/* 3. Summary Table */}
-                <div className="space-y-1.5 w-full xl:w-[300px] shrink-0">
+                <div className="space-y-1.5 w-full xl:w-[320px] shrink-0">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">3. Summary</h2>
                   <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50/70">
                     <table className="w-full text-left border-collapse">
@@ -9674,49 +10393,55 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200/70 text-xs">
-                        <tr className="hover:bg-white/80 transition">
+                        <tr>
                           <td className="px-3 py-1.5 font-medium text-slate-700">KAM Tagged Customer</td>
                           <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
                             {summaryStats.kamCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition">
+                        <tr>
                           <td className="px-3 py-1.5 font-medium text-slate-700">Metabase DND</td>
                           <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
                             {summaryStats.metabaseCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition">
+                        <tr>
                           <td className="px-3 py-1.5 font-medium text-slate-700">Manual Exclude List</td>
                           <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
                             {summaryStats.manualExcludeCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition">
+                        <tr>
                           <td className="px-3 py-1.5 font-medium text-slate-700">Recent Ordered Customer</td>
                           <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
                             {summaryStats.recentOrderedCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition bg-indigo-50/40">
-                          <td className="px-3 py-1.5 font-semibold text-indigo-800">Acquisition Called DND</td>
-                          <td className="px-3 py-1.5 text-right font-bold tabular-nums text-indigo-700">
+                        <tr>
+                          <td className="px-3 py-1.5 font-medium text-slate-700">Extra DND List Lead</td>
+                          <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                            {summaryStats.extraDndCount.toLocaleString()}
+                          </td>
+                        </tr>
+                        <tr className="bg-blue-50/40">
+                          <td className="px-3 py-1.5 font-semibold text-blue-800">Acquisition Called DND</td>
+                          <td className="px-3 py-1.5 text-right font-bold tabular-nums text-blue-700">
                             {summaryStats.acquisitionCalledCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition bg-purple-50/40">
+                        <tr className="bg-purple-50/40">
                           <td className="px-3 py-1.5 font-semibold text-purple-800">Retention Called DND</td>
                           <td className="px-3 py-1.5 text-right font-bold tabular-nums text-purple-700">
                             {summaryStats.retentionCalledCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition bg-emerald-50/40">
+                        <tr className="bg-emerald-50/40">
                           <td className="px-3 py-1.5 font-semibold text-emerald-800">Ordered Customer Count</td>
                           <td className="px-3 py-1.5 text-right font-bold tabular-nums text-emerald-700">
                             {summaryStats.orderedCustomerCount.toLocaleString()}
                           </td>
                         </tr>
-                        <tr className="hover:bg-white/80 transition bg-rose-50/50">
+                        <tr className="bg-rose-50/50">
                           <td className="px-3 py-1.5 font-semibold text-rose-800">DND Check Remove Count</td>
                           <td className="px-3 py-1.5 text-right font-bold tabular-nums text-rose-700">
                             {dndCheckRemoveCount.toLocaleString()}
@@ -9729,55 +10454,342 @@ export default function App() {
               </div>
             </div>
 
-            {/* Tabs, Filter Segment, and Export to XLSX */}
+            {/* Step 2 Preview Tabs: Master Priority List & Filter Call Details */}
             <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
-                  className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                    activePreviewTab === 'main'
-                      ? 'bg-indigo-600 text-white'
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
+                    activePreviewTab !== 'cohort'
+                      ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  <Layers className="w-4 h-4" />
+                  <Layers className="w-3.5 h-3.5" />
                   <span>Master Priority List ({deduplicatedRecords.length.toLocaleString()})</span>
                 </button>
-
                 <button
+                  type="button"
                   onClick={() => { setActivePreviewTab('cohort'); setCurrentPage(1); }}
-                  className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
                     activePreviewTab === 'cohort'
-                      ? 'bg-indigo-600 text-white'
+                      ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  <FileSpreadsheet className="w-4 h-4" />
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
                   <span>Filter Call Details ({filteredCohortRows.length.toLocaleString()})</span>
                 </button>
+              </div>
 
+              <select
+                value={segmentFilter}
+                onChange={(e) => {
+                  setSegmentFilter(e.target.value);
+                  setActivePreviewTab('cohort');
+                  setCurrentPage(1);
+                }}
+                aria-label="Filter Segment"
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-slate-50 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="ALL">Filter Segment: All</option>
+                {submittedCohortSegments.map(seg => (
+                  <option key={seg.id} value={seg.label}>{seg.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                      <th className="px-5 py-3 w-14 text-center">#</th>
+                      {activePreviewTab === 'cohort' ? (
+                        <>
+                          <th className="px-5 py-3">Date</th>
+                          <th className="px-5 py-3">MSISDN</th>
+                          <th className="px-5 py-3">Status</th>
+                          <th className="px-5 py-3">Matched Segment</th>
+                          <th className="px-5 py-3">Sheet Source</th>
+                        </>
+                      ) : (
+                        <>
+                          <th className="px-5 py-3">MSISDN</th>
+                          <th className="px-5 py-3">Status</th>
+                          <th className="px-5 py-3">Priority Order</th>
+                        </>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
+                    {(() => {
+                      const list = activePreviewTab === 'cohort'
+                        ? visibleCohortRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map(r => ({
+                            col1: r.dateStr, col2: r.msisdn, col3: r.status, col4: r.matchedSegment, col5: r.sheetSource,
+                          }))
+                        : visibleMainRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map(r => ({
+                            col1: r.msisdn, col2: r.status, col3: `Priority ${r.priority}`, col4: '', col5: '',
+                          }));
+                      if (list.length === 0) {
+                        return (
+                          <tr>
+                            <td colSpan={activePreviewTab === 'cohort' ? 6 : 4} className="px-5 py-10 text-center text-sm text-slate-400">
+                              No records processed yet. Select Folder and click Process in Tab 1.
+                            </td>
+                          </tr>
+                        );
+                      }
+                      return list.map((row, idx) => {
+                        const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
+                        return (
+                          <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
+                            <td className="px-5 py-2.5 text-center text-xs font-semibold text-slate-400 tabular-nums">{globalIdx}</td>
+                            <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{row.col1}</td>
+                            <td className="px-5 py-2.5">
+                              {row.col2 ? (
+                                <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 rounded-md text-xs font-semibold">
+                                  {row.col2}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.col3}</td>
+                            {activePreviewTab === 'cohort' && (
+                              <>
+                                <td className="px-5 py-2.5">
+                                  <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
+                                    {row.col4}
+                                  </span>
+                                </td>
+                                <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.col5}</td>
+                              </>
+                            )}
+                          </tr>
+                        );
+                      });
+                    })()}
+                  </tbody>
+                </table>
+              </div>
+              {(() => {
+                const count = activePreviewTab === 'cohort' ? visibleCohortRows.length : visibleMainRows.length;
+                const pages = Math.ceil(count / rowsPerPage) || 1;
+                if (pages <= 1) return null;
+                return (
+                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      Page {currentPage} of {pages} ({count.toLocaleString()} records)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
+                        disabled={currentPage === 1}
+                        className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPage(p => Math.min(p + 1, pages))}
+                        disabled={currentPage === pages}
+                        className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 3: 3. Ready Lead Lists */}
+        {activeStep === 3 && (
+          <div className="space-y-4">
+            {/* Segment 2 Acquisition Ready Lead Lists Summary */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">Ready Lead Lists (Retention &amp; Acquisition)</h2>
+                  <p className="text-xs text-slate-500">
+                    Export filtered Acquisition CSV lists and enriched Retention Main Cohort workbooks.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveStep(2)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to DND &amp; Ready MSISDN</span>
+                  </button>
+
+                  <div className="relative" ref={exportMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => setShowExportDropdown(prev => !prev)}
+                      disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                      aria-expanded={showExportDropdown}
+                      aria-haspopup="menu"
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow-xs"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Export Excel (.xlsx)</span>
+                      <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
+                    </button>
+
+                    {showExportDropdown && uploadedFilesMap.size > 0 && (
+                      <div role="menu" className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40">
+                        <div className="px-3.5 py-1.5 border-b border-slate-100">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Select Workbook</p>
+                        </div>
+                        {mainCohortPerFile.length === 0 ? (
+                          <div className="px-3.5 py-2.5 text-xs text-slate-400">No Main Cohort workbook loaded yet.</div>
+                        ) : (
+                          <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                            {mainCohortPerFile.length > 1 && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={isLoading}
+                                onClick={() => {
+                                  setShowExportDropdown(false);
+                                  downloadMainCohortExcel();
+                                }}
+                                className="w-full px-3.5 py-2.5 text-left bg-emerald-50/60 hover:bg-emerald-100/70 transition flex items-start gap-2.5"
+                              >
+                                <Download className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-emerald-900 truncate">Export All Main Cohort ({mainCohortPerFile.length})</p>
+                                  <p className="text-[11px] text-emerald-700">Download all enriched workbooks</p>
+                                </div>
+                              </button>
+                            )}
+                            {mainCohortPerFile.map((item, idx) => (
+                              <button
+                                key={`${item.file.fileName}-${idx}`}
+                                type="button"
+                                role="menuitem"
+                                disabled={isLoading}
+                                onClick={() => {
+                                  setShowExportDropdown(false);
+                                  downloadMainCohortExcel(idx);
+                                }}
+                                className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 transition flex items-start gap-2.5"
+                              >
+                                <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-slate-800 truncate">{item.file.fileName}</p>
+                                  <p className="text-[11px] text-slate-500">main_cohort, SBU Year Summary &amp; Dnd</p>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                          onClick={() => {
+                            setShowExportDropdown(false);
+                            downloadFinalExcel();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left hover:bg-blue-50 disabled:opacity-40 transition flex items-start gap-2.5 border-t border-slate-100"
+                        >
+                          <FileSpreadsheet className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-800 truncate">DND Summary Workbook</p>
+                            <p className="text-[11px] text-slate-500 truncate">{`TS_Cohort_Export_${todayYMD}.xlsx`}</p>
+                          </div>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {acquisitionLeadSummaries.length > 0 ? (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="px-4 py-2.5">Segment 2 Lead List</th>
+                        <th className="px-4 py-2.5">Source File</th>
+                        <th className="px-4 py-2.5 text-right">Raw Rows</th>
+                        <th className="px-4 py-2.5 text-right">Excluded (DND/Called)</th>
+                        <th className="px-4 py-2.5 text-right">Ready MSISDNs</th>
+                        <th className="px-4 py-2.5 text-right">Export</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {acquisitionLeadSummaries.map((item) => (
+                        <tr key={item.fileName} className="hover:bg-slate-50/80">
+                          <td className="px-4 py-2.5 font-semibold text-slate-900">{item.label}</td>
+                          <td className="px-4 py-2.5 font-mono text-slate-600">{item.fileName}</td>
+                          <td className="px-4 py-2.5 text-right tabular-nums text-slate-700">{item.rawCount.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right tabular-nums text-rose-600 font-medium">{item.excludedCount.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right tabular-nums font-bold text-emerald-700">{item.readyMsisdns.length.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              disabled={item.readyMsisdns.length === 0}
+                              onClick={() => {
+                                const csv = `\uFEFFMSISDN\n${item.readyMsisdns.join('\n')}`;
+                                const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                                triggerBlobDownload(blob, `Ready_${item.fileName.replace(/\.[^/.]+$/, '')}.csv`);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:border-blue-400 hover:text-blue-700 disabled:opacity-40 text-xs font-semibold text-slate-700 transition"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>CSV</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-500">
+                  No Segment 2 Acquisition Lead files loaded yet. Select Base Folder and click Process in Tab 1 to compute filtered Ready Lead Lists.
+                </div>
+              )}
+            </div>
+
+            {/* Retention Main Cohort & Inspector Tabs */}
+            <div className="bg-white px-4 py-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 {mainCohortFile && (
                   <>
                     <button
+                      type="button"
                       onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
-                      className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                        activePreviewTab === 'mainCohort'
-                          ? 'bg-indigo-600 text-white'
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
+                        activePreviewTab === 'mainCohort' || (activePreviewTab !== 'sbuSummary' && activePreviewTab !== 'uploadedFiles')
+                          ? 'bg-blue-600 text-white'
                           : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
                     >
-                      <FileSpreadsheet className="w-4 h-4" />
-                      <span>Main Cohort Lookup ({mainCohortDataRows.length.toLocaleString()})</span>
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Main Cohort Ready ({mainCohortDataRows.length.toLocaleString()})</span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => { setActivePreviewTab('sbuSummary'); setCurrentPage(1); }}
-                      className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
                         activePreviewTab === 'sbuSummary'
-                          ? 'bg-indigo-600 text-white'
+                          ? 'bg-blue-600 text-white'
                           : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
                     >
-                      <FileSpreadsheet className="w-4 h-4" />
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
                       <span>SBU Year Summary</span>
                     </button>
                   </>
@@ -9785,680 +10797,757 @@ export default function App() {
 
                 {uploadedFilesMap.size > 0 && (
                   <button
+                    type="button"
                     onClick={() => { setActivePreviewTab('uploadedFiles'); setCurrentPage(1); }}
-                    className={`px-3.5 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 ${
-                      activePreviewTab === 'uploadedFiles'
-                        ? 'bg-indigo-600 text-white'
+                    className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
+                      activePreviewTab === 'uploadedFiles' || (!mainCohortFile && activePreviewTab !== 'sbuSummary')
+                        ? 'bg-blue-600 text-white'
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    <Eye className="w-4 h-4" />
+                    <Eye className="w-3.5 h-3.5" />
                     <span>Uploaded Files ({uploadedFilesMap.size})</span>
                   </button>
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <select
-                  value={segmentFilter}
-                  onChange={(e) => {
-                    setSegmentFilter(e.target.value);
-                    setActivePreviewTab('cohort');
-                    setCurrentPage(1);
-                  }}
-                  aria-label="Filter Segment"
-                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-slate-50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              {mainCohortFile && (
+                <button
+                  type="button"
+                  onClick={() => downloadMainCohortExcel()}
+                  disabled={isLoading}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition"
                 >
-                  <option value="ALL">Filter Segment: All</option>
-                  {submittedCohortSegments.map(seg => (
-                    <option key={seg.id} value={seg.label}>{seg.label}</option>
-                  ))}
-                </select>
-
-                <div className="relative" ref={exportMenuRef}>
-                  <button
-                    type="button"
-                    onClick={() => setShowExportDropdown(prev => !prev)}
-                    disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
-                    aria-expanded={showExportDropdown}
-                    aria-haspopup="menu"
-                    title={uploadedFilesMap.size === 0 ? 'Upload files in Step 1 first' : 'Export Excel file'}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium transition flex items-center gap-2 shadow-xs"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Export</span>
-                    <ChevronDown className={`w-4 h-4 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
-                  </button>
-
-                  {showExportDropdown && uploadedFilesMap.size > 0 && (
-                    <div
-                      role="menu"
-                      className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40"
-                    >
-                      <div className="px-3.5 py-1.5 border-b border-slate-100">
-                        <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                          Select File to Export
-                        </p>
-                      </div>
-
-                      {mainCohortPerFile.length === 0 ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled
-                          className="w-full px-3.5 py-2.5 text-left opacity-40 cursor-not-allowed flex items-start gap-2.5"
-                        >
-                          <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-slate-800 truncate">
-                              Main Cohort File (Not uploaded)
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              Upload Lead Raw File in Step 1 first
-                            </p>
-                          </div>
-                        </button>
-                      ) : (
-                        <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
-                          {mainCohortPerFile.length > 1 && (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              disabled={isLoading}
-                              onClick={() => {
-                                setShowExportDropdown(false);
-                                downloadMainCohortExcel();
-                              }}
-                              className="w-full px-3.5 py-2.5 text-left bg-emerald-50/60 hover:bg-emerald-100/70 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-start gap-2.5"
-                            >
-                              <Download className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                              <div className="min-w-0">
-                                <p className="text-sm font-bold text-emerald-900 truncate">
-                                  Export All Lead Raw Files ({mainCohortPerFile.length})
-                                </p>
-                                <p className="text-[11px] text-emerald-700">
-                                  Download all enriched Main Cohort workbooks
-                                </p>
-                              </div>
-                            </button>
-                          )}
-                          {mainCohortPerFile.map((item, idx) => (
-                            <button
-                              key={`${item.file.fileName}-${idx}`}
-                              type="button"
-                              role="menuitem"
-                              disabled={isLoading}
-                              onClick={() => {
-                                setShowExportDropdown(false);
-                                downloadMainCohortExcel(idx);
-                              }}
-                              className="w-full px-3.5 py-2.5 text-left hover:bg-emerald-50 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-start gap-2.5"
-                            >
-                              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold text-slate-800 truncate">
-                                  {item.file.fileName}
-                                </p>
-                                <p className="text-[11px] text-slate-500">
-                                  main_cohort, SBU Year Summary &amp; Dnd (.xlsx)
-                                </p>
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={isLoading || (visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
-                        onClick={() => {
-                          setShowExportDropdown(false);
-                          downloadFinalExcel();
-                        }}
-                        className="w-full px-3.5 py-2.5 text-left hover:bg-indigo-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition flex items-start gap-2.5 border-t border-slate-100"
-                      >
-                        <FileSpreadsheet className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-slate-800 truncate">
-                            {visibleMainRows.length > 0 || filteredCohortRows.length > 0
-                              ? 'DND File'
-                              : 'DND File (Not uploaded)'}
-                          </p>
-                          <p className="text-[11px] text-slate-500 truncate">
-                            {visibleMainRows.length > 0 || filteredCohortRows.length > 0
-                              ? `TS_Cohort_Export_${todayYMD}.xlsx`
-                              : 'Upload DND or Call Details files in Step 1 first'}
-                          </p>
-                        </div>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-        {/* 6. Preview Data */}
-        {activePreviewTab === 'uploadedFiles' ? (
-          <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">Uploaded File Preview</h3>
-                <p className="text-xs text-slate-500">
-                  Select any uploaded file to inspect its raw sheets and first 100 rows.
-                </p>
-              </div>
-              {previewState.rows.length > 0 && (
-                <span className="text-xs font-medium text-slate-500">
-                  Showing {previewState.rows.length} rows{previewState.truncated ? ' (first 100)' : ''}
-                </span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Enriched Main Cohort (.xlsx)</span>
+                </button>
               )}
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => {
-                const slotLabel =
-                  stored.uploadSlot === 'lead' || stored.isMainCohort
-                    ? 'Lead Raw'
-                    : stored.uploadSlot === 'call' || stored.isCohort
-                      ? 'Call Details'
-                      : 'DND';
-                const active = key === selectedRawPreviewKey;
-                const fileSize = (stored.rawFileObj ?? stored.mainCohortFileObj)?.size;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setSelectedRawPreviewKey(key)}
-                    className={`px-3 py-2 rounded-lg border text-xs font-medium transition flex items-center gap-2 ${
-                      active
-                        ? 'bg-indigo-50 border-indigo-500 text-indigo-900'
-                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold uppercase text-slate-600">
-                      {slotLabel}
+            {activePreviewTab === 'uploadedFiles' || (!mainCohortFile && activePreviewTab !== 'sbuSummary') ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">Loaded File Inspector</h3>
+                    <p className="text-xs text-slate-500">Select any loaded source file to inspect its sheets and first 100 rows.</p>
+                  </div>
+                  {previewState.rows.length > 0 && (
+                    <span className="text-xs font-medium text-slate-500 tabular-nums">
+                      Showing {previewState.rows.length} rows{previewState.truncated ? ' (first 100)' : ''}
                     </span>
-                    <span className="max-w-[220px] truncate">{stored.fileName}</span>
-                    {fileSize ? (
-                      <span className="text-[10px] text-slate-400">{formatFileSize(fileSize)}</span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+                  )}
+                </div>
 
-            {previewState.sheetNames.length > 1 && (
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-2">
-                {previewState.sheetNames.map(sName => (
-                  <button
-                    key={sName}
-                    type="button"
-                    onClick={() => {
-                      const stored = uploadedFilesMap.get(selectedRawPreviewKey);
-                      if (stored) {
-                        void loadFilePreviewData({ file: stored.rawFileObj ?? stored.mainCohortFileObj, stored }, sName);
-                      }
-                    }}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
-                      previewState.activeSheetName === sName
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    {sName}
-                  </button>
-                ))}
-              </div>
-            )}
+                {uploadedFilesMap.size === 0 ? (
+                  <p className="text-xs text-slate-400 py-6 text-center">No files processed yet.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {Array.from(uploadedFilesMap.entries()).map(([key, stored]) => {
+                      const slotLabel = stored.isMainCohort ? 'Retention' : stored.isAcquisitionLead ? 'Acquisition' : stored.isCohort ? 'Call Details' : 'Exclude';
+                      const active = key === selectedRawPreviewKey;
+                      const fileSize = (stored.rawFileObj ?? stored.mainCohortFileObj)?.size;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => {
+                            setSelectedRawPreviewKey(key);
+                            setActivePreviewTab('uploadedFiles');
+                            void loadFilePreviewData({ file: stored.rawFileObj ?? stored.mainCohortFileObj, stored });
+                          }}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition flex items-center gap-2 ${
+                            active
+                              ? 'bg-blue-50 border-blue-500 text-blue-900'
+                              : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold uppercase text-slate-600">
+                            {slotLabel}
+                          </span>
+                          <span className="max-w-[220px] truncate">{stored.fileName}</span>
+                          {fileSize ? <span className="text-[10px] text-slate-400 tabular-nums">{formatFileSize(fileSize)}</span> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
-            {previewState.loading ? (
-              <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-500">
-                <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
-                <span>Loading file preview...</span>
+                {previewState.rows.length > 0 && (
+                  <div className="overflow-auto max-h-[480px] border border-slate-200 rounded-xl">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-slate-100 z-10">
+                        <tr className="border-b border-slate-200 text-slate-600 font-bold">
+                          <th className="px-3 py-2 w-12 text-center border-r border-slate-200 bg-slate-100">#</th>
+                          {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
+                            <th key={cIdx} className="px-3 py-2 whitespace-nowrap border-r border-slate-200 last:border-r-0">
+                              {indexToColLetters(cIdx)}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-slate-700">
+                        {previewState.rows.map((row, rIdx) => (
+                          <tr key={rIdx} className={rIdx === 0 ? 'bg-blue-50/50 font-semibold text-slate-900' : 'hover:bg-slate-50'}>
+                            <td className="px-3 py-1.5 text-center text-[11px] font-semibold text-slate-400 border-r border-slate-100 bg-slate-50/70 tabular-nums">
+                              {rIdx + 1}
+                            </td>
+                            {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
+                              <td key={cIdx} className="px-3 py-1.5 whitespace-nowrap border-r border-slate-100 last:border-r-0 max-w-[260px] truncate" title={row[cIdx] || ''}>
+                                {row[cIdx] || ''}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
-            ) : previewState.error ? (
-              <div className="p-4 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
-                {previewState.error}
-              </div>
-            ) : previewState.rows.length === 0 ? (
-              <div className="py-10 text-center text-sm text-slate-400">
-                No rows found in this sheet.
+            ) : activePreviewTab === 'sbuSummary' && mainCohortFile ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-6 overflow-x-auto">
+                <div className="inline-block min-w-max space-y-5">
+                  <div className="text-[15px] font-bold text-[#1E1B4B] tracking-tight">
+                    Report Date: {mainCohortReportDateLabel}
+                  </div>
+                  <table className="w-auto table-auto border-collapse text-xs text-slate-900">
+                    <thead>
+                      <tr className="bg-[#26105B] text-white font-bold">
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Last_Served_Year</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Cohort</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Ratio</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Subtotal</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Female</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Second_Main_SBU</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Third_Main_SBU</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Fourth_Main_SBU</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sbuYearSummaryData.yearRows.map((item, idx) => {
+                        const ratioPct = sbuYearSummaryData.totalCohort > 0 ? `${Math.round((item.cohort / sbuYearSummaryData.totalCohort) * 100)}%` : '0%';
+                        return (
+                          <tr key={item.year} className="bg-white">
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.year}</td>
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.cohort.toLocaleString('en-US')}</td>
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{ratioPct}</td>
+                            {idx === 0 && (
+                              <td rowSpan={5} className="border border-slate-800 px-3.5 py-1.5 text-center font-bold tabular-nums align-middle whitespace-nowrap">
+                                <div>{sbuYearSummaryData.sub2226.toLocaleString('en-US')}</div>
+                                <div>({sbuYearSummaryData.pct2226}%)</div>
+                              </td>
+                            )}
+                            {idx === 5 && (
+                              <td rowSpan={5} className="border border-slate-800 px-3.5 py-1.5 text-center font-bold tabular-nums align-middle whitespace-nowrap">
+                                <div>{sbuYearSummaryData.sub1721.toLocaleString('en-US')}</div>
+                                <div>({sbuYearSummaryData.pct1721}%)</div>
+                              </td>
+                            )}
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.female.toLocaleString('en-US')}</td>
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.secondSbu.toLocaleString('en-US')}</td>
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.thirdSbu.toLocaleString('en-US')}</td>
+                            <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.fourthSbu.toLocaleString('en-US')}</td>
+                          </tr>
+                        );
+                      })}
+                      <tr className="bg-[#D9E1F2] font-bold text-slate-950">
+                        <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalCohort.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalCohort > 0 ? '100%' : '0%'}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap"></td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalFemale.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalSecondSbu.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalThirdSbu.toLocaleString('en-US')}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalFourthSbu.toLocaleString('en-US')}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <table className="w-auto table-auto border-collapse text-xs text-slate-900">
+                    <thead>
+                      <tr className="bg-[#D9E1F2] font-bold text-slate-950">
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">CLM_Mapping</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">2017 - 2021</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">2022 - 2026</th>
+                        <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sbuYearSummaryData.clmRows.map((clm) => (
+                        <tr key={clm.label} className="bg-white">
+                          <td className="border border-slate-800 px-3.5 py-1.5 text-left whitespace-nowrap">{clm.label}</td>
+                          <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y1721}</td>
+                          <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y2226}</td>
+                          <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y1721 + clm.y2226}</td>
+                        </tr>
+                      ))}
+                      <tr className="bg-[#D9E1F2] font-bold text-slate-950">
+                        <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal1721}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal2226}</td>
+                        <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmGrandTotal}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : (
-              <div className="overflow-auto max-h-[520px] border border-slate-200 rounded-xl">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead className="sticky top-0 bg-slate-100 z-10">
-                    <tr className="border-b border-slate-200 text-slate-600 font-bold">
-                      <th className="px-3 py-2 w-12 text-center border-r border-slate-200 bg-slate-100">#</th>
-                      {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
-                        <th key={cIdx} className="px-3 py-2 whitespace-nowrap border-r border-slate-200 last:border-r-0">
-                          {indexToColLetters(cIdx)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-slate-700">
-                    {previewState.rows.map((row, rIdx) => (
-                      <tr key={rIdx} className={rIdx === 0 ? 'bg-indigo-50/50 font-semibold text-slate-900' : 'hover:bg-slate-50'}>
-                        <td className="px-3 py-1.5 text-center text-[11px] font-semibold text-slate-400 border-r border-slate-100 bg-slate-50/70 tabular-nums">
-                          {rIdx + 1}
-                        </td>
-                        {Array.from({ length: previewState.maxCols }, (_, cIdx) => (
-                          <td key={cIdx} className="px-3 py-1.5 whitespace-nowrap border-r border-slate-100 last:border-r-0 max-w-[260px] truncate" title={row[cIdx] || ''}>
-                            {row[cIdx] || ''}
-                          </td>
-                        ))}
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                        <th className="px-5 py-3 w-14 text-center">#</th>
+                        <th className="px-5 py-3">Col A (MSISDN)</th>
+                        <th className="px-5 py-3">CLM_Mapping</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
+                      {mainCohortDataRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={3} className="px-5 py-10 text-center text-sm text-slate-400">
+                            No Retention Main Cohort rows available.
+                          </td>
+                        </tr>
+                      ) : (
+                        mainCohortDataRows.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage).map((row, idx) => {
+                          const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
+                          return (
+                            <tr key={globalIdx} className="hover:bg-slate-50/80 transition">
+                              <td className="px-5 py-2.5 text-center text-xs font-semibold text-slate-400 tabular-nums">{globalIdx}</td>
+                              <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{row.msisdn}</td>
+                              <td className="px-5 py-2.5 text-xs font-medium text-slate-600">{row.clmMapping || '—'}</td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {Math.ceil(mainCohortDataRows.length / rowsPerPage) > 1 && (
+                  <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      Page {currentPage} of {Math.ceil(mainCohortDataRows.length / rowsPerPage)} ({mainCohortDataRows.length.toLocaleString()} ready MSISDNs)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
+                        disabled={currentPage === 1}
+                        className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPage(p => Math.min(p + 1, Math.ceil(mainCohortDataRows.length / rowsPerPage)))}
+                        disabled={currentPage === Math.ceil(mainCohortDataRows.length / rowsPerPage)}
+                        className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
-          </div>
-        ) : activePreviewTab === 'sbuSummary' ? (
-          <div className="bg-white rounded-xl border border-slate-200 p-6 overflow-x-auto">
-            <div className="inline-block min-w-max space-y-5">
-              {/* Row 1: Active Report / Filter Date Header */}
-              <div className="text-[15px] font-bold text-[#1E1B4B] tracking-tight">
-                Report Date: {mainCohortReportDateLabel}
-              </div>
-
-              {/* Table 1: Last_Served_Year Summary */}
-              <table className="w-auto table-auto border-collapse text-xs text-slate-900">
-                <thead>
-                  <tr className="bg-[#26105B] text-white font-bold">
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Last_Served_Year</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Cohort</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Ratio</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Subtotal</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Female</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Second_Main_SBU</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Third_Main_SBU</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Fourth_Main_SBU</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sbuYearSummaryData.yearRows.map((item, idx) => {
-                    const ratioPct =
-                      sbuYearSummaryData.totalCohort > 0
-                        ? `${Math.round((item.cohort / sbuYearSummaryData.totalCohort) * 100)}%`
-                        : '0%';
-                    return (
-                      <tr key={item.year} className="bg-white">
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.year}</td>
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.cohort.toLocaleString('en-US')}</td>
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{ratioPct}</td>
-                        {idx === 0 && (
-                          <td rowSpan={5} className="border border-slate-800 px-3.5 py-1.5 text-center font-bold tabular-nums align-middle whitespace-nowrap">
-                            <div>{sbuYearSummaryData.sub2226.toLocaleString('en-US')}</div>
-                            <div>({sbuYearSummaryData.pct2226}%)</div>
-                          </td>
-                        )}
-                        {idx === 5 && (
-                          <td rowSpan={5} className="border border-slate-800 px-3.5 py-1.5 text-center font-bold tabular-nums align-middle whitespace-nowrap">
-                            <div>{sbuYearSummaryData.sub1721.toLocaleString('en-US')}</div>
-                            <div>({sbuYearSummaryData.pct1721}%)</div>
-                          </td>
-                        )}
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.female.toLocaleString('en-US')}</td>
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.secondSbu.toLocaleString('en-US')}</td>
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.thirdSbu.toLocaleString('en-US')}</td>
-                        <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{item.fourthSbu.toLocaleString('en-US')}</td>
-                      </tr>
-                    );
-                  })}
-                  <tr className="bg-[#D9E1F2] font-bold text-slate-950">
-                    <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalCohort.toLocaleString('en-US')}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalCohort > 0 ? '100%' : '0%'}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap"></td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalFemale.toLocaleString('en-US')}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalSecondSbu.toLocaleString('en-US')}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalThirdSbu.toLocaleString('en-US')}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.totalFourthSbu.toLocaleString('en-US')}</td>
-                  </tr>
-                </tbody>
-              </table>
-
-              {/* Table 2: CLM_Mapping Summary */}
-              <table className="w-auto table-auto border-collapse text-xs text-slate-900">
-                <thead>
-                  <tr className="bg-[#D9E1F2] font-bold text-slate-950">
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">CLM_Mapping</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">2017 - 2021</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">2022 - 2026</th>
-                    <th className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sbuYearSummaryData.clmRows.map((clm) => (
-                    <tr key={clm.label} className="bg-white">
-                      <td className="border border-slate-800 px-3.5 py-1.5 text-left whitespace-nowrap">{clm.label}</td>
-                      <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y1721}</td>
-                      <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y2226}</td>
-                      <td className="border border-slate-800 px-3.5 py-1.5 text-center tabular-nums whitespace-nowrap">{clm.y1721 + clm.y2226}</td>
-                    </tr>
-                  ))}
-                  <tr className="bg-[#D9E1F2] font-bold text-slate-950">
-                    <td className="border border-slate-800 px-3.5 py-2 text-center whitespace-nowrap">Total</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal1721}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal2226}</td>
-                    <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmGrandTotal}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        ) : (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                  <th className="px-5 py-3.5 w-14 text-center">#</th>
-                  {activePreviewTab === 'main' ? (
-                    <>
-                      <th className="px-5 py-3.5">MSISDN</th>
-                      <th className="px-5 py-3.5">Status</th>
-                      <th className="px-5 py-3.5">Priority Order</th>
-                    </>
-                  ) : activePreviewTab === 'mainCohort' ? (
-                    <>
-                      <th className="px-5 py-3.5">Col A (MSISDN)</th>
-                      <th className="px-5 py-3.5">CLM_Mapping</th>
-                    </>
-                  ) : (
-                    <>
-                      <th className="px-5 py-3.5">Date</th>
-                      <th className="px-5 py-3.5">MSISDN</th>
-                      <th className="px-5 py-3.5">Status</th>
-                      <th className="px-5 py-3.5">Matched Segment</th>
-                      <th className="px-5 py-3.5">Sheet Source</th>
-                    </>
-                  )}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
-                {paginatedPreviewData.length > 0 ? (
-                  paginatedPreviewData.map((row, idx) => {
-                    const globalIdx = (currentPage - 1) * rowsPerPage + idx + 1;
-                    return (
-                      <tr
-                        key={globalIdx}
-                        className="hover:bg-slate-50/80 transition"
-                      >
-                        <td className="px-5 py-3 text-center text-xs font-semibold text-slate-400">{globalIdx}</td>
-                        <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.col1}</td>
-                        {activePreviewTab === 'mainCohort' ? (
-                          <td className="px-5 py-3 text-xs font-medium text-slate-600">
-                            {row.col2 || <span className="text-slate-300">—</span>}
-                          </td>
-                        ) : (
-                          <>
-                            <td className="px-5 py-3">
-                              {row.col2 ? (
-                                <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 rounded-md text-xs font-semibold">
-                                  {row.col2}
-                                </span>
-                              ) : (
-                                <span className="text-slate-300 text-xs">—</span>
-                              )}
-                            </td>
-                            <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col3}</td>
-                          </>
-                        )}
-                        {activePreviewTab === 'cohort' && (
-                          <>
-                            <td className="px-5 py-3">
-                              <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 rounded-md text-xs font-semibold">
-                                {row.col4}
-                              </span>
-                            </td>
-                            <td className="px-5 py-3 text-xs font-medium text-slate-600">{row.col5}</td>
-                          </>
-                        )}
-                      </tr>
-                    );
-                  })
-                ) : (
-                  <tr>
-                    <td colSpan={activePreviewTab === 'main' ? 4 : activePreviewTab === 'mainCohort' ? 3 : 6} className="px-5 py-10 text-center text-sm text-slate-400">
-                      No preview data available.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {totalPages > 1 && (
-            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-              <span className="text-xs text-slate-500">
-                Page {currentPage} of {totalPages} ({totalPreviewCount.toLocaleString()} records)
-              </span>
-              <div className="flex items-center space-x-2">
-                <button
-                  onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-                  disabled={currentPage === 1}
-                  className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
-                  disabled={currentPage === totalPages}
-                  className="p-1.5 border border-slate-300 rounded-lg hover:bg-white disabled:opacity-40 transition"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-        )}
           </div>
         )}
       </main>
 
-      {/* Mapping Settings Modal */}
+      {/* Path Settings Modal (3-Dot Menu) */}
       {showMappingModal && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-5 border border-slate-200 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-base font-bold text-slate-900">Mapping &amp; File Path Settings</h3>
-              <button
-                onClick={() => setShowMappingModal(false)}
-                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Persistent Configured File Paths (Multiple Paths Per Slot) */}
-            <div className="bg-indigo-50/50 p-4 rounded-xl border border-indigo-200/80 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h4 className="text-sm font-bold text-slate-900">Configured File Paths (Multiple Paths · Auto-Saved)</h4>
-                  <p className="text-xs text-slate-500">
-                    Add as many file paths, folder paths, or URLs as needed per slot. Changes save automatically and load immediately.
-                  </p>
-                </div>
+          <div className="bg-white rounded-2xl shadow-2xl max-w-4xl w-full p-6 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Path Settings</h3>
+                <p className="text-xs text-slate-500">
+                  Edit all 16 source paths across the 5 segments. Saved to <span className="font-mono">localStorage</span> and <span className="font-mono">config.json</span>.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={resetSlotFilePaths}
-                  className="text-xs font-semibold text-rose-600 hover:text-rose-700 shrink-0"
+                  onClick={() => configImportInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
                 >
-                  Clear All Paths
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Import config.json</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={exportPathConfigJson}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Save config.json</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMappingModal(false)}
+                  className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100"
+                  aria-label="Close Path Settings"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMappingModalTab('segments')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    mappingModalTab === 'segments'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Source Paths (16)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMappingModalTab('rules')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    mappingModalTab === 'rules'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Status Mapping Rules
                 </button>
               </div>
 
-              <div className="space-y-3">
-                {([
-                  {
-                    slot: 'lead' as const,
-                    title: '1. Lead Raw File Paths',
-                    placeholder: 'e.g. C:\\Telesales\\Lead_Raw\\main_cohort.xlsx or Lead_Raw/',
-                  },
-                  {
-                    slot: 'dnd' as const,
-                    title: '2. DND File Paths',
-                    placeholder: 'e.g. C:\\Telesales\\DND\\kam.xlsx or DND/',
-                  },
-                  {
-                    slot: 'call' as const,
-                    title: '3. Call Details File Paths',
-                    placeholder: 'e.g. C:\\Telesales\\Call_Details\\ or call_details.xlsx',
-                  },
-                ]).map(({ slot, title, placeholder }) => {
-                  const rows = slotFilePaths[slot];
-                  const activeCount = getSlotConfiguredEntries(slotFilePaths, slot).length;
-                  return (
-                    <div key={slot} className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold text-slate-800">{title}</span>
-                          {activeCount > 0 && (
-                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700">
-                              {activeCount} {activeCount === 1 ? 'path' : 'paths'}
-                            </span>
-                          )}
-                        </div>
+              {mappingModalTab === 'segments' && modalSegmentFocus !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setModalSegmentFocus('all')}
+                  className="text-xs font-semibold text-blue-600 hover:text-blue-800"
+                >
+                  Show All 5 Segments (16 paths)
+                </button>
+              )}
+            </div>
+
+            {mappingModalTab === 'segments' ? (
+              <div className="space-y-4">
+                {/* Base Folder & Target Date Controls */}
+                <div className="bg-blue-50/50 border border-blue-200/80 rounded-xl p-4">
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                    <div className="md:col-span-7 space-y-1">
+                      <label className="text-xs font-bold text-slate-800 block">Base Folder</label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={pathConfig.baseFolder}
+                          onChange={(e) => setPathConfig(prev => ({ ...prev, baseFolder: e.target.value }))}
+                          className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
                         <button
                           type="button"
-                          onClick={() => addSlotFilePath(slot)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold transition"
+                          onClick={handleSelectBaseFolder}
+                          disabled={isLoadingFromPath !== null}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0"
                         >
-                          <Plus className="w-3 h-3" />
-                          <span>Add Path</span>
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          <span>Select Folder</span>
                         </button>
                       </div>
+                    </div>
+                    <div className="md:col-span-5 space-y-1">
+                      <label className="text-xs font-bold text-slate-800 block">
+                        Target Date ({formatYMDToDDMMMMYYYY(pathConfig.targetDateYMD)})
+                      </label>
+                      <input
+                        type="date"
+                        value={pathConfig.targetDateYMD}
+                        onChange={(e) => handleTargetDateChange(e.target.value)}
+                        className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+                </div>
 
-                      <div className="space-y-1.5">
-                        {rows.map((pathVal, idx) => (
-                          <div key={`${slot}-path-${idx}`} className="flex items-center gap-1.5">
-                            <span className="w-6 text-center text-[11px] font-semibold text-slate-400 shrink-0">
-                              #{idx + 1}
-                            </span>
-                            <input
-                              type="text"
-                              value={pathVal}
-                              onChange={(e) => updateSlotFilePathAt(slot, idx, e.target.value)}
-                              placeholder={placeholder}
-                              className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => removeSlotFilePathAt(slot, idx)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 shrink-0"
-                              title={rows.length > 1 ? 'Remove path' : 'Clear path'}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                {/* All 5 Segments */}
+                {SEGMENT_GROUP_META.filter(g => modalSegmentFocus === 'all' || g.id === modalSegmentFocus).map((group) => {
+                  const groupLocalItems = segmentValidation.localItems.filter(i => i.spec.segmentId === group.id);
+                  const counts = segmentValidation.readinessBySegment[group.id];
+
+                  return (
+                    <div key={group.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-slate-900">{group.modalTitle}</h4>
+                          <p className="text-xs text-slate-500">{group.description}</p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-700 tabular-nums">
+                            {counts.ready}/{counts.total} ready
+                          </span>
+                          <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                            {group.totalPaths} {group.totalPaths === 1 ? 'path' : 'paths'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        {groupLocalItems.map((item) => (
+                          <div key={item.spec.key} className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-800 font-mono text-xs font-bold">
+                                  {item.spec.variableName}
+                                </span>
+                                <span className="text-xs font-semibold text-slate-700">{item.spec.label}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px] font-bold">
+                                  {item.spec.typeTag}
+                                </span>
+                                {item.spec.sheetHint && (
+                                  <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-semibold">
+                                    {item.spec.sheetHint}
+                                  </span>
+                                )}
+                                {item.isOverridden && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold">
+                                    Override
+                                  </span>
+                                )}
+                              </div>
+                              {item.isFound ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>Found ✓</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-xs font-bold">
+                                  <X className="w-3.5 h-3.5" />
+                                  <span>Missing ✗</span>
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                              <input
+                                type="text"
+                                value={item.effectivePath}
+                                onChange={(e) =>
+                                  setPathConfig(prev => ({
+                                    ...prev,
+                                    overrides: { ...prev.overrides, [item.spec.key]: e.target.value },
+                                  }))
+                                }
+                                className="flex-1 min-w-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  rowBrowseKeyRef.current = item.spec.key;
+                                  rowBrowseInputRef.current?.click();
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
+                              >
+                                <FolderOpen className="w-3.5 h-3.5" />
+                                <span>Browse</span>
+                              </button>
+                              {item.isOverridden && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setManualOverrideFiles(prev => {
+                                      const next = { ...prev };
+                                      delete next[item.spec.key];
+                                      return next;
+                                    });
+                                    setPathConfig(prev => {
+                                      const nextOverrides = { ...prev.overrides };
+                                      delete nextOverrides[item.spec.key];
+                                      return { ...prev, overrides: nextOverrides };
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 shrink-0"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  <span>Reset</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                         ))}
+
+                        {/* Segment 3 includes the fixed/editable Auto Google Sheet CSV source (manual_exclude) */}
+                        {group.id === 'system_exclude' && (
+                          <div className="bg-blue-50/40 rounded-lg border border-blue-200 p-3 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded bg-blue-100 border border-blue-200 text-blue-800 font-mono text-xs font-bold">
+                                  manual_exclude
+                                </span>
+                                <span className="text-xs font-semibold text-slate-800">Manual Exclude (Google Sheet)</span>
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 font-mono text-[10px] font-bold">
+                                  CSV
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-blue-200 text-blue-700 font-mono text-[10px] font-bold">
+                                  URL
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[10px] font-semibold">
+                                  Auto Google Sheet · loaded with .astype(str)
+                                </span>
+                              </div>
+                              {segmentValidation.isGsheetLinked ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 text-xs font-bold">
+                                  <Link2 className="w-3.5 h-3.5" />
+                                  <span>Linked 🔗</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">
+                                  <span>Auto Ready</span>
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                              <input
+                                type="url"
+                                value={pathConfig.manualExcludeUrl}
+                                onChange={(e) =>
+                                  setPathConfig(prev => ({ ...prev, manualExcludeUrl: e.target.value }))
+                                }
+                                placeholder="https://docs.google.com/spreadsheets/d/.../export?format=csv"
+                                className="flex-1 min-w-0 px-3 py-1.5 border border-blue-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void fetchGoogleSheetExcludeCsv()}
+                                disabled={!segmentValidation.isGsheetLinked || gsheetFetchState.status === 'fetching'}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold shrink-0"
+                              >
+                                {gsheetFetchState.status === 'fetching' ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                )}
+                                <span>Fetch CSV</span>
+                              </button>
+                            </div>
+                            {gsheetFetchState.message && (
+                              <p className={`text-[11px] font-medium ${
+                                gsheetFetchState.status === 'error' ? 'text-amber-700' : 'text-emerald-700'
+                              }`}>
+                                {gsheetFetchState.message}
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
                 })}
-              </div>
 
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowMappingModal(false);
-                    setActiveStep(1);
-                    void loadSlotFromConfiguredPath('all', false);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Save &amp; Load Configured Paths</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <h4 className="text-sm font-bold text-slate-900">File-to-Status Mapping Rules</h4>
-              <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <input
-                    type="text"
-                    placeholder="Keyword"
-                    value={newKeyword}
-                    onChange={(e) => setNewKeyword(e.target.value)}
-                    required
-                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Assigned Status"
-                    value={newStatus}
-                    onChange={(e) => setNewStatus(e.target.value)}
-                    required
-                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualOverrideFiles({});
+                      setPathConfig({
+                        baseFolder: DEFAULT_BASE_FOLDER,
+                        targetDateYMD: DEFAULT_TARGET_DATE_YMD,
+                        overrides: {},
+                        manualExcludeUrl: pathConfig.manualExcludeUrl,
+                      });
+                    }}
+                    className="px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg"
+                  >
+                    Reset Local Paths to Defaults
+                  </button>
                   <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      placeholder="Priority"
-                      value={newPriority}
-                      onChange={(e) => setNewPriority(Number(e.target.value))}
-                      required
-                      className="w-20 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
                     <button
-                      type="submit"
-                      className="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition"
+                      type="button"
+                      onClick={() => {
+                        setShowMappingModal(false);
+                        setActiveStep(1);
+                        if (cachedFolderFiles.length > 0) {
+                          void applyBaseFolderAutoMatch(cachedFolderFiles, cachedFolderRootName, pathConfig, true);
+                        } else {
+                          void loadSlotFromConfiguredPath('all', false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition"
                     >
-                      Add
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Save &amp; Match All Files</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowMappingModal(false)}
+                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold"
+                    >
+                      Done
                     </button>
                   </div>
                 </div>
-              </form>
-
-              <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
-                  <div key={rule.id} className="p-3 flex items-center justify-between hover:bg-slate-50">
-                    <div className="flex items-center gap-3">
-                      <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">
-                        P{rule.priority}
-                      </span>
-                      <div>
-                        <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
-                        <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
-                      </div>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                <div className="bg-blue-50/50 p-4 rounded-xl border border-blue-200/80 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900">Extra Slot Path Overrides</h4>
+                      <p className="text-xs text-slate-500">
+                        Optional custom file paths, folder paths, or URLs per slot.
+                      </p>
                     </div>
                     <button
-                      onClick={() => deleteRule(rule.id)}
-                      className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg"
-                      title="Delete rule"
+                      type="button"
+                      onClick={resetSlotFilePaths}
+                      className="text-xs font-semibold text-rose-600 hover:text-rose-700 shrink-0"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      Clear All Paths
                     </button>
                   </div>
-                ))}
-              </div>
-            </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={resetMappingRules}
-                className="px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 rounded-lg"
-              >
-                Reset Rules to Defaults
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMappingModal(false)}
-                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
-              >
-                Save &amp; Close
-              </button>
-            </div>
+                  <div className="space-y-3">
+                    {([
+                      { slot: 'lead' as const, title: '1. Main Cohort File Paths', placeholder: 'e.g. Output_All_File/Main Cohort On (02-December-2026).xlsx' },
+                      { slot: 'acq' as const, title: '2. Acquisition Lead Paths', placeholder: 'e.g. Acquisition_Lead/internal_cold_lead.xlsx' },
+                      { slot: 'dnd' as const, title: '3. Exclude / DND Paths', placeholder: 'e.g. KAM Tagged Customer List.xlsx' },
+                      { slot: 'call' as const, title: '4. Call Details Paths', placeholder: 'e.g. Extra_File/Call_Details_For_TS_Cohort.xlsx' },
+                    ]).map(({ slot, title, placeholder }) => {
+                      const rows = slotFilePaths[slot];
+                      const activeCount = getSlotConfiguredEntries(slotFilePaths, slot).length;
+                      return (
+                        <div key={slot} className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-bold text-slate-800">{title}</span>
+                              {activeCount > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[10px] font-bold text-blue-700 tabular-nums">
+                                  {activeCount} {activeCount === 1 ? 'path' : 'paths'}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => addSlotFilePath(slot)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold transition"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Add Path</span>
+                            </button>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            {rows.map((pathVal, idx) => (
+                              <div key={`${slot}-path-${idx}`} className="flex items-center gap-1.5">
+                                <span className="w-6 text-center text-[11px] font-semibold text-slate-400 shrink-0 tabular-nums">
+                                  #{idx + 1}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={pathVal}
+                                  onChange={(e) => updateSlotFilePathAt(slot, idx, e.target.value)}
+                                  placeholder={placeholder}
+                                  className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeSlotFilePathAt(slot, idx)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 shrink-0"
+                                  title={rows.length > 1 ? 'Remove path' : 'Clear path'}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <h4 className="text-sm font-bold text-slate-900">File-to-Status Mapping Rules</h4>
+                  <form onSubmit={handleAddRule} className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <input
+                        type="text"
+                        placeholder="Keyword"
+                        value={newKeyword}
+                        onChange={(e) => setNewKeyword(e.target.value)}
+                        required
+                        className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Assigned Status"
+                        value={newStatus}
+                        onChange={(e) => setNewStatus(e.target.value)}
+                        required
+                        className="px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          placeholder="Priority"
+                          value={newPriority}
+                          onChange={(e) => setNewPriority(Number(e.target.value))}
+                          required
+                          className="w-20 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                        <button
+                          type="submit"
+                          className="flex-1 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {[...mappingRules].sort((a, b) => a.priority - b.priority).map((rule) => (
+                      <div key={rule.id} className="p-3 flex items-center justify-between hover:bg-slate-50">
+                        <div className="flex items-center gap-3">
+                          <span className="w-6 h-6 rounded-lg bg-blue-100 text-blue-700 font-bold text-xs flex items-center justify-center tabular-nums">
+                            P{rule.priority}
+                          </span>
+                          <div>
+                            <p className="text-sm font-semibold text-slate-900">{rule.status}</p>
+                            <p className="text-xs text-slate-500 font-mono">Keyword: &quot;{rule.keyword}&quot;</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => deleteRule(rule.id)}
+                          className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg"
+                          title="Delete rule"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={resetMappingRules}
+                    className="px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 rounded-lg"
+                  >
+                    Reset Rules to Defaults
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMappingModal(false)}
+                    className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
+                  >
+                    Save &amp; Close
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
