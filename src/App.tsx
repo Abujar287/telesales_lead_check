@@ -217,7 +217,6 @@ const DEFAULT_MAPPING_RULES: MappingRule[] = [
   { id: '4', keyword: 'recent_ordered_customer', status: 'Recent Ordered Customer', priority: 4 },
   { id: '5', keyword: 'extra_dnd_list_lead', status: 'Extra DND List Lead', priority: 5 },
   { id: '6', keyword: 'partner ordered customer list', status: 'Ordered Customer', priority: 6 },
-  { id: '7', keyword: 'ordered_customer', status: 'Ordered Customer', priority: 7 },
 ];
 
 const MS_PER_DAY = 86400000;
@@ -619,18 +618,32 @@ export default function App() {
   const [mappingRules, setMappingRules] = useState<MappingRule[]>(() => {
     const saved = localStorage.getItem('msisdn_mapping_rules');
     if (saved) {
-      try { return JSON.parse(saved); } catch { /* fallback */ }
+      try {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          const hasPartnerOrdered = parsed.some(
+            (r: MappingRule) => r.keyword?.toLowerCase() === 'partner ordered customer list' && r.status === 'Ordered Customer'
+          );
+          if (hasPartnerOrdered) {
+            return parsed.filter(
+              (r: MappingRule) => !(r.keyword?.toLowerCase() === 'ordered_customer' && r.status === 'Ordered Customer')
+            );
+          }
+          return parsed;
+        }
+      } catch { /* fallback */ }
     }
     return DEFAULT_MAPPING_RULES;
   });
 
   const [showMappingModal, setShowMappingModal] = useState<boolean>(false);
+  const [showRemovedRowsModal, setShowRemovedRowsModal] = useState<boolean>(false);
   const [mappingModalTab, setMappingModalTab] = useState<'segments' | 'rules'>('segments');
   const [modalSegmentFocus, setModalSegmentFocus] = useState<SegmentGroupId | 'all'>('all');
   const [showExportDropdown, setShowExportDropdown] = useState<boolean>(false);
   const [newKeyword, setNewKeyword] = useState<string>('');
   const [newStatus, setNewStatus] = useState<string>('');
-  const [newPriority, setNewPriority] = useState<number>(8);
+  const [newPriority, setNewPriority] = useState<number>(7);
 
   const [activeStep, setActiveStep] = useState<1 | 2>(1);
   const [hasSubmitted, setHasSubmitted] = useState<boolean>(false);
@@ -701,7 +714,7 @@ export default function App() {
     );
   }, [todayYMD]);
 
-  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'mainCohort' | 'sbuSummary' | 'acqLeads' | 'uploadedFiles'>('main');
+  const [activePreviewTab, setActivePreviewTab] = useState<'main' | 'cohort' | 'dndTab' | 'mainCohort' | 'sbuSummary' | 'acqLeads' | 'uploadedFiles'>('main');
   const [segmentFilter, setSegmentFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [rowsPerPage] = useState<number>(25);
@@ -750,7 +763,6 @@ export default function App() {
   const folderTargetSlotRef = useRef<UploadSlot | 'all' | 'base'>('all');
   const rowBrowseInputRef = useRef<HTMLInputElement>(null);
   const rowBrowseKeyRef = useRef<SegmentLocalKey | null>(null);
-  const configImportInputRef = useRef<HTMLInputElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const queueCancelRequestedRef = useRef<boolean>(false);
   const queueAbortControllerRef = useRef<AbortController | null>(null);
@@ -2591,51 +2603,6 @@ export default function App() {
     });
   };
 
-  const exportPathConfigJson = () => {
-    const resolved: Record<string, string> = {};
-    for (const spec of SEGMENT_LOCAL_SPECS) {
-      resolved[spec.variableName] =
-        pathConfig.overrides[spec.key]?.trim() ||
-        spec.getDefaultPath(pathConfig.baseFolder, pathConfig.targetDateYMD);
-    }
-    resolved.manual_exclude = pathConfig.manualExcludeUrl.trim();
-
-    const payload = {
-      ...pathConfig,
-      resolved,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'config.json';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleImportConfigJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as Partial<PathMappingConfig>;
-      setPathConfig(prev => ({
-        baseFolder: typeof parsed.baseFolder === 'string' && parsed.baseFolder.trim() ? parsed.baseFolder : prev.baseFolder,
-        targetDateYMD: typeof parsed.targetDateYMD === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.targetDateYMD)
-          ? parsed.targetDateYMD
-          : prev.targetDateYMD,
-        overrides: parsed.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : prev.overrides,
-        manualExcludeUrl: typeof parsed.manualExcludeUrl === 'string' ? parsed.manualExcludeUrl : prev.manualExcludeUrl,
-      }));
-      setNoticeMsg({ type: 'success', text: `Imported path configuration from "${file.name}".` });
-    } catch {
-      setErrorMsg('Invalid config.json file.');
-    }
-  };
-
   const handleFolderSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) {
@@ -3140,12 +3107,9 @@ export default function App() {
 
         if (r.status === 'processing') {
           hasAnimatingRows = true;
-          const creepTarget = Math.min(94, Math.max(r.targetPct, Math.min(90, r.targetPct + 14)));
-          if (r.displayPct < r.targetPct) {
-            const catchUp = Math.max(dt * 42, (r.targetPct - r.displayPct) * Math.min(1, dt * 11));
-            r.displayPct = Math.min(r.targetPct, r.displayPct + catchUp);
-          } else if (r.displayPct < creepTarget) {
-            const creepRate = (creepTarget - r.displayPct) * Math.min(1, dt * 1.8) + dt * 5;
+          const creepTarget = 96;
+          if (r.displayPct < creepTarget) {
+            const creepRate = Math.max(dt * 18, (creepTarget - r.displayPct) * Math.min(1, dt * 2.5));
             r.displayPct = Math.min(creepTarget, r.displayPct + creepRate);
           }
         } else if (r.status === 'done' && r.displayPct < 100) {
@@ -3177,154 +3141,151 @@ export default function App() {
     let lastError = '';
 
     try {
-      for (let idx = 0; idx < items.length; idx++) {
-        if (queueCancelRequestedRef.current) break;
-
-        const item = items[idx];
-        const live = liveQueueStateRef.current;
-        if (live) {
-          live.activeItemId = item.id;
-          live.activeLabel = item.displayName;
-          live.stageText = 'Reading file';
-          const rowState = live.rows[item.id];
-          if (rowState) {
-            rowState.status = 'processing';
-            rowState.targetPct = 10;
-            rowState.displayPct = Math.max(rowState.displayPct, 2);
-            rowState.detail = 'Reading file';
-          }
-        }
-        await yieldFrame();
-        if (queueCancelRequestedRef.current) break;
-
-        let fileToParse = item.file;
-        if (item.kind === 'auto_gsheet') {
-          if (isValidHttpUrl(pathConfig.manualExcludeUrl)) {
-            if (liveQueueStateRef.current) {
-              liveQueueStateRef.current.stageText = 'Fetching Google Sheet CSV';
-              const rowState = liveQueueStateRef.current.rows[item.id];
-              if (rowState) {
-                rowState.targetPct = 28;
-                rowState.detail = 'Fetching Google Sheet CSV';
-              }
+      await Promise.all(
+        items.map(async (item) => {
+          if (queueCancelRequestedRef.current) return;
+          const live = liveQueueStateRef.current;
+          if (live) {
+            live.activeItemId = item.id;
+            live.activeLabel = item.displayName;
+            live.stageText = 'Reading file';
+            const rowState = live.rows[item.id];
+            if (rowState) {
+              rowState.status = 'processing';
+              rowState.targetPct = 10;
+              rowState.displayPct = Math.max(rowState.displayPct, 2);
+              rowState.detail = 'Reading file';
             }
-            const fetched = await fetchGoogleSheetExcludeCsv(
-              pathConfig.manualExcludeUrl,
-              true,
-              abortController.signal
-            );
-            if (queueCancelRequestedRef.current) break;
+          }
 
-            if (fetched) {
-              fileToParse = fetched;
+          let fileToParse = item.file;
+          if (item.kind === 'auto_gsheet') {
+            if (isValidHttpUrl(pathConfig.manualExcludeUrl)) {
               if (liveQueueStateRef.current) {
-                liveQueueStateRef.current.stageText = 'Extracting CSV records';
+                liveQueueStateRef.current.stageText = 'Fetching Google Sheet CSV';
                 const rowState = liveQueueStateRef.current.rows[item.id];
                 if (rowState) {
-                  rowState.targetPct = 55;
-                  rowState.detail = 'Extracting CSV records';
+                  rowState.targetPct = 28;
+                  rowState.detail = 'Fetching Google Sheet CSV';
                 }
               }
+              const fetched = await fetchGoogleSheetExcludeCsv(
+                pathConfig.manualExcludeUrl,
+                true,
+                abortController.signal
+              );
+              if (queueCancelRequestedRef.current) return;
+
+              if (fetched) {
+                fileToParse = fetched;
+                if (liveQueueStateRef.current) {
+                  liveQueueStateRef.current.stageText = 'Extracting CSV records';
+                  const rowState = liveQueueStateRef.current.rows[item.id];
+                  if (rowState) {
+                    rowState.targetPct = 55;
+                    rowState.detail = 'Extracting CSV records';
+                  }
+                }
+              } else {
+                errorCount++;
+                lastError = 'Could not fetch Google Sheet CSV (check public/CSV link in Settings).';
+                completedCount++;
+                if (liveQueueStateRef.current) {
+                  liveQueueStateRef.current.completedCount = completedCount;
+                  const rowState = liveQueueStateRef.current.rows[item.id];
+                  if (rowState) {
+                    rowState.status = 'error';
+                    rowState.targetPct = 0;
+                    rowState.displayPct = 0;
+                    rowState.doneRatio = 0;
+                    rowState.detail = 'Fetch failed';
+                  }
+                }
+                return;
+              }
             } else {
-              errorCount++;
-              lastError = 'Could not fetch Google Sheet CSV (check public/CSV link in Settings).';
               completedCount++;
               if (liveQueueStateRef.current) {
                 liveQueueStateRef.current.completedCount = completedCount;
                 const rowState = liveQueueStateRef.current.rows[item.id];
                 if (rowState) {
-                  rowState.status = 'error';
-                  rowState.targetPct = 0;
-                  rowState.displayPct = 0;
-                  rowState.doneRatio = 0;
-                  rowState.detail = 'Fetch failed';
+                  rowState.status = 'done';
+                  rowState.targetPct = 100;
+                  rowState.displayPct = 100;
+                  rowState.doneRatio = rowState.totalRatio;
+                  rowState.detail = 'No URL configured';
                 }
               }
-              continue;
+              return;
             }
-          } else {
+          }
+
+          if (!fileToParse) {
             completedCount++;
             if (liveQueueStateRef.current) {
               liveQueueStateRef.current.completedCount = completedCount;
               const rowState = liveQueueStateRef.current.rows[item.id];
               if (rowState) {
-                rowState.status = 'done';
-                rowState.targetPct = 100;
-                rowState.displayPct = 100;
-                rowState.doneRatio = rowState.totalRatio;
-                rowState.detail = 'No URL configured';
+                rowState.status = 'error';
+                rowState.targetPct = 0;
+                rowState.displayPct = 0;
+                rowState.doneRatio = 0;
+                rowState.detail = 'File unavailable';
               }
             }
-            continue;
+            return;
           }
-        }
 
-        if (!fileToParse) {
+          const baseFracOffset = item.kind === 'auto_gsheet' ? 55 : 12;
+          const fracSpan = item.kind === 'auto_gsheet' ? 40 : 83;
+
+          const res = await parseSingleFileIntoMap(
+            fileToParse,
+            item.slot,
+            nextMap,
+            dateCache,
+            (frac, stageMsg) => {
+              const liveInner = liveQueueStateRef.current;
+              if (!liveInner || queueCancelRequestedRef.current) return;
+              const target = Math.min(96, Math.max(baseFracOffset, baseFracOffset + frac * fracSpan));
+              const label = stageMsg || 'Reading file';
+              liveInner.stageText = label;
+              const rowState = liveInner.rows[item.id];
+              if (rowState && rowState.status === 'processing') {
+                rowState.targetPct = Math.max(rowState.targetPct, target);
+                rowState.detail = label;
+              }
+            },
+            { specKey: item.specKey, specLabel: item.specLabel },
+            () => queueCancelRequestedRef.current
+          );
+
+          if (queueCancelRequestedRef.current || res.cancelled) {
+            return;
+          }
+
           completedCount++;
           if (liveQueueStateRef.current) {
             liveQueueStateRef.current.completedCount = completedCount;
             const rowState = liveQueueStateRef.current.rows[item.id];
             if (rowState) {
-              rowState.status = 'error';
-              rowState.targetPct = 0;
-              rowState.displayPct = 0;
-              rowState.doneRatio = 0;
-              rowState.detail = 'File unavailable';
+              if (res.ok) {
+                rowState.status = 'done';
+                rowState.targetPct = 100;
+                rowState.detail = 'Completed';
+              } else {
+                errorCount++;
+                lastError = res.error || `Failed to parse ${item.displayName}`;
+                rowState.status = 'error';
+                rowState.targetPct = 0;
+                rowState.displayPct = 0;
+                rowState.doneRatio = 0;
+                rowState.detail = res.error || 'Error';
+              }
             }
           }
-          continue;
-        }
-
-        const baseFracOffset = item.kind === 'auto_gsheet' ? 55 : 12;
-        const fracSpan = item.kind === 'auto_gsheet' ? 40 : 83;
-
-        const res = await parseSingleFileIntoMap(
-          fileToParse,
-          item.slot,
-          nextMap,
-          dateCache,
-          (frac, stageMsg) => {
-            const liveInner = liveQueueStateRef.current;
-            if (!liveInner || queueCancelRequestedRef.current) return;
-            const target = Math.min(96, Math.max(baseFracOffset, baseFracOffset + frac * fracSpan));
-            const label = stageMsg || 'Reading file';
-            liveInner.stageText = label;
-            const rowState = liveInner.rows[item.id];
-            if (rowState && rowState.status === 'processing') {
-              rowState.targetPct = Math.max(rowState.targetPct, target);
-              rowState.detail = label;
-            }
-          },
-          { specKey: item.specKey, specLabel: item.specLabel },
-          () => queueCancelRequestedRef.current
-        );
-
-        if (queueCancelRequestedRef.current || res.cancelled) {
-          break;
-        }
-
-        completedCount++;
-        if (liveQueueStateRef.current) {
-          liveQueueStateRef.current.completedCount = completedCount;
-          const rowState = liveQueueStateRef.current.rows[item.id];
-          if (rowState) {
-            if (res.ok) {
-              rowState.status = 'done';
-              rowState.targetPct = 100;
-              rowState.detail = 'Completed';
-            } else {
-              errorCount++;
-              lastError = res.error || `Failed to parse ${item.displayName}`;
-              rowState.status = 'error';
-              rowState.targetPct = 0;
-              rowState.displayPct = 0;
-              rowState.doneRatio = 0;
-              rowState.detail = res.error || 'Error';
-            }
-          }
-        }
-        await yieldFrame();
-      }
+        })
+      );
 
       if (queueCancelRequestedRef.current) {
         stopQueueRafLoop();
@@ -3411,11 +3372,6 @@ export default function App() {
 
       if (lastError) {
         setNoticeMsg({ type: 'warning', text: lastError });
-      } else {
-        setNoticeMsg({
-          type: 'success',
-          text: `Processed ${totalCount} source${totalCount === 1 ? '' : 's'} in ${(finalElapsed / 1000).toFixed(1)}s. Review results in DND & Exclude Call Details.`,
-        });
       }
     } catch (err: any) {
       stopQueueRafLoop();
@@ -7164,7 +7120,7 @@ export default function App() {
       '<font><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>' +
       '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>' +
       '<font><b/><sz val="10.5"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>' +
-      '<font><b/><sz val="11"/><color rgb="FF1E1B4B"/><name val="Calibri"/><family val="2"/></font>';
+      '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>';
     const appendedFills =
       '<fill><patternFill patternType="solid"><fgColor rgb="FF26105B"/><bgColor indexed="64"/></patternFill></fill>' +
       '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/><bgColor indexed="64"/></patternFill></fill>';
@@ -7199,7 +7155,7 @@ export default function App() {
       `<xf numFmtId="3" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="1" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
       `<xf numFmtId="9" fontId="${totalFontId}" fillId="${totalFillId}" borderId="${thinBorderId}"${xfIdAttr} applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>` +
-      `<xf numFmtId="0" fontId="${titleFontId}" fillId="0" borderId="0"${xfIdAttr} applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>`;
+      `<xf numFmtId="0" fontId="${titleFontId}" fillId="${headerFillId}" borderId="${thinBorderId}"${xfIdAttr} applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`;
 
     const dynamicXfs: string[] = [];
     const borderedXfCache = new Map<string, number>();
@@ -9903,13 +9859,6 @@ export default function App() {
       />
       <input
         type="file"
-        ref={configImportInputRef}
-        onChange={handleImportConfigJson}
-        accept=".json"
-        className="hidden"
-      />
-      <input
-        type="file"
         ref={leadInputRef}
         onChange={handleSlotFilesSelected('lead')}
         multiple
@@ -10061,14 +10010,7 @@ export default function App() {
                   </span>
                 ) : null}
 
-                {folderScanMeta ? (
-                  <span className="text-xs text-slate-600 tabular-nums font-medium">
-                    Scanned {folderScanMeta.totalFiles.toLocaleString()} files across folder &amp; subfolders in {folderScanMeta.durationMs}ms ·{' '}
-                    <strong className="text-slate-900">
-                      {segmentValidation.foundLocalCount} of {segmentValidation.totalLocalCount} local matched + 1 Auto
-                    </strong>
-                  </span>
-                ) : (
+                {!selectedFolderBadgeName && (
                   <span className="text-xs text-slate-500">
                     Select your base folder to auto-match local files across all 3 segments, then click Process.
                   </span>
@@ -10337,27 +10279,30 @@ export default function App() {
                           <input
                             type="number"
                             min={0}
+                            disabled={hasCalculatedFilters || isCalculating}
                             value={seg.days}
                             onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none disabled:opacity-50"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
                           <input
                             type="date"
+                            disabled={hasCalculatedFilters || isCalculating}
                             value={seg.startDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
                           <input
                             type="date"
+                            disabled={hasCalculatedFilters || isCalculating}
                             value={seg.endDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
                           />
                         </div>
                       </div>
@@ -10376,27 +10321,30 @@ export default function App() {
                           <input
                             type="number"
                             min={0}
+                            disabled={hasCalculatedFilters || isCalculating}
                             value={seg.days}
                             onChange={(e) => updateSegmentDays(seg.id, e.target.value)}
-                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="w-14 px-1.5 py-1 border border-slate-300 rounded-md text-sm text-center font-medium tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none disabled:opacity-50"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Start Date</span>
                           <input
                             type="date"
+                            disabled={hasCalculatedFilters || isCalculating}
                             value={seg.startDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'startDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
                           />
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="text-xs font-medium text-slate-500 whitespace-nowrap">End Date</span>
                           <input
                             type="date"
+                            disabled={hasCalculatedFilters || isCalculating}
                             value={seg.endDate}
                             onChange={(e) => updateSegmentDate(seg.id, 'endDate', e.target.value)}
-                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="w-[134px] px-2 py-1 border border-slate-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
                           />
                         </div>
                       </div>
@@ -10436,29 +10384,29 @@ export default function App() {
                 </button>
 
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleGlobalSubmit}
-                    disabled={isCalculating}
-                    className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition shadow-xs"
-                  >
-                    {isCalculating ? `Calculating (${calcProgress}%)...` : 'Apply Date Filters & Calculate'}
-                  </button>
-
-                  {hasCalculatedFilters && (
-                    <div className="relative" ref={exportMenuRef}>
+                  {hasCalculatedFilters ? (
+                    <>
                       <button
                         type="button"
-                        onClick={() => setShowExportDropdown(prev => !prev)}
-                        disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
-                        aria-expanded={showExportDropdown}
-                        aria-haspopup="menu"
-                        className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow-xs"
+                        onClick={() => setHasCalculatedFilters(false)}
+                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shadow-xs"
                       >
-                        <Download className="w-4 h-4" />
-                        <span>Export Excel (.xlsx)</span>
-                        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
+                        <RotateCcw className="w-3.5 h-3.5 text-slate-600" />
+                        <span>New Date Filter</span>
                       </button>
+                      <div className="relative" ref={exportMenuRef}>
+                        <button
+                          type="button"
+                          onClick={() => setShowExportDropdown(prev => !prev)}
+                          disabled={isLoading || uploadedFilesMap.size === 0 || (!mainCohortFile && visibleMainRows.length === 0 && filteredCohortRows.length === 0)}
+                          aria-expanded={showExportDropdown}
+                          aria-haspopup="menu"
+                          className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold transition flex items-center gap-2 shadow-xs"
+                        >
+                          <Download className="w-4 h-4" />
+                          <span>Export Excel (.xlsx)</span>
+                          <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showExportDropdown ? 'rotate-180' : ''}`} />
+                        </button>
 
                       {showExportDropdown && uploadedFilesMap.size > 0 && (
                         <div role="menu" className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40">
@@ -10526,7 +10474,17 @@ export default function App() {
                           </button>
                         </div>
                       )}
-                    </div>
+                      </div>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleGlobalSubmit}
+                      disabled={isCalculating}
+                      className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition shadow-xs"
+                    >
+                      {isCalculating ? `Calculating (${calcProgress}%)...` : 'Apply Date Filters & Calculate'}
+                    </button>
                   )}
                 </div>
               </div>
@@ -10574,12 +10532,19 @@ export default function App() {
                       </p>
                       <p className="text-[11px] text-slate-400 mt-0.5 truncate">Unique Ordered MSISDNs</p>
                     </div>
-                    <div className="bg-rose-50/60 px-4 py-3 rounded-xl border border-rose-200/80">
-                      <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove</p>
+                    <div
+                      onClick={() => setShowRemovedRowsModal(true)}
+                      className="bg-rose-50/60 px-4 py-3 rounded-xl border border-rose-200/80 cursor-pointer hover:bg-rose-100/60 transition group"
+                      title="Click to preview removed rows"
+                    >
+                      <div className="flex items-center justify-between">
+                        <p className="text-[11px] font-semibold uppercase text-rose-600">DND Check Remove</p>
+                        <Eye className="w-3.5 h-3.5 text-rose-500 opacity-70 group-hover:opacity-100" />
+                      </div>
                       <p className="text-xl font-bold text-rose-600 mt-1 tabular-nums">
                         {dndCheckRemoveCount.toLocaleString()}
                       </p>
-                      <p className="text-[11px] text-rose-400 mt-0.5 truncate">Removed from Main Cohort</p>
+                      <p className="text-[11px] text-rose-400 mt-0.5 truncate">Click to preview removed</p>
                     </div>
                   </div>
                 </div>
@@ -10664,7 +10629,7 @@ export default function App() {
                   type="button"
                   onClick={() => { setActivePreviewTab('main'); setCurrentPage(1); }}
                   className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
-                    activePreviewTab === 'main' || (activePreviewTab !== 'cohort' && activePreviewTab !== 'mainCohort' && activePreviewTab !== 'sbuSummary')
+                    activePreviewTab === 'main' || (activePreviewTab !== 'cohort' && activePreviewTab !== 'dndTab' && activePreviewTab !== 'mainCohort' && activePreviewTab !== 'sbuSummary')
                       ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
@@ -10686,6 +10651,18 @@ export default function App() {
                 </button>
                 {mainCohortFile && (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => { setActivePreviewTab('dndTab'); setCurrentPage(1); }}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition flex items-center gap-2 ${
+                        activePreviewTab === 'dndTab'
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>DND Tab Data</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => { setActivePreviewTab('mainCohort'); setCurrentPage(1); }}
@@ -10734,7 +10711,7 @@ export default function App() {
             {activePreviewTab === 'sbuSummary' && mainCohortFile ? (
               <div className="bg-white rounded-xl border border-slate-200 p-6 overflow-x-auto">
                 <div className="inline-block min-w-max space-y-5">
-                  <div className="text-[15px] font-bold text-[#1E1B4B] tracking-tight">
+                  <div className="text-sm font-bold text-white bg-[#26105B] px-4 py-2 rounded-lg tracking-tight w-full text-center shadow-xs">
                     Report Date: {mainCohortReportDateLabel}
                   </div>
                   <table className="w-auto table-auto border-collapse text-xs text-slate-900">
@@ -10813,6 +10790,58 @@ export default function App() {
                         <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmTotal2226}</td>
                         <td className="border border-slate-800 px-3.5 py-2 text-center tabular-nums whitespace-nowrap">{sbuYearSummaryData.clmGrandTotal}</td>
                       </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : activePreviewTab === 'dndTab' && mainCohortFile ? (
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 font-bold text-slate-600 uppercase">
+                        <th className="px-4 py-3 border-r border-slate-200">All DND</th>
+                        <th className="px-4 py-3 border-r border-slate-200">Acquisition Called DND</th>
+                        <th className="px-4 py-3 border-r border-slate-200">Retention Called DND</th>
+                        <th className="px-4 py-3">Ordered Customer</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono text-slate-800">
+                      {(() => {
+                        const dndInfo = buildDndTabData();
+                        const maxL = Math.max(
+                          dndInfo.dndRows.length,
+                          dndInfo.acqRows.length,
+                          dndInfo.retRows.length,
+                          dndInfo.orderedRows.length,
+                          1
+                        );
+                        if (maxL === 0 || (dndInfo.dndRows.length === 0 && dndInfo.acqRows.length === 0 && dndInfo.retRows.length === 0 && dndInfo.orderedRows.length === 0)) {
+                          return (
+                            <tr>
+                              <td colSpan={4} className="px-4 py-8 text-center text-slate-400 font-sans">
+                                No DND tab data available.
+                              </td>
+                            </tr>
+                          );
+                        }
+                        const sliceRows = Array.from({ length: maxL }).slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage);
+                        return sliceRows.map((_, sIdx) => {
+                          const idx = (currentPage - 1) * rowsPerPage + sIdx;
+                          const r1 = dndInfo.dndRows[idx];
+                          const r2 = dndInfo.acqRows[idx];
+                          const r3 = dndInfo.retRows[idx];
+                          const r4 = dndInfo.orderedRows[idx];
+                          return (
+                            <tr key={idx} className="hover:bg-slate-50">
+                              <td className="px-4 py-2 border-r border-slate-100">{r1 ? r1.msisdn : '—'}</td>
+                              <td className="px-4 py-2 border-r border-slate-100">{r2 ? r2.msisdn : '—'}</td>
+                              <td className="px-4 py-2 border-r border-slate-100">{r3 ? r3.msisdn : '—'}</td>
+                              <td className="px-4 py-2">{r4 ? r4.msisdn : '—'}</td>
+                            </tr>
+                          );
+                        });
+                      })()}
                     </tbody>
                   </table>
                 </div>
@@ -10990,22 +11019,6 @@ export default function App() {
             <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">
               <h3 className="text-base font-bold text-slate-900">Settings</h3>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => configImportInputRef.current?.click()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Import config.json</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={exportPathConfigJson}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Save config.json</span>
-                </button>
                 <button
                   type="button"
                   onClick={() => setShowMappingModal(false)}
@@ -11497,6 +11510,75 @@ export default function App() {
                 type="button"
                 onClick={() => setPreviewModalTarget(null)}
                 className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-medium"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showRemovedRowsModal && (
+        <div
+          onClick={() => setShowRemovedRowsModal(false)}
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden"
+          >
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">DND Check Removed Rows Preview</h3>
+                <p className="text-xs text-slate-500">Showing {dndCheckRemoveCount.toLocaleString()} removed MSISDN records</p>
+              </div>
+              <button
+                onClick={() => setShowRemovedRowsModal(false)}
+                className="p-1.5 hover:bg-slate-200 rounded-lg text-slate-600"
+                aria-label="Close modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-6">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-100 border-b border-slate-200 font-bold text-slate-700">
+                    <th className="px-4 py-2.5">#</th>
+                    <th className="px-4 py-2.5">MSISDN</th>
+                    <th className="px-4 py-2.5">CLM Mapping</th>
+                    <th className="px-4 py-2.5">Removal Reason (Match)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  {mainCohortEnrichedRows.filter(r => !r.isHeader && (r.aa || r.ab || r.ac || r.ad)).length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
+                        No removed rows found.
+                      </td>
+                    </tr>
+                  ) : (
+                    mainCohortEnrichedRows
+                      .filter(r => !r.isHeader && (r.aa || r.ab || r.ac || r.ad))
+                      .slice(0, 500)
+                      .map((row, idx) => {
+                        const reasons = [row.aa, row.ab, row.ac, row.ad].filter(Boolean).join(', ');
+                        return (
+                          <tr key={`${row.msisdn}-${idx}`} className="hover:bg-slate-50">
+                            <td className="px-4 py-2 text-slate-500">{idx + 1}</td>
+                            <td className="px-4 py-2 font-semibold text-slate-900">{row.msisdn}</td>
+                            <td className="px-4 py-2 text-slate-700">{row.clmMapping || '—'}</td>
+                            <td className="px-4 py-2 text-rose-600 font-sans">{reasons || 'DND Excluded'}</td>
+                          </tr>
+                        );
+                      })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex justify-end">
+              <button
+                onClick={() => setShowRemovedRowsModal(false)}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold"
               >
                 Close
               </button>
