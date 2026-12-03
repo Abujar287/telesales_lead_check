@@ -614,6 +614,214 @@ interface ActiveProcessBanner {
   elapsedMs: number;
 }
 
+const DND_LIST_KEYS = [
+  'kam',
+  'metabase_DND',
+  'manual_exclude_xlsx',
+  'manual_exclude',
+  'recent_ordered_customer',
+  'extra_dnd_list_lead',
+  'out_of_area',
+  'ordered_customer',
+  'never_ans_list',
+  'acquisition_dial',
+  'acquisition_ans',
+  'retention_dial',
+  'retention_ans',
+] as const;
+
+const LEAD_MSISDN_LIST_KEYS = [
+  'main_cohort',
+  'second_main_sbu',
+  'new_reg',
+  'internal_cold',
+  'external_cold',
+  'plus_45',
+  'ib_call',
+  'info_call',
+] as const;
+
+const DND_MAPPING_TARGETS = [
+  'retention_lead',
+  'main_cohort',
+  'second_main_sbu',
+  'new_reg',
+  'internal_cold',
+  'external_cold',
+  'plus_45',
+  'ib_call',
+  'info_call',
+] as const;
+
+type DndMappingTargetKey = (typeof DND_MAPPING_TARGETS)[number];
+
+interface DndMappingRule {
+  dndLists: string[];
+  leadLists: string[];
+}
+
+type DndMappingConfig = Record<DndMappingTargetKey, DndMappingRule>;
+
+const DND_MAPPING_STORAGE_KEY = 'telesales_dnd_mapping_v1';
+
+const DEFAULT_DND_MAPPING_CONFIG: DndMappingConfig = {
+  retention_lead: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'retention_dial',
+      'retention_ans',
+    ],
+    leadLists: [],
+  },
+  main_cohort: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+      'retention_dial',
+      'retention_ans',
+    ],
+    leadLists: [],
+  },
+  second_main_sbu: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'retention_dial',
+      'retention_ans',
+    ],
+    leadLists: [],
+  },
+  new_reg: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+    ],
+    leadLists: [],
+  },
+  internal_cold: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+    ],
+    leadLists: [],
+  },
+  external_cold: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+    ],
+    leadLists: [],
+  },
+  plus_45: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+    ],
+    leadLists: [],
+  },
+  ib_call: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+    ],
+    leadLists: [],
+  },
+  info_call: {
+    dndLists: [
+      'kam',
+      'metabase_DND',
+      'manual_exclude_xlsx',
+      'manual_exclude',
+      'recent_ordered_customer',
+      'extra_dnd_list_lead',
+      'ordered_customer',
+      'acquisition_dial',
+      'acquisition_ans',
+    ],
+    leadLists: [],
+  },
+};
+
+const cloneDefaultDndMappingConfig = (): DndMappingConfig => ({
+  retention_lead: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.retention_lead.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.retention_lead.leadLists] },
+  main_cohort: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.main_cohort.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.main_cohort.leadLists] },
+  second_main_sbu: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.second_main_sbu.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.second_main_sbu.leadLists] },
+  new_reg: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.new_reg.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.new_reg.leadLists] },
+  internal_cold: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.internal_cold.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.internal_cold.leadLists] },
+  external_cold: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.external_cold.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.external_cold.leadLists] },
+  plus_45: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.plus_45.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.plus_45.leadLists] },
+  ib_call: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.ib_call.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.ib_call.leadLists] },
+  info_call: { dndLists: [...DEFAULT_DND_MAPPING_CONFIG.info_call.dndLists], leadLists: [...DEFAULT_DND_MAPPING_CONFIG.info_call.leadLists] },
+});
+
+const hydrateDndMappingConfig = (): DndMappingConfig => {
+  const defaults = cloneDefaultDndMappingConfig();
+  try {
+    const raw = localStorage.getItem(DND_MAPPING_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<Record<DndMappingTargetKey, Partial<DndMappingRule>>>;
+    for (const target of DND_MAPPING_TARGETS) {
+      const entry = parsed?.[target];
+      if (entry && typeof entry === 'object') {
+        defaults[target] = {
+          dndLists: Array.isArray(entry.dndLists) ? entry.dndLists.filter((v): v is string => typeof v === 'string') : defaults[target].dndLists,
+          leadLists: Array.isArray(entry.leadLists) ? entry.leadLists.filter((v): v is string => typeof v === 'string') : defaults[target].leadLists,
+        };
+      }
+    }
+  } catch { /* fallback */ }
+  return defaults;
+};
+
 export default function App() {
   const [mappingRules, setMappingRules] = useState<MappingRule[]>(() => {
     const saved = localStorage.getItem('msisdn_mapping_rules');
@@ -638,7 +846,14 @@ export default function App() {
 
   const [showMappingModal, setShowMappingModal] = useState<boolean>(false);
   const [showRemovedRowsModal, setShowRemovedRowsModal] = useState<boolean>(false);
-  const [mappingModalTab, setMappingModalTab] = useState<'segments' | 'rules'>('segments');
+  const [mappingModalTab, setMappingModalTab] = useState<'segments' | 'rules' | 'dndMapping'>('segments');
+  const [dndMappingConfig, setDndMappingConfig] = useState<DndMappingConfig>(() => hydrateDndMappingConfig());
+  const [activeDndMappingTarget, setActiveDndMappingTarget] = useState<DndMappingTargetKey>('retention_lead');
+  const [dndMappingDraft, setDndMappingDraft] = useState<DndMappingRule>(() => ({
+    dndLists: [...hydrateDndMappingConfig().retention_lead.dndLists],
+    leadLists: [...hydrateDndMappingConfig().retention_lead.leadLists],
+  }));
+  const [dndMappingSavedFeedback, setDndMappingSavedFeedback] = useState<boolean>(false);
   const [modalSegmentFocus, setModalSegmentFocus] = useState<SegmentGroupId | 'all'>('all');
   const [showExportDropdown, setShowExportDropdown] = useState<boolean>(false);
   const [newKeyword, setNewKeyword] = useState<string>('');
@@ -812,6 +1027,23 @@ export default function App() {
       localStorage.setItem(PATH_CONFIG_STORAGE_KEY, JSON.stringify(pathConfig));
     } catch { /* ignore storage quota */ }
   }, [pathConfig]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DND_MAPPING_STORAGE_KEY, JSON.stringify(dndMappingConfig));
+    } catch { /* ignore storage quota */ }
+  }, [dndMappingConfig]);
+
+  useEffect(() => {
+    const rule = dndMappingConfig[activeDndMappingTarget];
+    if (rule) {
+      setDndMappingDraft({
+        dndLists: [...rule.dndLists],
+        leadLists: [...rule.leadLists],
+      });
+    }
+    setDndMappingSavedFeedback(false);
+  }, [activeDndMappingTarget, dndMappingConfig, showMappingModal]);
 
   // Keep slotFilePaths in sync with resolved 3-segment paths
   useEffect(() => {
@@ -3709,35 +3941,208 @@ export default function App() {
     return { acq: true, ret: true, ordered: true };
   };
 
-  const mainCohortPerFile = useMemo(() => {
-    const activeFiles = mainCohortFiles.filter(f => f.mainCohortRows && f.mainCohortRows.length > 0);
-    if (activeFiles.length === 0) return [];
+  const classifyDndFileKey = (fileName: string, status: string): string => {
+    const lowerFile = fileName.trim().toLowerCase();
+    const statusLower = status.trim().toLowerCase();
+    if (lowerFile.includes('google sheet') || lowerFile === 'manual exclude list (google sheet).csv') {
+      return 'manual_exclude';
+    }
+    if (lowerFile.includes('manual exclude') || lowerFile.includes('manual_exclude') || statusLower === 'manual exclude list') {
+      return 'manual_exclude_xlsx';
+    }
+    if (lowerFile.includes('kam') || statusLower === 'kam tagged customer') {
+      return 'kam';
+    }
+    if (lowerFile.includes('metabase') || statusLower === 'metabase dnd') {
+      return 'metabase_DND';
+    }
+    if (lowerFile.includes('recent_ordered') || lowerFile.includes('recent ordered') || statusLower === 'recent ordered customer') {
+      return 'recent_ordered_customer';
+    }
+    if (lowerFile.includes('extra_dnd') || lowerFile.includes('extra dnd') || statusLower === 'extra dnd list lead') {
+      return 'extra_dnd_list_lead';
+    }
+    if (lowerFile.includes('out_of_area') || lowerFile.includes('out of area') || statusLower === 'out of area') {
+      return 'out_of_area';
+    }
+    if (lowerFile.includes('never_ans') || lowerFile.includes('never ans') || statusLower === 'never ans list') {
+      return 'never_ans_list';
+    }
+    if (lowerFile.includes('partner ordered') || lowerFile.includes('ordered_customer') || statusLower === 'ordered customer') {
+      return 'ordered_customer';
+    }
+    return 'other';
+  };
 
-    const allDndSet = new Set<string>();
-    const orderedSet = new Set<string>();
+  const resolveDndTargetForClm = (clmNorm: string): DndMappingTargetKey | null => {
+    if (
+      clmNorm === 'cleaning_lead' ||
+      clmNorm === 'appliance_lead' ||
+      clmNorm === 'glow_by_sheba_lead' ||
+      clmNorm === 'ac_lead' ||
+      clmNorm === 'shifting_renovation_vehicle_healthcare' ||
+      clmNorm === 'other_sbu_lead'
+    ) {
+      return 'retention_lead';
+    }
+    if (clmNorm === 'internal_cold_lead') return 'internal_cold';
+    if (clmNorm === 'external_cold_lead') return 'external_cold';
+    if (clmNorm === 'plus_80_sec_lead' || clmNorm === 'plus_45') return 'plus_45';
+    if (clmNorm === 'info_call_lead') return 'info_call';
+    if (clmNorm === 'ib_call_lead') return 'ib_call';
+    if (clmNorm === 'reg_this_month' || clmNorm === 'new_reg') return 'new_reg';
+    if (clmNorm === 'second_main_sbu') return 'second_main_sbu';
+    return null;
+  };
+
+  const dndSourceLookupSets = useMemo(() => {
+    const byDndKey = new Map<string, Set<string>>();
+    for (const k of DND_LIST_KEYS) {
+      byDndKey.set(k, new Set<string>());
+    }
+    const otherDndSet = new Set<string>();
+
     for (let i = 0; i < visibleMainRows.length; i++) {
       const rec = visibleMainRows[i];
       const key = rec.msisdn.trim();
       if (!key) continue;
-      if (rec.status.trim().toLowerCase() === 'ordered customer') {
-        orderedSet.add(key);
+      const dndKey = classifyDndFileKey(rec.fileName, rec.status);
+      const bucket = byDndKey.get(dndKey);
+      if (bucket) {
+        bucket.add(key);
       } else {
-        allDndSet.add(key);
+        otherDndSet.add(key);
       }
     }
 
-    const acqSet = new Set<string>();
-    const retSet = new Set<string>();
+    const acqDialSet = byDndKey.get('acquisition_dial')!;
+    const acqAnsSet = byDndKey.get('acquisition_ans')!;
+    const retDialSet = byDndKey.get('retention_dial')!;
+    const retAnsSet = byDndKey.get('retention_ans')!;
+
     for (let i = 0; i < filteredCohortRows.length; i++) {
       const r = filteredCohortRows[i];
       const key = r.msisdn.trim();
       if (!key) continue;
-      if (r.matchedSegment.startsWith('Acquisition')) {
-        acqSet.add(key);
-      } else if (r.matchedSegment.startsWith('Retention')) {
-        retSet.add(key);
+      if (r.matchedSegment === 'Acquisition Dial') acqDialSet.add(key);
+      else if (r.matchedSegment === 'Acquisition Ans') acqAnsSet.add(key);
+      else if (r.matchedSegment === 'Retention Dial') retDialSet.add(key);
+      else if (r.matchedSegment === 'Retention Ans') retAnsSet.add(key);
+    }
+
+    const byLeadKey = new Map<string, Set<string>>();
+    for (const k of LEAD_MSISDN_LIST_KEYS) {
+      byLeadKey.set(k, new Set<string>());
+    }
+    const mainCohortAllSet = byLeadKey.get('main_cohort')!;
+    const secondSbuSet = byLeadKey.get('second_main_sbu')!;
+
+    for (let f = 0; f < mainCohortFiles.length; f++) {
+      const rows = mainCohortFiles[f].mainCohortRows;
+      if (!rows) continue;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row.isHeader) continue;
+        const m = row.msisdn.trim();
+        if (!m) continue;
+        mainCohortAllSet.add(m);
+        if (row.hasSecondSbu) secondSbuSet.add(m);
+        const clmNorm = row.clmMapping.trim().toLowerCase().replace(/\s+/g, ' ');
+        const target = resolveDndTargetForClm(clmNorm);
+        if (target && byLeadKey.has(target)) {
+          byLeadKey.get(target)!.add(m);
+        }
       }
     }
+
+    uploadedFilesMap.forEach((stored) => {
+      if (!stored.isAcquisitionLead || !stored.msisdns) return;
+      const lower = stored.fileName.toLowerCase();
+      let leadKey: string | null = null;
+      if (lower.includes('new_reg') || lower.includes('reg_this_month')) leadKey = 'new_reg';
+      else if (lower.includes('internal_cold')) leadKey = 'internal_cold';
+      else if (lower.includes('external_cold')) leadKey = 'external_cold';
+      else if (lower.includes('plus_45') || lower.includes('plus_80')) leadKey = 'plus_45';
+      else if (lower.includes('ib_call')) leadKey = 'ib_call';
+      else if (lower.includes('info_call')) leadKey = 'info_call';
+      if (!leadKey) return;
+      const bucket = byLeadKey.get(leadKey);
+      if (!bucket) return;
+      for (let i = 0; i < stored.msisdns.length; i++) {
+        const m = stored.msisdns[i].trim();
+        if (m) bucket.add(m);
+      }
+    });
+
+    return { byDndKey, otherDndSet, byLeadKey };
+  }, [visibleMainRows, filteredCohortRows, mainCohortFiles, uploadedFilesMap]);
+
+  const evaluateMsisdnAgainstDndMapping = (
+    msisdnKey: string,
+    clmNorm: string
+  ): { allDnd: boolean; acq: boolean; ret: boolean; ordered: boolean } => {
+    if (!clmNorm || clmNorm === '0 served cold') {
+      const scope = getClmDndScope(clmNorm);
+      const allDndHit =
+        dndSourceLookupSets.otherDndSet.has(msisdnKey) ||
+        (['kam', 'metabase_DND', 'manual_exclude_xlsx', 'manual_exclude', 'recent_ordered_customer', 'extra_dnd_list_lead', 'out_of_area', 'never_ans_list'] as const).some(
+          k => dndSourceLookupSets.byDndKey.get(k)?.has(msisdnKey)
+        );
+      const acqHit =
+        scope.acq &&
+        Boolean(
+          dndSourceLookupSets.byDndKey.get('acquisition_dial')?.has(msisdnKey) ||
+          dndSourceLookupSets.byDndKey.get('acquisition_ans')?.has(msisdnKey)
+        );
+      const retHit =
+        scope.ret &&
+        Boolean(
+          dndSourceLookupSets.byDndKey.get('retention_dial')?.has(msisdnKey) ||
+          dndSourceLookupSets.byDndKey.get('retention_ans')?.has(msisdnKey)
+        );
+      const orderedHit =
+        scope.ordered && Boolean(dndSourceLookupSets.byDndKey.get('ordered_customer')?.has(msisdnKey));
+      return { allDnd: allDndHit, acq: acqHit, ret: retHit, ordered: orderedHit };
+    }
+
+    const targetKey = resolveDndTargetForClm(clmNorm) ?? 'main_cohort';
+    const rule = dndMappingConfig[targetKey];
+    const dndSet = new Set(rule.dndLists);
+    const leadSet = new Set(rule.leadLists);
+
+    let allDndHit = dndSourceLookupSets.otherDndSet.has(msisdnKey);
+    if (!allDndHit) {
+      for (const k of ['kam', 'metabase_DND', 'manual_exclude_xlsx', 'manual_exclude', 'recent_ordered_customer', 'extra_dnd_list_lead', 'out_of_area', 'never_ans_list']) {
+        if (dndSet.has(k) && dndSourceLookupSets.byDndKey.get(k)?.has(msisdnKey)) {
+          allDndHit = true;
+          break;
+        }
+      }
+    }
+    if (!allDndHit && leadSet.size > 0) {
+      for (const lk of leadSet) {
+        if (dndSourceLookupSets.byLeadKey.get(lk)?.has(msisdnKey)) {
+          allDndHit = true;
+          break;
+        }
+      }
+    }
+
+    const acqHit =
+      (dndSet.has('acquisition_dial') && Boolean(dndSourceLookupSets.byDndKey.get('acquisition_dial')?.has(msisdnKey))) ||
+      (dndSet.has('acquisition_ans') && Boolean(dndSourceLookupSets.byDndKey.get('acquisition_ans')?.has(msisdnKey)));
+    const retHit =
+      (dndSet.has('retention_dial') && Boolean(dndSourceLookupSets.byDndKey.get('retention_dial')?.has(msisdnKey))) ||
+      (dndSet.has('retention_ans') && Boolean(dndSourceLookupSets.byDndKey.get('retention_ans')?.has(msisdnKey)));
+    const orderedHit =
+      dndSet.has('ordered_customer') && Boolean(dndSourceLookupSets.byDndKey.get('ordered_customer')?.has(msisdnKey));
+
+    return { allDnd: allDndHit, acq: acqHit, ret: retHit, ordered: orderedHit };
+  };
+
+  const mainCohortPerFile = useMemo(() => {
+    const activeFiles = mainCohortFiles.filter(f => f.mainCohortRows && f.mainCohortRows.length > 0);
+    if (activeFiles.length === 0) return [];
 
     const { allDndLabel, acqLabel, retLabel, orderedLabel } = cohortLookupLabels;
     const lookupCache = new Map<string, { aa: string; ab: string; ac: string; ad: string }>();
@@ -3772,12 +4177,12 @@ export default function App() {
         const cacheKey = `${key}|${clmNorm}`;
         let matched = lookupCache.get(cacheKey);
         if (!matched) {
-          const scope = getClmDndScope(clmNorm);
+          const hit = evaluateMsisdnAgainstDndMapping(key, clmNorm);
           matched = {
-            aa: allDndSet.has(key) ? allDndLabel : '',
-            ab: scope.acq && acqSet.has(key) ? acqLabel : '',
-            ac: scope.ret && retSet.has(key) ? retLabel : '',
-            ad: scope.ordered && orderedSet.has(key) ? orderedLabel : '',
+            aa: hit.allDnd ? allDndLabel : '',
+            ab: hit.acq ? acqLabel : '',
+            ac: hit.ret ? retLabel : '',
+            ad: hit.ordered ? orderedLabel : '',
           };
           lookupCache.set(cacheKey, matched);
         }
@@ -3805,7 +4210,7 @@ export default function App() {
         reportDateLabel: getReportDateLabelForFile(file.fileName),
       };
     });
-  }, [mainCohortFiles, visibleMainRows, filteredCohortRows, cohortLookupLabels, submittedCohortSegments, todayYMD]);
+  }, [mainCohortFiles, dndSourceLookupSets, dndMappingConfig, cohortLookupLabels, submittedCohortSegments, todayYMD]);
 
   const mainCohortEnrichedRows = useMemo((): MainCohortEnrichedRow[] => {
     if (mainCohortPerFile.length === 0) return [];
@@ -11030,9 +11435,9 @@ export default function App() {
               </div>
             </div>
 
-            {/* Modal Tabs: Path Mapping | Status Mapping */}
+            {/* Modal Tabs: Path Mapping | Status Mapping | DND Mapping */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setMappingModalTab('segments')}
@@ -11054,6 +11459,17 @@ export default function App() {
                   }`}
                 >
                   Status Mapping
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMappingModalTab('dndMapping')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    mappingModalTab === 'dndMapping'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  DND Mapping
                 </button>
               </div>
 
@@ -11310,7 +11726,7 @@ export default function App() {
                   </div>
                 </div>
               </div>
-            ) : (
+            ) : mappingModalTab === 'rules' ? (
               <div className="space-y-4">
                 <form onSubmit={handleAddRule} className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
@@ -11395,6 +11811,217 @@ export default function App() {
                   >
                     Done
                   </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {/* Target Lead Selector */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {DND_MAPPING_TARGETS.map((targetKey) => {
+                    const isSelected = activeDndMappingTarget === targetKey;
+                    const cfg = dndMappingConfig[targetKey];
+                    const totalChecked = (cfg?.dndLists.length ?? 0) + (cfg?.leadLists.length ?? 0);
+                    return (
+                      <button
+                        key={targetKey}
+                        type="button"
+                        onClick={() => setActiveDndMappingTarget(targetKey)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-mono transition ${
+                          isSelected
+                            ? 'bg-blue-50 border-blue-400 text-blue-800 font-bold'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                        }`}
+                      >
+                        <span>{targetKey}</span>
+                        <span className={`px-1.5 py-0.2 rounded text-[10px] font-sans font-semibold tabular-nums ${
+                          isSelected ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500'
+                        }`}>
+                          {totalChecked}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* 2-Column DND Lists & Lead MSISDN List Matrix Card */}
+                <div className="border border-slate-200 rounded-xl bg-white overflow-hidden shadow-xs">
+                  {/* Top Header Bar: retention_lead | All Clear X */}
+                  <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-white">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono text-sm font-bold text-slate-900 truncate">
+                        {activeDndMappingTarget}
+                      </span>
+                      {dndMappingSavedFeedback && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
+                          <Check className="w-3 h-3" />
+                          <span>Saved</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0 text-xs font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDndMappingSavedFeedback(false);
+                          setDndMappingDraft({
+                            dndLists: [...DND_LIST_KEYS],
+                            leadLists: [...LEAD_MSISDN_LIST_KEYS],
+                          });
+                        }}
+                        className="text-blue-600 hover:text-blue-800 transition"
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDndMappingSavedFeedback(false);
+                          setDndMappingDraft({
+                            dndLists: [],
+                            leadLists: [],
+                          });
+                        }}
+                        className="text-slate-500 hover:text-slate-800 transition"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowMappingModal(false)}
+                        className="text-slate-400 hover:text-slate-600 p-0.5 rounded hover:bg-slate-100 transition"
+                        aria-label="Close"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Two Columns: DND Lists | Lead MSISDN List */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 max-h-[420px] overflow-y-auto">
+                    {/* Left Column: DND Lists */}
+                    <div className="md:border-r border-slate-200">
+                      <div className="sticky top-0 z-10 px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700">
+                        DND Lists
+                      </div>
+                      <div className="divide-y divide-slate-100">
+                        {DND_LIST_KEYS.map((itemKey) => {
+                          const checked = dndMappingDraft.dndLists.includes(itemKey);
+                          return (
+                            <label
+                              key={itemKey}
+                              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer select-none transition ${
+                                checked ? 'bg-blue-50/45 hover:bg-blue-50/75' : 'bg-white hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setDndMappingSavedFeedback(false);
+                                  setDndMappingDraft(prev => ({
+                                    ...prev,
+                                    dndLists: checked
+                                      ? prev.dndLists.filter(x => x !== itemKey)
+                                      : [...prev.dndLists, itemKey],
+                                  }));
+                                }}
+                                className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 accent-blue-600 cursor-pointer shrink-0"
+                              />
+                              <span className="font-mono text-xs text-slate-800">{itemKey}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Right Column: Lead MSISDN List */}
+                    <div className="border-t md:border-t-0 border-slate-200">
+                      <div className="sticky top-0 z-10 px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700">
+                        Lead MSISDN List
+                      </div>
+                      <div className="divide-y divide-slate-100">
+                        {LEAD_MSISDN_LIST_KEYS.map((leadKey) => {
+                          const checked = dndMappingDraft.leadLists.includes(leadKey);
+                          return (
+                            <label
+                              key={leadKey}
+                              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer select-none transition ${
+                                checked ? 'bg-blue-50/45 hover:bg-blue-50/75' : 'bg-white hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setDndMappingSavedFeedback(false);
+                                  setDndMappingDraft(prev => ({
+                                    ...prev,
+                                    leadLists: checked
+                                      ? prev.leadLists.filter(x => x !== leadKey)
+                                      : [...prev.leadLists, leadKey],
+                                  }));
+                                }}
+                                className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 accent-blue-600 cursor-pointer shrink-0"
+                              />
+                              <span className="font-mono text-xs text-slate-800">{leadKey}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Footer: Reset Defaults | Cancel | Select */}
+                  <div className="px-4 py-3 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const fresh = cloneDefaultDndMappingConfig();
+                        setDndMappingConfig(fresh);
+                        setDndMappingDraft({
+                          dndLists: [...fresh[activeDndMappingTarget].dndLists],
+                          leadLists: [...fresh[activeDndMappingTarget].leadLists],
+                        });
+                        setDndMappingSavedFeedback(true);
+                      }}
+                      className="px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                    >
+                      Reset Defaults
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const savedRule = dndMappingConfig[activeDndMappingTarget];
+                          setDndMappingDraft({
+                            dndLists: [...savedRule.dndLists],
+                            leadLists: [...savedRule.leadLists],
+                          });
+                          setDndMappingSavedFeedback(false);
+                          setShowMappingModal(false);
+                        }}
+                        className="px-4 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold transition"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDndMappingConfig(prev => ({
+                            ...prev,
+                            [activeDndMappingTarget]: {
+                              dndLists: [...dndMappingDraft.dndLists],
+                              leadLists: [...dndMappingDraft.leadLists],
+                            },
+                          }));
+                          setDndMappingSavedFeedback(true);
+                        }}
+                        className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition shadow-xs"
+                      >
+                        Select
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
